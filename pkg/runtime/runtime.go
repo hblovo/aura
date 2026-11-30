@@ -177,6 +177,9 @@ func (r *runtimeImpl) DeleteConversation(ctx context.Context, id defs.Conversati
 }
 
 func (r *runtimeImpl) ListConversations(ctx context.Context) ([]ConversationSummary, error) {
+	if err := r.waitStarted(ctx); err != nil {
+		return nil, err
+	}
 	r.mu.RLock()
 	records := make([]*runtimeConversation, 0, len(r.conversations))
 	for _, rec := range r.conversations {
@@ -205,7 +208,7 @@ func (r *runtimeImpl) ListConversations(ctx context.Context) ([]ConversationSumm
 }
 
 func (r *runtimeImpl) GetSnapshot(ctx context.Context, id defs.ConversationID) (session.Snapshot, error) {
-	rec, err := r.getConversation(id)
+	rec, err := r.getConversation(ctx, id)
 	if err != nil {
 		return session.Snapshot{}, err
 	}
@@ -213,7 +216,7 @@ func (r *runtimeImpl) GetSnapshot(ctx context.Context, id defs.ConversationID) (
 }
 
 func (r *runtimeImpl) SubmitInput(ctx context.Context, id defs.ConversationID, text string, mode session.InputMode) error {
-	rec, err := r.getConversation(id)
+	rec, err := r.getConversation(ctx, id)
 	if err != nil {
 		return err
 	}
@@ -243,7 +246,7 @@ func (r *runtimeImpl) SubmitInput(ctx context.Context, id defs.ConversationID, t
 }
 
 func (r *runtimeImpl) Interrupt(ctx context.Context, id defs.ConversationID) error {
-	rec, err := r.getConversation(id)
+	rec, err := r.getConversation(ctx, id)
 	if err != nil {
 		return err
 	}
@@ -251,7 +254,7 @@ func (r *runtimeImpl) Interrupt(ctx context.Context, id defs.ConversationID) err
 }
 
 func (r *runtimeImpl) ResolveApproval(ctx context.Context, id defs.ConversationID, approvalID string, approved bool) error {
-	rec, err := r.getConversation(id)
+	rec, err := r.getConversation(ctx, id)
 	if err != nil {
 		return err
 	}
@@ -259,7 +262,7 @@ func (r *runtimeImpl) ResolveApproval(ctx context.Context, id defs.ConversationI
 }
 
 func (r *runtimeImpl) Subscribe(ctx context.Context, id defs.ConversationID) (*session.Subscription, error) {
-	rec, err := r.getConversation(id)
+	rec, err := r.getConversation(ctx, id)
 	if err != nil {
 		return nil, err
 	}
@@ -335,7 +338,19 @@ func (r *runtimeImpl) persistMeta(ctx context.Context, meta persistedConversatio
 	return err
 }
 
-func (r *runtimeImpl) getConversation(id defs.ConversationID) (*runtimeConversation, error) {
+func (r *runtimeImpl) waitStarted(ctx context.Context) error {
+	select {
+	case <-r.started:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (r *runtimeImpl) getConversation(ctx context.Context, id defs.ConversationID) (*runtimeConversation, error) {
+	if err := r.waitStarted(ctx); err != nil {
+		return nil, err
+	}
 	r.mu.RLock()
 	rec, ok := r.conversations[id]
 	r.mu.RUnlock()
