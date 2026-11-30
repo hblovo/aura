@@ -5,8 +5,9 @@
 *.out
 *.test
 
-# Local data & config
+# Local data, config & private planning
 .aura/
+.aura-plan/
 *.db
 *.db-shm
 *.db-wal
