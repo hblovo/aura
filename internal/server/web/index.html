@@ -259,6 +259,10 @@
 
     let token = localStorage.getItem("aura_token") || "";
     let activeConvId = "";
+    let selectGen = 0;
+    let lastEventSeq = 0;
+    let lastReviewHash = "";
+    let lastReviewedFiles = [];
     let ws = null;
     const pendingApprovals = new Map();
 
@@ -291,17 +295,29 @@
       pendingApprovals.forEach((req) => {
         const card = document.createElement("div");
         card.className = "approval-card";
-        card.innerHTML = `
-          <div style="font-size:13px;font-weight:700;color:var(--warn);">⚠ 高危命令需要审批 (${req.reason})</div>
-          <div class="approval-cmd"></div>
-          <div class="actions">
-            <button class="btn ok">允许执行</button>
-            <button class="btn danger">拒绝</button>
-          </div>`;
-        card.querySelector(".approval-cmd").textContent = req.summary;
-        const [allowBtn, denyBtn] = card.querySelectorAll("button");
+
+        const title = document.createElement("div");
+        title.style.cssText = "font-size:13px;font-weight:700;color:var(--warn);";
+        title.textContent = `⚠ 高危命令需要审批 (${req.reason})`;
+
+        const cmd = document.createElement("div");
+        cmd.className = "approval-cmd";
+        cmd.textContent = req.summary;
+
+        const actions = document.createElement("div");
+        actions.className = "actions";
+        const allowBtn = document.createElement("button");
+        allowBtn.className = "btn ok";
+        allowBtn.textContent = "允许执行";
         allowBtn.onclick = () => resolveApproval(req.id, true);
+
+        const denyBtn = document.createElement("button");
+        denyBtn.className = "btn danger";
+        denyBtn.textContent = "拒绝";
         denyBtn.onclick = () => resolveApproval(req.id, false);
+
+        actions.append(allowBtn, denyBtn);
+        card.append(title, cmd, actions);
         container.appendChild(card);
       });
     }
@@ -325,15 +341,21 @@
       } else if (item.kind === "tool_call" && item.tool_call) {
         const details = document.createElement("details");
         details.className = "tool";
-        details.innerHTML = `<summary>⚙ 工具调用: ${item.tool_call.name}</summary><pre></pre>`;
-        details.querySelector("pre").textContent = JSON.stringify(item.tool_call.arguments, null, 2);
+        const summary = document.createElement("summary");
+        summary.textContent = `⚙ 工具调用: ${item.tool_call.name}`;
+        const pre = document.createElement("pre");
+        pre.textContent = JSON.stringify(item.tool_call.arguments, null, 2);
+        details.append(summary, pre);
         timeline.appendChild(details);
       } else if (item.kind === "tool_result" && item.tool_result) {
         const details = document.createElement("details");
         details.className = "tool";
         const icon = item.tool_result.is_error ? "✖" : "✓";
-        details.innerHTML = `<summary>${icon} 工具结果: ${item.tool_result.name}</summary><pre></pre>`;
-        details.querySelector("pre").textContent = item.tool_result.output;
+        const summary = document.createElement("summary");
+        summary.textContent = `${icon} 工具结果: ${item.tool_result.name}`;
+        const pre = document.createElement("pre");
+        pre.textContent = item.tool_result.output;
+        details.append(summary, pre);
         timeline.appendChild(details);
       } else if (item.kind === "error" && item.error) {
         const div = document.createElement("div");
@@ -344,12 +366,36 @@
       timeline.scrollTop = timeline.scrollHeight;
     }
 
-    function connectWS(convId) {
-      if (ws) { ws.close(); ws = null; }
+    function applySnapshot(snap) {
+      lastEventSeq = snap.event_seq || 0;
+      $("timeline").innerHTML = "";
+      (snap.items || []).forEach(renderItem);
+      pendingApprovals.clear();
+      (snap.pending_approvals || []).forEach((a) => pendingApprovals.set(a.id, a));
+      renderApprovals();
+      setStatus(snap.status || "idle", snap.queued_count || 0);
+    }
+
+    async function resyncActiveConversation(convId, gen) {
+      try {
+        const snap = await api(`/api/v1/conversations/${encodeURIComponent(convId)}`);
+        if (gen !== selectGen || activeConvId !== convId) return;
+        applySnapshot(snap);
+      } catch (e) {
+        if (String(e.message) !== "unauthorized") console.error(e);
+      }
+    }
+
+    function connectWS(convId, gen) {
+      if (ws) { ws.onclose = null; ws.close(); ws = null; }
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
-      ws = new WebSocket(`${proto}//${location.host}/api/v1/ws?conversation_id=${encodeURIComponent(convId)}&token=${encodeURIComponent(token)}`);
-      ws.onmessage = (ev) => {
+      const socket = new WebSocket(`${proto}//${location.host}/api/v1/ws?conversation_id=${encodeURIComponent(convId)}&token=${encodeURIComponent(token)}`);
+      ws = socket;
+      socket.onmessage = (ev) => {
+        if (gen !== selectGen || activeConvId !== convId) return;
         const data = JSON.parse(ev.data);
+        if (data.seq && data.seq <= lastEventSeq) return;
+        if (data.seq) lastEventSeq = data.seq;
         if (data.status) setStatus(data.status, data.queued_count || 0);
         if (data.type === "item_added" && data.item) renderItem(data.item);
         if (data.type === "approval_requested" && data.approval) {
@@ -360,25 +406,30 @@
           pendingApprovals.delete(data.approval.id);
           renderApprovals();
         }
-        if (data.type === "turn_finished") loadConversations();
+        if (data.type === "turn_finished") {
+          pendingApprovals.clear();
+          renderApprovals();
+          loadConversations();
+        }
       };
-      ws.onclose = () => {
-        if (activeConvId === convId) setTimeout(() => { if (activeConvId === convId) connectWS(convId); }, 2000);
+      socket.onclose = () => {
+        if (gen !== selectGen || activeConvId !== convId) return;
+        setTimeout(async () => {
+          if (gen !== selectGen || activeConvId !== convId) return;
+          // 重连前先补拉快照，确保断线或慢消费被断开期间的进度与终态完整收敛
+          await resyncActiveConversation(convId, gen);
+          if (gen === selectGen && activeConvId === convId) connectWS(convId, gen);
+        }, 1500);
       };
     }
 
     async function selectConversation(convId) {
+      const gen = ++selectGen;
       activeConvId = convId;
       $("sidebar").classList.remove("open");
-      const snap = await api(`/api/v1/conversations/${encodeURIComponent(convId)}`);
-      $("timeline").innerHTML = "";
-      (snap.items || []).forEach(renderItem);
-      pendingApprovals.clear();
-      (snap.pending_approvals || []).forEach((a) => pendingApprovals.set(a.id, a));
-      renderApprovals();
-      setStatus(snap.status || "idle", snap.queued_count || 0);
-      connectWS(convId);
-      await loadConversations();
+      connectWS(convId, gen);
+      await resyncActiveConversation(convId, gen);
+      if (gen === selectGen) await loadConversations();
     }
 
     async function loadConversations() {
@@ -388,8 +439,12 @@
       (data.conversations || []).forEach((c) => {
         const el = document.createElement("div");
         el.className = "conv-item" + (c.id === activeConvId ? " active" : "");
-        el.innerHTML = `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span><span class="dot ${c.status === "running" ? "running" : ""}"></span>`;
-        el.firstChild.textContent = c.title;
+        const span = document.createElement("span");
+        span.style.cssText = "overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
+        span.textContent = c.title;
+        const dot = document.createElement("span");
+        dot.className = "dot" + (c.status === "running" ? " running" : "");
+        el.append(span, dot);
         if (c.id === activeConvId) $("convTitle").textContent = c.title;
         el.onclick = () => selectConversation(c.id);
         list.appendChild(el);
@@ -400,11 +455,13 @@
     async function loadGitDiff() {
       try {
         const data = await api("/api/v1/git/status");
+        lastReviewHash = data.review_hash || "";
+        lastReviewedFiles = (data.files || []).map((f) => f.path);
         $("gitStatusBox").textContent = data.status || "工作区干净，没有未提交的变更。";
         const diffEl = $("gitDiffBox");
         diffEl.innerHTML = "";
         if (!data.diff) {
-          diffEl.textContent = "暂无未暂存的代码 Diff。";
+          diffEl.textContent = "暂无代码 Diff。";
           return;
         }
         data.diff.split("\n").forEach((line) => {
@@ -417,6 +474,8 @@
           diffEl.appendChild(span);
         });
       } catch (e) {
+        lastReviewHash = "";
+        lastReviewedFiles = [];
         $("gitStatusBox").textContent = "读取 Git 状态失败: " + e.message;
       }
     }
@@ -441,12 +500,17 @@
       const input = $("promptInput");
       const text = input.value.trim();
       if (!text) return;
-      if (!activeConvId) await createConversation();
-      input.value = "";
-      await api(`/api/v1/conversations/${encodeURIComponent(activeConvId)}/messages`, {
-        method: "POST",
-        body: JSON.stringify({ text, mode }),
-      });
+      try {
+        if (!activeConvId) await createConversation();
+        await api(`/api/v1/conversations/${encodeURIComponent(activeConvId)}/messages`, {
+          method: "POST",
+          body: JSON.stringify({ text, mode }),
+        });
+        // 服务确认接收后再清空草稿，失败时保留用户输入
+        input.value = "";
+      } catch (e) {
+        if (String(e.message) !== "unauthorized") alert("发送失败: " + e.message);
+      }
     }
 
     $("newConvBtn").onclick = createConversation;
@@ -456,14 +520,20 @@
     $("refreshDiffBtn").onclick = loadGitDiff;
     $("commitBtn").onclick = async () => {
       const msg = $("commitMsgInput").value.trim();
-      if (!msg) return;
+      if (!msg || !lastReviewHash || lastReviewedFiles.length === 0) {
+        $("commitResult").textContent = "请先刷新 Diff 并填写 Commit Message。";
+        return;
+      }
       try {
-        const res = await api("/api/v1/git/commit", { method: "POST", body: JSON.stringify({ message: msg }) });
+        const res = await api("/api/v1/git/commit", {
+          method: "POST",
+          body: JSON.stringify({ message: msg, review_hash: lastReviewHash, files: lastReviewedFiles }),
+        });
         $("commitMsgInput").value = "";
-        $("commitResult").textContent = "✓ 提交成功: " + res.output;
+        $("commitResult").textContent = "✓ 提交成功（仅包含已审阅文件）: " + res.output;
         loadGitDiff();
       } catch (e) {
-        $("commitResult").textContent = "✖ 提交失败: " + e.message;
+        $("commitResult").textContent = "✖ 提交失败（工作区可能已变化，请刷新 Diff）: " + e.message;
       }
     };
     $("sendBtn").onclick = () => submit("normal");

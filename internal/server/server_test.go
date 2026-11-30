@@ -120,3 +120,58 @@ func TestServerHTTPAndWebSocket(t *testing.T) {
 		}
 	}
 }
+
+// TestGitReviewBoundCommit 回归验证 R5：仅提交已审阅文件，外部改动后旧 review_hash 被拒绝 (409)。
+func TestGitReviewBoundCommit(t *testing.T) {
+	dir := t.TempDir()
+	ws, err := workspace.NewLocalWorkspace(workspace.NewLocalWorkspaceOpt(dir))
+	if err != nil {
+		t.Fatalf("NewLocalWorkspace: %v", err)
+	}
+
+	initCmd := `git init && git config user.name "test" && git config user.email "test@example.com" && echo "v1" > a.txt && echo "v1" > b.txt && git add -A && git commit -m "init"`
+	if res, err := ws.RunCommand(context.Background(), workspace.CommandRequest{Command: initCmd}); err != nil || res.ExitCode != 0 {
+		t.Fatalf("git init failed: err=%v out=%s", err, res.Output)
+	}
+
+	// 制造 unstaged (a.txt) 和 untracked (c.txt) 变更。
+	if err := ws.WriteFile(context.Background(), "a.txt", []byte("v2\n"), 0o644); err != nil {
+		t.Fatalf("write a.txt: %v", err)
+	}
+	if err := ws.WriteFile(context.Background(), "c.txt", []byte("new\n"), 0o644); err != nil {
+		t.Fatalf("write c.txt: %v", err)
+	}
+
+	snap, err := inspectGitReview(context.Background(), ws)
+	if err != nil {
+		t.Fatalf("inspectGitReview: %v", err)
+	}
+	if snap.ReviewHash == "" || len(snap.Files) != 2 {
+		t.Fatalf("unexpected snap: %+v", snap)
+	}
+
+	// 模拟外部修改 b.txt，旧 review_hash 必须失效。
+	if err := ws.WriteFile(context.Background(), "b.txt", []byte("surprise\n"), 0o644); err != nil {
+		t.Fatalf("write b.txt: %v", err)
+	}
+	if _, err := commitReviewedFiles(context.Background(), ws, "stale commit", snap.ReviewHash, []string{"a.txt"}); err != errReviewStale {
+		t.Fatalf("expected errReviewStale, got %v", err)
+	}
+
+	// 刷新审阅后，只提交 a.txt，确保 b.txt 与 c.txt 保留在工作区未提交。
+	snap2, err := inspectGitReview(context.Background(), ws)
+	if err != nil {
+		t.Fatalf("inspectGitReview 2: %v", err)
+	}
+	if _, err := commitReviewedFiles(context.Background(), ws, "only a", snap2.ReviewHash, []string{"a.txt"}); err != nil {
+		t.Fatalf("commitReviewedFiles: %v", err)
+	}
+
+	after, err := inspectGitReview(context.Background(), ws)
+	if err != nil {
+		t.Fatalf("inspectGitReview after: %v", err)
+	}
+	if len(after.Files) != 2 {
+		t.Fatalf("expected b.txt and c.txt to remain uncommitted, got %+v", after.Files)
+	}
+}

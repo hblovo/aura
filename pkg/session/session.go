@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 
@@ -22,7 +23,7 @@ type InputMode string
 const (
 	// InputModeNormal 空闲时立即启动 Turn，忙碌时排入等待队列。
 	InputModeNormal InputMode = "normal"
-	// InputModeSteer 忙碌时注入当前活动 Turn 的下一次模型调用前；空闲时直接启动 Turn。
+	// InputModeSteer 忙碌时注入当前活动 Turn 的下一次模型调用前；若本轮来不及消费则自动转为下一轮，空闲时直接启动 Turn。
 	InputModeSteer InputMode = "steer"
 	// InputModeInterrupt 中断当前活动 Turn，并将本条输入置顶立即执行。
 	InputModeInterrupt InputMode = "interrupt"
@@ -50,6 +51,8 @@ const (
 
 // SessionEvent 是 Session 向订阅客户端实时推送的状态变化事实。
 type SessionEvent struct {
+	// Seq 是单调递增的事件位置序号，供客户端与 Snapshot.EventSeq 对齐去重与补拉。
+	Seq            uint64                `json:"seq"`
 	Type           EventType             `json:"type"`
 	ConversationID defs.ConversationID   `json:"conversation_id"`
 	SessionID      defs.SessionID        `json:"session_id"`
@@ -64,6 +67,7 @@ type SessionEvent struct {
 
 // Snapshot 是新接入客户端用于追平历史的完整只读视图。
 type Snapshot struct {
+	EventSeq         uint64                  `json:"event_seq"`
 	ConversationID   defs.ConversationID     `json:"conversation_id"`
 	SessionID        defs.SessionID          `json:"session_id"`
 	Status           Status                  `json:"status"`
@@ -73,7 +77,7 @@ type Snapshot struct {
 	PendingApprovals []*defs.ApprovalRequest `json:"pending_approvals,omitempty"`
 }
 
-// Subscription 表示一条实时事件订阅连接。
+// Subscription 表示一条实时事件订阅连接；当消费者落后导致缓冲溢出时，Events 会被关闭以触发客户端重同步。
 type Subscription struct {
 	Events      <-chan SessionEvent
 	Unsubscribe func()
@@ -91,7 +95,9 @@ type Session interface {
 	Interrupt(ctx context.Context) error
 	// ResolveApproval 响应一条挂起的高危工具调用审批请求。
 	ResolveApproval(ctx context.Context, approvalID string, approved bool) error
-	// GetSnapshot 返回当前历史条目与运行状态快照。
+	// GetStatus 返回轻量运行状态，避免列表查询复制整段历史。
+	GetStatus(ctx context.Context) (Status, error)
+	// GetSnapshot 返回当前历史条目与运行状态快照（深拷贝 Item 防止外部篡改）。
 	GetSnapshot(ctx context.Context) (Snapshot, error)
 	// Subscribe 订阅实时事件流；调用方不用时须调用 Unsubscribe 释放。
 	Subscribe(ctx context.Context) (*Subscription, error)
@@ -116,6 +122,12 @@ type interruptRequest struct {
 }
 
 func (interruptRequest) isSessionRequest() {}
+
+type statusRequest struct {
+	reply chan Status
+}
+
+func (statusRequest) isSessionRequest() {}
 
 type snapshotRequest struct {
 	reply chan Snapshot
@@ -218,6 +230,7 @@ type sessionImpl struct {
 	tasks      sync.WaitGroup
 
 	// 以下业务状态仅由 Run 事件循环单协程读写，无需加锁。
+	eventSeq         uint64
 	history          []*defs.Item
 	queuedInputs     []string
 	unreadSteers     []string
@@ -306,6 +319,11 @@ func (s *sessionImpl) Submit(ctx context.Context, text string, mode InputMode) e
 	if mode == "" {
 		mode = InputModeNormal
 	}
+	switch mode {
+	case InputModeNormal, InputModeSteer, InputModeInterrupt:
+	default:
+		return fmt.Errorf("invalid input mode %q", mode)
+	}
 	reply := make(chan error, 1)
 	if err := s.sendRequest(ctx, submitRequest{text: text, mode: mode, reply: reply}); err != nil {
 		return err
@@ -350,6 +368,21 @@ func (s *sessionImpl) ResolveApproval(ctx context.Context, approvalID string, ap
 		return ctx.Err()
 	case <-s.stopped:
 		return errors.New("session stopped")
+	}
+}
+
+func (s *sessionImpl) GetStatus(ctx context.Context) (Status, error) {
+	reply := make(chan Status, 1)
+	if err := s.sendRequest(ctx, statusRequest{reply: reply}); err != nil {
+		return StatusIdle, err
+	}
+	select {
+	case status := <-reply:
+		return status, nil
+	case <-ctx.Done():
+		return StatusIdle, ctx.Err()
+	case <-s.stopped:
+		return StatusIdle, errors.New("session stopped")
 	}
 }
 
@@ -410,7 +443,7 @@ func (s *sessionImpl) handleRequest(ctx context.Context, req sessionRequest, sto
 					ConversationID: s.opt.ConversationID,
 					SessionID:      s.opt.SessionID,
 					Status:         StatusRunning,
-					QueuedCount:    len(s.queuedInputs),
+					QueuedCount:    len(s.queuedInputs) + len(s.unreadSteers),
 				})
 			} else {
 				s.startTurn(ctx, r.text)
@@ -422,7 +455,7 @@ func (s *sessionImpl) handleRequest(ctx context.Context, req sessionRequest, sto
 			} else {
 				s.scheduleNextTurn(ctx)
 			}
-		default:
+		case InputModeNormal:
 			if s.activeTurnID == "" {
 				s.startTurn(ctx, r.text)
 			} else {
@@ -432,7 +465,7 @@ func (s *sessionImpl) handleRequest(ctx context.Context, req sessionRequest, sto
 					ConversationID: s.opt.ConversationID,
 					SessionID:      s.opt.SessionID,
 					Status:         StatusRunning,
-					QueuedCount:    len(s.queuedInputs),
+					QueuedCount:    len(s.queuedInputs) + len(s.unreadSteers),
 				})
 			}
 		}
@@ -444,9 +477,15 @@ func (s *sessionImpl) handleRequest(ctx context.Context, req sessionRequest, sto
 		}
 		r.reply <- nil
 
+	case statusRequest:
+		if s.activeTurnID != "" {
+			r.reply <- StatusRunning
+		} else {
+			r.reply <- StatusIdle
+		}
+
 	case snapshotRequest:
-		itemsCopy := make([]*defs.Item, len(s.history))
-		copy(itemsCopy, s.history)
+		itemsCopy := cloneItems(s.history)
 		approvals := make([]*defs.ApprovalRequest, 0, len(s.pendingApprovals))
 		for _, p := range s.pendingApprovals {
 			cp := p.req
@@ -457,11 +496,12 @@ func (s *sessionImpl) handleRequest(ctx context.Context, req sessionRequest, sto
 			status = StatusRunning
 		}
 		r.reply <- Snapshot{
+			EventSeq:         s.eventSeq,
 			ConversationID:   s.opt.ConversationID,
 			SessionID:        s.opt.SessionID,
 			Status:           status,
 			ActiveTurnID:     s.activeTurnID,
-			QueuedCount:      len(s.queuedInputs),
+			QueuedCount:      len(s.queuedInputs) + len(s.unreadSteers),
 			Items:            itemsCopy,
 			PendingApprovals: approvals,
 		}
@@ -507,7 +547,7 @@ func (s *sessionImpl) handleRequest(ctx context.Context, req sessionRequest, sto
 			TurnID:         s.activeTurnID,
 			Approval:       &cp,
 			Status:         StatusRunning,
-			QueuedCount:    len(s.queuedInputs),
+			QueuedCount:    len(s.queuedInputs) + len(s.unreadSteers),
 		})
 
 	case resolveApprovalRequest:
@@ -528,7 +568,7 @@ func (s *sessionImpl) handleRequest(ctx context.Context, req sessionRequest, sto
 			Approval:       &cp,
 			Approved:       &decision,
 			Status:         StatusRunning,
-			QueuedCount:    len(s.queuedInputs),
+			QueuedCount:    len(s.queuedInputs) + len(s.unreadSteers),
 		})
 		r.reply <- nil
 	}
@@ -543,9 +583,9 @@ func (s *sessionImpl) handleTurnEvent(ctx context.Context, ev turnEvent, stoppin
 			ConversationID: s.opt.ConversationID,
 			SessionID:      s.opt.SessionID,
 			TurnID:         e.turnID,
-			Item:           e.item,
+			Item:           cloneItem(e.item),
 			Status:         StatusRunning,
-			QueuedCount:    len(s.queuedInputs),
+			QueuedCount:    len(s.queuedInputs) + len(s.unreadSteers),
 		})
 	case turnFinishedEvent:
 		if s.activeTurnID == e.turnID {
@@ -558,6 +598,11 @@ func (s *sessionImpl) handleTurnEvent(ctx context.Context, ev turnEvent, stoppin
 			case pending.reply <- false:
 			default:
 			}
+		}
+		// 本轮未能消费的补充输入自动回滚到队列头部，保证每条已接受补充都会被执行。
+		if len(s.unreadSteers) > 0 {
+			s.queuedInputs = append(s.unreadSteers, s.queuedInputs...)
+			s.unreadSteers = nil
 		}
 		errMsg := ""
 		if e.err != nil {
@@ -593,8 +638,7 @@ func (s *sessionImpl) startTurn(ctx context.Context, prompt string) {
 	s.activeTurnID = turnID
 	s.cancelActiveTurn = cancel
 
-	historySnapshot := make([]*defs.Item, len(s.history))
-	copy(historySnapshot, s.history)
+	historySnapshot := cloneItems(s.history)
 
 	s.broadcast(SessionEvent{
 		Type:           EventTurnStarted,
@@ -602,7 +646,7 @@ func (s *sessionImpl) startTurn(ctx context.Context, prompt string) {
 		SessionID:      s.opt.SessionID,
 		TurnID:         turnID,
 		Status:         StatusRunning,
-		QueuedCount:    len(s.queuedInputs),
+		QueuedCount:    len(s.queuedInputs) + len(s.unreadSteers),
 	})
 
 	opt := agent.NewAgentOpt(s.opt.Model, s.opt.Workspace, s.opt.LogStorage)
@@ -694,11 +738,16 @@ func (s *sessionImpl) loadHistory(ctx context.Context) error {
 	return nil
 }
 
+// broadcast 递增事件序号并推送；当慢消费者缓冲已满时关闭并剔除该订阅，促使客户端通过快照重同步而非静默丢事件。
 func (s *sessionImpl) broadcast(ev SessionEvent) {
-	for _, ch := range s.subscribers {
+	s.eventSeq++
+	ev.Seq = s.eventSeq
+	for id, ch := range s.subscribers {
 		select {
 		case ch <- ev:
 		default:
+			delete(s.subscribers, id)
+			close(ch)
 		}
 	}
 }
@@ -708,4 +757,39 @@ func (s *sessionImpl) closeAllSubscribers() {
 		delete(s.subscribers, id)
 		close(ch)
 	}
+}
+
+func cloneItems(items []*defs.Item) []*defs.Item {
+	out := make([]*defs.Item, len(items))
+	for i, item := range items {
+		out[i] = cloneItem(item)
+	}
+	return out
+}
+
+func cloneItem(item *defs.Item) *defs.Item {
+	if item == nil {
+		return nil
+	}
+	cp := *item
+	if item.Message != nil {
+		m := *item.Message
+		cp.Message = &m
+	}
+	if item.ToolCall != nil {
+		tc := *item.ToolCall
+		if item.ToolCall.Arguments != nil {
+			tc.Arguments = append(json.RawMessage(nil), item.ToolCall.Arguments...)
+		}
+		cp.ToolCall = &tc
+	}
+	if item.ToolResult != nil {
+		tr := *item.ToolResult
+		cp.ToolResult = &tr
+	}
+	if item.Error != nil {
+		e := *item.Error
+		cp.Error = &e
+	}
+	return &cp
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sort"
 	"sync"
 	"time"
@@ -18,7 +19,7 @@ import (
 
 const metadataStreamID storage.StreamID = "metadata"
 
-// ConversationSummary 是对话列表展示与持久化的元信息。
+// ConversationSummary 是对话列表展示与持久化的不可变元信息摘要。
 type ConversationSummary struct {
 	ID            defs.ConversationID `json:"id"`
 	RootSessionID defs.SessionID      `json:"root_session_id"`
@@ -33,7 +34,7 @@ type Runtime interface {
 	Run(ctx context.Context) error
 	// CreateConversation 创建一个新对话并启动其根 Session。
 	CreateConversation(ctx context.Context, title string) (ConversationSummary, error)
-	// DeleteConversation 停止并删除指定对话及其持久化日志。
+	// DeleteConversation 按“拒绝新写入 -> 等待 Session 退出 -> 删除存储 -> 移出内存”的顺序删除对话。
 	DeleteConversation(ctx context.Context, id defs.ConversationID) error
 	// ListConversations 按创建时间倒序返回全部对话摘要。
 	ListConversations(ctx context.Context) ([]ConversationSummary, error)
@@ -78,8 +79,10 @@ type runtimeConversation struct {
 	rootSessionID defs.SessionID
 	title         string
 	createdAt     int64
+	deleting      bool
 	session       session.Session
 	cancel        context.CancelFunc
+	done          chan struct{}
 }
 
 type runtimeImpl struct {
@@ -87,6 +90,7 @@ type runtimeImpl struct {
 
 	mu            sync.RWMutex
 	runCtx        context.Context
+	startErr      error
 	conversations map[defs.ConversationID]*runtimeConversation
 	tasks         sync.WaitGroup
 	started       chan struct{}
@@ -116,6 +120,11 @@ func (r *runtimeImpl) Run(ctx context.Context) error {
 	r.mu.Unlock()
 
 	if err := r.restoreConversations(ctx); err != nil {
+		r.mu.Lock()
+		r.startErr = err
+		r.mu.Unlock()
+		close(r.started)
+		r.tasks.Wait()
 		return err
 	}
 
@@ -126,10 +135,8 @@ func (r *runtimeImpl) Run(ctx context.Context) error {
 }
 
 func (r *runtimeImpl) CreateConversation(ctx context.Context, title string) (ConversationSummary, error) {
-	select {
-	case <-r.started:
-	case <-ctx.Done():
-		return ConversationSummary{}, ctx.Err()
+	if err := r.waitStarted(ctx); err != nil {
+		return ConversationSummary{}, err
 	}
 
 	meta := persistedConversationMeta{
@@ -153,53 +160,85 @@ func (r *runtimeImpl) CreateConversation(ctx context.Context, title string) (Con
 	return ConversationSummary{
 		ID:            rec.id,
 		RootSessionID: rec.rootSessionID,
-		Title:         rec.title,
+		Title:         meta.Title,
 		CreatedAt:     rec.createdAt,
 		Status:        session.StatusIdle,
 	}, nil
 }
 
 func (r *runtimeImpl) DeleteConversation(ctx context.Context, id defs.ConversationID) error {
+	if err := r.waitStarted(ctx); err != nil {
+		return err
+	}
+
 	r.mu.Lock()
 	rec, ok := r.conversations[id]
-	if ok {
-		delete(r.conversations, id)
-	}
-	r.mu.Unlock()
-
-	if !ok {
+	if !ok || rec.deleting {
+		r.mu.Unlock()
 		return errors.New("conversation not found")
 	}
-	if rec.cancel != nil {
-		rec.cancel()
+	rec.deleting = true
+	cancel := rec.cancel
+	done := rec.done
+	r.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
 	}
-	return r.opt.LogStorage.DeletePath(ctx, storage.StreamPath(id))
+	if done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
+	if err := r.opt.LogStorage.DeletePath(ctx, storage.StreamPath(id)); err != nil {
+		return err
+	}
+
+	r.mu.Lock()
+	delete(r.conversations, id)
+	r.mu.Unlock()
+	return nil
 }
 
 func (r *runtimeImpl) ListConversations(ctx context.Context) ([]ConversationSummary, error) {
 	if err := r.waitStarted(ctx); err != nil {
 		return nil, err
 	}
+
+	type listItem struct {
+		summary ConversationSummary
+		sess    session.Session
+	}
+
+	// 在读锁内完整复制不可变摘要字段，避免与并发更新标题产生数据竞争。
 	r.mu.RLock()
-	records := make([]*runtimeConversation, 0, len(r.conversations))
+	items := make([]listItem, 0, len(r.conversations))
 	for _, rec := range r.conversations {
-		records = append(records, rec)
+		if rec.deleting {
+			continue
+		}
+		items = append(items, listItem{
+			summary: ConversationSummary{
+				ID:            rec.id,
+				RootSessionID: rec.rootSessionID,
+				Title:         rec.title,
+				CreatedAt:     rec.createdAt,
+				Status:        session.StatusIdle,
+			},
+			sess: rec.session,
+		})
 	}
 	r.mu.RUnlock()
 
-	summaries := make([]ConversationSummary, 0, len(records))
-	for _, rec := range records {
-		status := session.StatusIdle
-		if snap, err := rec.session.GetSnapshot(ctx); err == nil {
-			status = snap.Status
+	summaries := make([]ConversationSummary, 0, len(items))
+	for _, item := range items {
+		if status, err := item.sess.GetStatus(ctx); err == nil {
+			item.summary.Status = status
 		}
-		summaries = append(summaries, ConversationSummary{
-			ID:            rec.id,
-			RootSessionID: rec.rootSessionID,
-			Title:         rec.title,
-			CreatedAt:     rec.createdAt,
-			Status:        status,
-		})
+		summaries = append(summaries, item.summary)
 	}
 	sort.Slice(summaries, func(i, j int) bool {
 		return summaries[i].CreatedAt > summaries[j].CreatedAt
@@ -223,24 +262,33 @@ func (r *runtimeImpl) SubmitInput(ctx context.Context, id defs.ConversationID, t
 
 	var updatedMeta *persistedConversationMeta
 	r.mu.Lock()
+	if rec.deleting {
+		r.mu.Unlock()
+		return errors.New("conversation is being deleted")
+	}
 	if rec.title == "New Conversation" && len(text) > 0 {
-		runes := []rune(text)
-		if len(runes) > 36 {
-			rec.title = string(runes[:36]) + "…"
-		} else {
-			rec.title = text
+		newTitle := text
+		if runes := []rune(text); len(runes) > 36 {
+			newTitle = string(runes[:36]) + "…"
 		}
 		updatedMeta = &persistedConversationMeta{
 			ID:            rec.id,
 			RootSessionID: rec.rootSessionID,
-			Title:         rec.title,
+			Title:         newTitle,
 			CreatedAt:     rec.createdAt,
 		}
 	}
 	r.mu.Unlock()
 
 	if updatedMeta != nil {
-		_ = r.persistMeta(ctx, *updatedMeta)
+		if err := r.persistMeta(ctx, *updatedMeta); err != nil {
+			return fmt.Errorf("persist conversation title: %w", err)
+		}
+		r.mu.Lock()
+		if rec.title == "New Conversation" {
+			rec.title = updatedMeta.Title
+		}
+		r.mu.Unlock()
 	}
 	return rec.session.Submit(ctx, text, mode)
 }
@@ -272,24 +320,29 @@ func (r *runtimeImpl) Subscribe(ctx context.Context, id defs.ConversationID) (*s
 func (r *runtimeImpl) restoreConversations(ctx context.Context) error {
 	paths, err := r.opt.LogStorage.ListPaths(ctx)
 	if err != nil {
-		return err
+		return fmt.Errorf("list conversation paths: %w", err)
 	}
 	for _, p := range paths {
 		page, err := r.opt.LogStorage.List(ctx, storage.ListLogEntriesRequest{
 			Path:     p,
 			StreamID: metadataStreamID,
 		})
-		if err != nil || len(page.Items) == 0 {
+		if err != nil {
+			return fmt.Errorf("read metadata for %s: %w", p, err)
+		}
+		if len(page.Items) == 0 {
 			continue
 		}
 		var meta persistedConversationMeta
 		if err := json.Unmarshal(page.Items[len(page.Items)-1].Payload, &meta); err != nil {
-			continue
+			return fmt.Errorf("corrupt metadata for %s: %w", p, err)
 		}
 		if meta.ID == "" || meta.RootSessionID == "" {
-			continue
+			return fmt.Errorf("incomplete metadata for %s", p)
 		}
-		_, _ = r.openConversation(meta)
+		if _, err := r.openConversation(meta); err != nil {
+			return fmt.Errorf("restore conversation %s: %w", meta.ID, err)
+		}
 	}
 	return nil
 }
@@ -309,6 +362,7 @@ func (r *runtimeImpl) openConversation(meta persistedConversationMeta) (*runtime
 		return nil, errors.New("runtime is stopping")
 	}
 	sessCtx, cancel := context.WithCancel(runCtx)
+	done := make(chan struct{})
 	record := &runtimeConversation{
 		id:            meta.ID,
 		rootSessionID: meta.RootSessionID,
@@ -316,6 +370,7 @@ func (r *runtimeImpl) openConversation(meta persistedConversationMeta) (*runtime
 		createdAt:     meta.CreatedAt,
 		session:       sess,
 		cancel:        cancel,
+		done:          done,
 	}
 	r.conversations[meta.ID] = record
 	r.tasks.Add(1)
@@ -323,6 +378,7 @@ func (r *runtimeImpl) openConversation(meta persistedConversationMeta) (*runtime
 
 	go func() {
 		defer r.tasks.Done()
+		defer close(done)
 		defer cancel()
 		_ = sess.Run(sessCtx)
 	}()
@@ -341,7 +397,10 @@ func (r *runtimeImpl) persistMeta(ctx context.Context, meta persistedConversatio
 func (r *runtimeImpl) waitStarted(ctx context.Context) error {
 	select {
 	case <-r.started:
-		return nil
+		r.mu.RLock()
+		err := r.startErr
+		r.mu.RUnlock()
+		return err
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -353,6 +412,9 @@ func (r *runtimeImpl) getConversation(ctx context.Context, id defs.ConversationI
 	}
 	r.mu.RLock()
 	rec, ok := r.conversations[id]
+	if ok && rec.deleting {
+		ok = false
+	}
 	r.mu.RUnlock()
 	if !ok {
 		return nil, errors.New("conversation not found")

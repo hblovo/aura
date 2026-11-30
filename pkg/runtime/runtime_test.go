@@ -181,3 +181,52 @@ loop:
 		t.Fatalf("expected restored history to include rejected tool result")
 	}
 }
+
+// TestRuntimeConcurrentListAndFirstSubmit 回归验证 R1：并发列会话与首次提交改标题无 data race。
+func TestRuntimeConcurrentListAndFirstSubmit(t *testing.T) {
+	ws, err := workspace.NewLocalWorkspace(workspace.NewLocalWorkspaceOpt(t.TempDir()))
+	if err != nil {
+		t.Fatalf("NewLocalWorkspace: %v", err)
+	}
+	store, err := file.NewFileLogStorage(file.NewFileLogStorageOpt(t.TempDir()))
+	if err != nil {
+		t.Fatalf("NewFileLogStorage: %v", err)
+	}
+	rt, err := NewRuntime(NewRuntimeOpt(echoModel{}, ws, store))
+	if err != nil {
+		t.Fatalf("NewRuntime: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- rt.Run(ctx) }()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	conv, err := rt.CreateConversation(context.Background(), "")
+	if err != nil {
+		t.Fatalf("CreateConversation: %v", err)
+	}
+
+	errCh := make(chan error, 2)
+	go func() {
+		for range 20 {
+			if _, err := rt.ListConversations(context.Background()); err != nil {
+				errCh <- err
+				return
+			}
+		}
+		errCh <- nil
+	}()
+	go func() {
+		errCh <- rt.SubmitInput(context.Background(), conv.ID, "first title message", session.InputModeNormal)
+	}()
+
+	for range 2 {
+		if err := <-errCh; err != nil {
+			t.Fatalf("concurrent op failed: %v", err)
+		}
+	}
+}

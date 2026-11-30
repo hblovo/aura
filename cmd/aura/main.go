@@ -104,11 +104,16 @@ func runServe(args []string) error {
 		return err
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	runCtx, cancelRun := context.WithCancel(sigCtx)
+	defer cancelRun()
 
 	rtDone := make(chan error, 1)
-	go func() { rtDone <- rt.Run(ctx) }()
+	go func() { rtDone <- rt.Run(runCtx) }()
+
+	srvDone := make(chan error, 1)
+	go func() { srvDone <- srv.Run(runCtx) }()
 
 	localURL := fmt.Sprintf("http://%s/#token=%s", *addr, token)
 	fmt.Printf("Aura Runtime listening on http://%s (%s)\n", *addr, modeDesc)
@@ -120,13 +125,30 @@ func runServe(args []string) error {
 		}
 	}
 
-	srvErr := srv.Run(ctx)
-	stop()
-	<-rtDone
-	if srvErr != nil && ctx.Err() == nil {
-		return srvErr
+	var firstErr error
+	select {
+	case err := <-srvDone:
+		cancelRun()
+		rtErr := <-rtDone
+		if sigCtx.Err() == nil {
+			if err != nil {
+				firstErr = err
+			} else if rtErr != nil && rtErr != context.Canceled {
+				firstErr = rtErr
+			}
+		}
+	case err := <-rtDone:
+		cancelRun()
+		srvErr := <-srvDone
+		if sigCtx.Err() == nil {
+			if err != nil {
+				firstErr = err
+			} else if srvErr != nil && srvErr != context.Canceled {
+				firstErr = srvErr
+			}
+		}
 	}
-	return nil
+	return firstErr
 }
 
 func loadOrCreateToken(tokenFile, override string) (string, error) {

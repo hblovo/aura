@@ -1,7 +1,6 @@
 package workspace
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -11,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -92,17 +92,40 @@ func (w *localWorkspaceImpl) WriteFile(ctx context.Context, path string, content
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	target := w.resolvePath(path)
-	if !w.isWithinRoot(target) {
-		return ErrOutsideWorkspace
-	}
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+	rel, err := w.relativeWithinRoot(path)
+	if err != nil {
 		return err
 	}
 	if mode == 0 {
 		mode = 0o644
 	}
-	return os.WriteFile(target, content, mode)
+
+	root, err := os.OpenRoot(w.opt.RootDirectory)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+
+	// 逐层在有根目录内创建父目录，防止通过符号链接逃逸到根目录之外。
+	dir := filepath.Dir(rel)
+	if dir != "." && dir != "" {
+		if err := mkdirAllInRoot(root, dir); err != nil {
+			return err
+		}
+	}
+
+	f, err := root.OpenFile(rel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	if err != nil {
+		if isRootEscapeError(err) {
+			return ErrOutsideWorkspace
+		}
+		return err
+	}
+	if _, err := f.Write(content); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
 }
 
 func (w *localWorkspaceImpl) ReadDirectory(ctx context.Context, path string) ([]DirectoryEntry, error) {
@@ -149,9 +172,10 @@ func (w *localWorkspaceImpl) RunCommand(ctx context.Context, request CommandRequ
 	cmd.Dir = dir
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
-	var output bytes.Buffer
-	cmd.Stdout = &output
-	cmd.Stderr = &output
+	// 执行期间即限制内存保留上限，同时持续排空管道防止子进程阻塞。
+	output := newLimitedBuffer(defaultOutputLimit)
+	cmd.Stdout = output
+	cmd.Stderr = output
 
 	if err := cmd.Start(); err != nil {
 		return CommandResult{}, err
@@ -174,12 +198,6 @@ func (w *localWorkspaceImpl) RunCommand(ctx context.Context, request CommandRequ
 		waitErr = <-done
 	}
 
-	raw := output.Bytes()
-	truncated := len(raw) > defaultOutputLimit
-	if truncated {
-		raw = raw[:defaultOutputLimit]
-	}
-
 	exitCode := 0
 	if waitErr != nil {
 		var exitErr *exec.ExitError
@@ -190,8 +208,9 @@ func (w *localWorkspaceImpl) RunCommand(ctx context.Context, request CommandRequ
 		}
 	}
 
+	raw, truncated := output.Snapshot()
 	return CommandResult{
-		Output:    string(raw),
+		Output:    raw,
 		ExitCode:  exitCode,
 		TimedOut:  timedOut,
 		Truncated: truncated,
@@ -208,10 +227,91 @@ func (w *localWorkspaceImpl) resolvePath(path string) string {
 	return filepath.Clean(filepath.Join(w.opt.RootDirectory, path))
 }
 
-func (w *localWorkspaceImpl) isWithinRoot(target string) bool {
+func (w *localWorkspaceImpl) relativeWithinRoot(path string) (string, error) {
+	target := w.resolvePath(path)
 	rel, err := filepath.Rel(w.opt.RootDirectory, target)
 	if err != nil {
+		return "", ErrOutsideWorkspace
+	}
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", ErrOutsideWorkspace
+	}
+	return rel, nil
+}
+
+func mkdirAllInRoot(root *os.Root, relDir string) error {
+	parts := strings.Split(filepath.Clean(relDir), string(filepath.Separator))
+	cur := ""
+	for _, p := range parts {
+		if p == "" || p == "." {
+			continue
+		}
+		if cur == "" {
+			cur = p
+		} else {
+			cur = filepath.Join(cur, p)
+		}
+		if err := root.Mkdir(cur, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
+			if isRootEscapeError(err) {
+				return ErrOutsideWorkspace
+			}
+			// 已存在且为目录时继续，否则返回错误（例如符号链接指向根外）。
+			info, statErr := root.Stat(cur)
+			if statErr != nil {
+				if isRootEscapeError(statErr) {
+					return ErrOutsideWorkspace
+				}
+				return err
+			}
+			if !info.IsDir() {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func isRootEscapeError(err error) bool {
+	if err == nil {
 		return false
 	}
-	return rel == "." || (!strings.HasPrefix(rel, ".."+string(filepath.Separator)) && rel != "..")
+	msg := err.Error()
+	return strings.Contains(msg, "escapes from parent") || strings.Contains(msg, "outside")
+}
+
+// limitedBuffer 在写入期间即截断并丢弃超出上限的字节，保证内存占用有严格上界。
+type limitedBuffer struct {
+	mu        sync.Mutex
+	limit     int
+	buf       []byte
+	truncated bool
+}
+
+func newLimitedBuffer(limit int) *limitedBuffer {
+	return &limitedBuffer{limit: limit}
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	remaining := b.limit - len(b.buf)
+	if remaining <= 0 {
+		if len(p) > 0 {
+			b.truncated = true
+		}
+		return len(p), nil
+	}
+	if len(p) > remaining {
+		b.buf = append(b.buf, p[:remaining]...)
+		b.truncated = true
+	} else {
+		b.buf = append(b.buf, p...)
+	}
+	return len(p), nil
+}
+
+func (b *limitedBuffer) Snapshot() (string, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return string(b.buf), b.truncated
 }

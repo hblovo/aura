@@ -7,6 +7,7 @@ import (
 	"embed"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
 	"net/http"
 	"strings"
@@ -158,7 +159,10 @@ func (s *serverImpl) handleCreateConversation(w http.ResponseWriter, r *http.Req
 	var body struct {
 		Title string `json:"title"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&body)
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
 	conv, err := s.opt.Runtime.CreateConversation(r.Context(), body.Title)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -234,26 +238,12 @@ func (s *serverImpl) handleGitStatus(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "workspace not configured"})
 		return
 	}
-	statusRes, err := s.opt.Workspace.RunCommand(r.Context(), workspace.CommandRequest{
-		Command: "git status --short",
-		Timeout: 10 * time.Second,
-	})
+	snap, err := inspectGitReview(r.Context(), s.opt.Workspace)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	diffRes, err := s.opt.Workspace.RunCommand(r.Context(), workspace.CommandRequest{
-		Command: "git diff",
-		Timeout: 10 * time.Second,
-	})
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"status": strings.TrimSpace(statusRes.Output),
-		"diff":   diffRes.Output,
-	})
+	writeJSON(w, http.StatusOK, snap)
 }
 
 func (s *serverImpl) handleGitCommit(w http.ResponseWriter, r *http.Request) {
@@ -262,26 +252,24 @@ func (s *serverImpl) handleGitCommit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Message string `json:"message"`
+		Message    string   `json:"message"`
+		ReviewHash string   `json:"review_hash"`
+		Files      []string `json:"files"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.Message) == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "commit message is required"})
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 		return
 	}
-	quoted := "'" + strings.ReplaceAll(strings.TrimSpace(body.Message), "'", "'\\''") + "'"
-	res, err := s.opt.Workspace.RunCommand(r.Context(), workspace.CommandRequest{
-		Command: "git add -A && git commit -m " + quoted,
-		Timeout: 20 * time.Second,
-	})
+	out, err := commitReviewedFiles(r.Context(), s.opt.Workspace, body.Message, body.ReviewHash, body.Files)
+	if errors.Is(err, errReviewStale) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		return
+	}
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	if res.ExitCode != 0 {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": strings.TrimSpace(res.Output)})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]string{"output": strings.TrimSpace(res.Output)})
+	writeJSON(w, http.StatusOK, map[string]string{"output": out})
 }
 
 func (s *serverImpl) handleWebSocket(w http.ResponseWriter, r *http.Request) {
