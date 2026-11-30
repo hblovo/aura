@@ -1,0 +1,24 @@
+# Binaries & build artifacts
+/bin/
+/dist/
+*.exe
+*.out
+*.test
+
+# Local data & config
+.aura/
+*.db
+*.db-shm
+*.db-wal
+.env
+.env.local
+
+# Web / Node
+web/node_modules/
+web/dist/
+web/.vite/
+
+# OS & Editor
+.DS_Store
+.idea/
+.vscode/
