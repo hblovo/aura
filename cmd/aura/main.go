@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 	"github.com/hblovo/aura/pkg/runtime"
 	"github.com/hblovo/aura/pkg/storage/file"
 	"github.com/hblovo/aura/pkg/workspace"
+	qrcode "github.com/skip2/go-qrcode"
 )
 
 func main() {
@@ -95,7 +97,9 @@ func runServe(args []string) error {
 	if err != nil {
 		return err
 	}
-	srv, err := server.NewServer(server.NewServerOpt(*addr, token, rt))
+	srvOpt := server.NewServerOpt(*addr, token, rt)
+	srvOpt.Workspace = ws
+	srv, err := server.NewServer(srvOpt)
 	if err != nil {
 		return err
 	}
@@ -106,8 +110,15 @@ func runServe(args []string) error {
 	rtDone := make(chan error, 1)
 	go func() { rtDone <- rt.Run(ctx) }()
 
+	localURL := fmt.Sprintf("http://%s/#token=%s", *addr, token)
 	fmt.Printf("Aura Runtime listening on http://%s (%s)\n", *addr, modeDesc)
-	fmt.Printf("Open PWA: http://%s/#token=%s\n", *addr, token)
+	fmt.Printf("Open PWA: %s\n", localURL)
+	if lanURL := buildLANURL(*addr, token); lanURL != "" {
+		fmt.Printf("Mobile LAN URL: %s\n", lanURL)
+		if qr, err := qrcode.New(lanURL, qrcode.Medium); err == nil {
+			fmt.Println(qr.ToSmallString(false))
+		}
+	}
 
 	srvErr := srv.Run(ctx)
 	stop()
@@ -135,6 +146,34 @@ func loadOrCreateToken(tokenFile, override string) (string, error) {
 		return "", err
 	}
 	return generated, nil
+}
+
+func buildLANURL(addr, token string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || (host != "0.0.0.0" && host != "" && host != "::") {
+		return ""
+	}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return ""
+	}
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			ipNet, ok := a.(*net.IPNet)
+			if !ok || ipNet.IP.To4() == nil || ipNet.IP.IsLoopback() {
+				continue
+			}
+			return fmt.Sprintf("http://%s:%s/#token=%s", ipNet.IP.String(), port, token)
+		}
+	}
+	return ""
 }
 
 func buildModelClient() (agent.ModelClient, string, error) {

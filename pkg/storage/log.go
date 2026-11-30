@@ -50,6 +50,8 @@ type LogStorage interface {
 	Append(ctx context.Context, path StreamPath, streamID StreamID, payloads ...json.RawMessage) ([]LogEntryInfo, error)
 	// List 按序号升序分页读取日志流；流不存在时返回空页。
 	List(ctx context.Context, request ListLogEntriesRequest) (Page[LogEntry, Ordinal], error)
+	// ListPaths 返回所有已存在的日志目录，按名称升序排列。
+	ListPaths(ctx context.Context) ([]StreamPath, error)
 	// DeletePath 删除指定 Path 下的全部日志流；不存在时不报错。
 	DeletePath(ctx context.Context, path StreamPath) error
 }

@@ -16,6 +16,7 @@ import (
 	"github.com/hblovo/aura/pkg/defs"
 	"github.com/hblovo/aura/pkg/runtime"
 	"github.com/hblovo/aura/pkg/session"
+	"github.com/hblovo/aura/pkg/workspace"
 )
 
 //go:embed web/*
@@ -31,9 +32,10 @@ type Server interface {
 
 // ServerOpt 是服务端启动所需的只读配置。
 type ServerOpt struct {
-	Addr    string
-	Token   string
-	Runtime runtime.Runtime
+	Addr      string
+	Token     string
+	Runtime   runtime.Runtime
+	Workspace workspace.Workspace
 }
 
 // NewServerOpt 构造服务端配置。
@@ -102,8 +104,12 @@ func (s *serverImpl) buildRouter() http.Handler {
 	mux.HandleFunc("GET /api/v1/conversations", s.withAuth(s.handleListConversations))
 	mux.HandleFunc("POST /api/v1/conversations", s.withAuth(s.handleCreateConversation))
 	mux.HandleFunc("GET /api/v1/conversations/{id}", s.withAuth(s.handleGetConversation))
+	mux.HandleFunc("DELETE /api/v1/conversations/{id}", s.withAuth(s.handleDeleteConversation))
 	mux.HandleFunc("POST /api/v1/conversations/{id}/messages", s.withAuth(s.handleSubmitMessage))
 	mux.HandleFunc("POST /api/v1/conversations/{id}/interrupt", s.withAuth(s.handleInterrupt))
+	mux.HandleFunc("POST /api/v1/conversations/{id}/approvals/{approval_id}", s.withAuth(s.handleResolveApproval))
+	mux.HandleFunc("GET /api/v1/git/status", s.withAuth(s.handleGitStatus))
+	mux.HandleFunc("POST /api/v1/git/commit", s.withAuth(s.handleGitCommit))
 	mux.HandleFunc("GET /api/v1/ws", s.handleWebSocket)
 
 	webSub, err := fs.Sub(embeddedWebFS, "web")
@@ -195,6 +201,87 @@ func (s *serverImpl) handleInterrupt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *serverImpl) handleDeleteConversation(w http.ResponseWriter, r *http.Request) {
+	id := defs.ConversationID(r.PathValue("id"))
+	if err := s.opt.Runtime.DeleteConversation(r.Context(), id); err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *serverImpl) handleResolveApproval(w http.ResponseWriter, r *http.Request) {
+	id := defs.ConversationID(r.PathValue("id"))
+	approvalID := r.PathValue("approval_id")
+	var body struct {
+		Approved bool `json:"approved"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if err := s.opt.Runtime.ResolveApproval(r.Context(), id, approvalID, body.Approved); err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *serverImpl) handleGitStatus(w http.ResponseWriter, r *http.Request) {
+	if s.opt.Workspace == nil {
+		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "workspace not configured"})
+		return
+	}
+	statusRes, err := s.opt.Workspace.RunCommand(r.Context(), workspace.CommandRequest{
+		Command: "git status --short",
+		Timeout: 10 * time.Second,
+	})
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	diffRes, err := s.opt.Workspace.RunCommand(r.Context(), workspace.CommandRequest{
+		Command: "git diff",
+		Timeout: 10 * time.Second,
+	})
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status": strings.TrimSpace(statusRes.Output),
+		"diff":   diffRes.Output,
+	})
+}
+
+func (s *serverImpl) handleGitCommit(w http.ResponseWriter, r *http.Request) {
+	if s.opt.Workspace == nil {
+		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "workspace not configured"})
+		return
+	}
+	var body struct {
+		Message string `json:"message"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.Message) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "commit message is required"})
+		return
+	}
+	quoted := "'" + strings.ReplaceAll(strings.TrimSpace(body.Message), "'", "'\\''") + "'"
+	res, err := s.opt.Workspace.RunCommand(r.Context(), workspace.CommandRequest{
+		Command: "git add -A && git commit -m " + quoted,
+		Timeout: 20 * time.Second,
+	})
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if res.ExitCode != 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": strings.TrimSpace(res.Output)})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"output": strings.TrimSpace(res.Output)})
 }
 
 func (s *serverImpl) handleWebSocket(w http.ResponseWriter, r *http.Request) {

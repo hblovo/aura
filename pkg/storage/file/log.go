@@ -156,6 +156,30 @@ func (s *fileLogStorageImpl) List(ctx context.Context, request storage.ListLogEn
 	return storage.Page[storage.LogEntry, storage.Ordinal]{Items: items, Next: next}, nil
 }
 
+func (s *fileLogStorageImpl) ListPaths(ctx context.Context) ([]storage.StreamPath, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	entries, err := os.ReadDir(s.opt.RootDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	paths := make([]storage.StreamPath, 0, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() && validateSegment(entry.Name()) == nil {
+			paths = append(paths, storage.StreamPath(entry.Name()))
+		}
+	}
+	return paths, nil
+}
+
 func (s *fileLogStorageImpl) DeletePath(ctx context.Context, path storage.StreamPath) error {
 	if err := ctx.Err(); err != nil {
 		return err

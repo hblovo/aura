@@ -44,6 +44,15 @@ const (
 	ItemKindError      ItemKind = "error"
 )
 
+// ApprovalRequest 描述一次需要操作者确认的高危工具调用。
+type ApprovalRequest struct {
+	ID       string `json:"id"`
+	CallID   string `json:"call_id"`
+	ToolName string `json:"tool_name"`
+	Summary  string `json:"summary"`
+	Reason   string `json:"reason"`
+}
+
 // Role 标识消息发送方角色。
 type Role string
 

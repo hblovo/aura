@@ -82,9 +82,11 @@ type AgentOpt struct {
 	InitialHistory []*defs.Item
 	// DrainSteer 在每次调用模型前被调用，取出运行期间收到的补充输入并注入时间线。
 	DrainSteer func() []string
-	Model      ModelClient
-	Workspace  workspace.Workspace
-	LogStorage storage.LogStorage
+	// ApproveTool 在高危工具调用前向宿主请求确认；返回 false 时拦截该调用。
+	ApproveTool func(ctx context.Context, req defs.ApprovalRequest) (bool, error)
+	Model       ModelClient
+	Workspace   workspace.Workspace
+	LogStorage  storage.LogStorage
 }
 
 // NewAgentOpt 构造最小必填的 Agent 配置。
@@ -335,6 +337,21 @@ func (a *agentImpl) executeSingleTool(ctx context.Context, call *defs.ToolCall) 
 		if err := json.Unmarshal(call.Arguments, &args); err != nil {
 			return toolError(call, fmt.Sprintf("invalid arguments: %v", err))
 		}
+		if reason, risky := detectDangerousCommand(args.Command); risky && a.opt.ApproveTool != nil {
+			approved, err := a.opt.ApproveTool(ctx, defs.ApprovalRequest{
+				ID:       defs.NewID("appr"),
+				CallID:   call.CallID,
+				ToolName: call.Name,
+				Summary:  args.Command,
+				Reason:   reason,
+			})
+			if err != nil {
+				return toolError(call, fmt.Sprintf("approval interrupted: %v", err))
+			}
+			if !approved {
+				return toolError(call, "command rejected by user")
+			}
+		}
 		res, err := a.opt.Workspace.RunCommand(ctx, workspace.CommandRequest{Command: args.Command})
 		if err != nil {
 			return toolError(call, err.Error())
@@ -376,6 +393,30 @@ func toolError(call *defs.ToolCall, msg string) *defs.ToolResult {
 		Output:  msg,
 		IsError: true,
 	}
+}
+
+func detectDangerousCommand(cmd string) (string, bool) {
+	lower := strings.ToLower(strings.TrimSpace(cmd))
+	rules := []struct {
+		pattern string
+		reason  string
+	}{
+		{"rm ", "删除文件或目录操作"},
+		{"rm\t", "删除文件或目录操作"},
+		{"git push", "推送代码到远端仓库"},
+		{"git reset --hard", "强制重置工作区变更"},
+		{"sudo ", "提权执行系统命令"},
+		{"chmod ", "修改文件权限"},
+		{"chown ", "修改文件所有者"},
+		{"kill ", "终止系统进程"},
+		{"killall ", "批量终止系统进程"},
+	}
+	for _, r := range rules {
+		if strings.Contains(lower, r.pattern) {
+			return r.reason, true
+		}
+	}
+	return "", false
 }
 
 func builtinToolDefinitions() []ToolDefinition {
