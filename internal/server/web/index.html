@@ -1,0 +1,352 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#0B0D14" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Aura" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" type="image/svg+xml" href="/logo.svg" />
+  <link rel="apple-touch-icon" href="/logo.svg" />
+  <title>Aura — One Agent. Any Device. Anywhere.</title>
+  <style>
+    :root {
+      --bg: #0B0D14;
+      --panel: #131722;
+      --panel-2: #1A2030;
+      --border: #252D40;
+      --text: #E6EAF2;
+      --muted: #8C96AD;
+      --accent: #818CF8;
+      --accent-2: #60A5FA;
+      --danger: #F87171;
+      --ok: #34D399;
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      margin: 0; padding: 0; height: 100%; background: var(--bg); color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+    }
+    .app {
+      display: flex; height: 100dvh; width: 100%; overflow: hidden;
+      padding-top: env(safe-area-inset-top);
+    }
+    .sidebar {
+      width: 260px; background: var(--panel); border-right: 1px solid var(--border);
+      display: flex; flex-direction: column; flex-shrink: 0;
+    }
+    .brand {
+      display: flex; align-items: center; gap: 10px; padding: 14px 16px;
+      border-bottom: 1px solid var(--border);
+    }
+    .brand img { width: 28px; height: 28px; border-radius: 7px; }
+    .brand-title { font-weight: 700; letter-spacing: 0.14em; font-size: 14px; }
+    .new-btn {
+      margin: 12px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border);
+      background: linear-gradient(135deg, rgba(96,165,250,0.18), rgba(167,139,250,0.18));
+      color: var(--text); font-weight: 600; cursor: pointer; font-size: 13px;
+    }
+    .conv-list { flex: 1; overflow-y: auto; padding: 0 8px 16px; }
+    .conv-item {
+      padding: 10px 12px; border-radius: 10px; cursor: pointer; margin-bottom: 4px;
+      font-size: 13px; color: var(--muted); display: flex; justify-content: space-between; align-items: center;
+    }
+    .conv-item.active { background: var(--panel-2); color: var(--text); }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex-shrink: 0; }
+    .dot.running { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+    .main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+    .topbar {
+      height: 52px; display: flex; align-items: center; justify-content: space-between;
+      padding: 0 14px; border-bottom: 1px solid var(--border); background: var(--panel);
+    }
+    .topbar-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .menu-btn {
+      display: none; background: transparent; border: 1px solid var(--border);
+      color: var(--text); border-radius: 8px; padding: 6px 10px; cursor: pointer;
+    }
+    .status-pill {
+      font-size: 12px; padding: 4px 10px; border-radius: 999px;
+      background: var(--panel-2); color: var(--muted); border: 1px solid var(--border);
+    }
+    .status-pill.running { color: var(--ok); border-color: rgba(52,211,153,0.4); }
+    .timeline {
+      flex: 1; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 12px;
+    }
+    .msg {
+      max-width: 820px; padding: 12px 14px; border-radius: 14px; line-height: 1.55;
+      font-size: 14px; white-space: pre-wrap; word-break: break-word;
+    }
+    .msg.user {
+      align-self: flex-end; background: linear-gradient(135deg, #2563EB, #4F46E5);
+      color: #fff; border-bottom-right-radius: 4px;
+    }
+    .msg.assistant {
+      align-self: flex-start; background: var(--panel); border: 1px solid var(--border);
+      border-bottom-left-radius: 4px;
+    }
+    .msg.error {
+      align-self: flex-start; background: rgba(248,113,113,0.12);
+      border: 1px solid rgba(248,113,113,0.4); color: #FCA5A5;
+    }
+    details.tool {
+      max-width: 820px; align-self: flex-start; width: 100%;
+      background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+      padding: 8px 12px; font-size: 12px;
+    }
+    details.tool summary { cursor: pointer; color: var(--accent-2); font-weight: 600; }
+    details.tool pre {
+      margin: 8px 0 0; padding: 8px; background: #080A10; border-radius: 8px;
+      overflow-x: auto; color: #C9D1E2; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      white-space: pre-wrap; word-break: break-all;
+    }
+    .composer {
+      border-top: 1px solid var(--border); background: var(--panel);
+      padding: 10px 12px calc(10px + env(safe-area-inset-bottom));
+      display: flex; flex-direction: column; gap: 8px;
+    }
+    .composer-row { display: flex; gap: 8px; align-items: flex-end; }
+    textarea {
+      flex: 1; resize: none; min-height: 42px; max-height: 140px; padding: 10px 12px;
+      border-radius: 12px; border: 1px solid var(--border); background: var(--bg);
+      color: var(--text); font-size: 15px; line-height: 1.4; outline: none;
+    }
+    textarea:focus { border-color: var(--accent); }
+    .actions { display: flex; gap: 6px; flex-wrap: wrap; }
+    .btn {
+      padding: 8px 12px; border-radius: 10px; border: 1px solid var(--border);
+      background: var(--panel-2); color: var(--text); font-size: 13px; font-weight: 600; cursor: pointer;
+    }
+    .btn.primary { background: linear-gradient(135deg, #3B82F6, #7C3AED); border: none; color: #fff; }
+    .btn.danger { color: var(--danger); border-color: rgba(248,113,113,0.4); }
+    .auth-overlay {
+      position: fixed; inset: 0; background: rgba(11,13,20,0.94); display: none;
+      align-items: center; justify-content: center; padding: 20px; z-index: 50;
+    }
+    .auth-card {
+      width: 100%; max-width: 380px; background: var(--panel); border: 1px solid var(--border);
+      border-radius: 16px; padding: 22px; display: flex; flex-direction: column; gap: 12px;
+    }
+    .auth-card input {
+      padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border);
+      background: var(--bg); color: var(--text); font-size: 14px;
+    }
+    @media (max-width: 768px) {
+      .sidebar {
+        position: fixed; inset: 0 auto 0 0; z-index: 30; transform: translateX(-100%);
+        transition: transform 0.2s ease; padding-top: env(safe-area-inset-top);
+      }
+      .sidebar.open { transform: translateX(0); }
+      .menu-btn { display: inline-block; }
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <aside class="sidebar" id="sidebar">
+      <div class="brand">
+        <img src="/logo.svg" alt="Aura" />
+        <span class="brand-title">AURA</span>
+      </div>
+      <button class="new-btn" id="newConvBtn">+ 新建对话</button>
+      <div class="conv-list" id="convList"></div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button class="menu-btn" id="menuBtn">☰</button>
+          <strong id="convTitle" style="font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Aura</strong>
+        </div>
+        <span class="status-pill" id="statusPill">idle</span>
+      </header>
+
+      <section class="timeline" id="timeline"></section>
+
+      <footer class="composer">
+        <div class="composer-row">
+          <textarea id="promptInput" rows="1" placeholder="输入开发指令…"></textarea>
+          <button class="btn primary" id="sendBtn">发送</button>
+        </div>
+        <div class="actions">
+          <button class="btn" id="steerBtn" title="运行中注入纠偏">补充 (Steer)</button>
+          <button class="btn" id="interruptSendBtn" title="打断当前轮并立即执行">插队</button>
+          <button class="btn danger" id="stopBtn">中断</button>
+        </div>
+      </footer>
+    </main>
+  </div>
+
+  <div class="auth-overlay" id="authOverlay">
+    <div class="auth-card">
+      <div style="display:flex;align-items:center;gap:10px;">
+        <img src="/logo.svg" width="32" height="32" alt="Aura" />
+        <div>
+          <div style="font-weight:700;">连接 Aura Runtime</div>
+          <div style="font-size:12px;color:var(--muted);">请输入启动时显示的访问 Token</div>
+        </div>
+      </div>
+      <input id="tokenInput" type="password" placeholder="Access Token" />
+      <button class="btn primary" id="saveTokenBtn">连接</button>
+    </div>
+  </div>
+
+  <script>
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.register("/sw.js").catch(() => {});
+    }
+
+    // 从 URL hash (#token=...) 自动提取并保存 Token，然后清理地址栏
+    if (location.hash.startsWith("#token=")) {
+      const t = decodeURIComponent(location.hash.slice("#token=".length));
+      if (t) localStorage.setItem("aura_token", t);
+      history.replaceState(null, "", location.pathname);
+    }
+
+    let token = localStorage.getItem("aura_token") || "";
+    let activeConvId = "";
+    let ws = null;
+
+    const $ = (id) => document.getElementById(id);
+    const authOverlay = $("authOverlay");
+
+    function headers() {
+      return { "Content-Type": "application/json", "Authorization": "Bearer " + token };
+    }
+
+    async function api(path, opts = {}) {
+      const res = await fetch(path, { ...opts, headers: { ...headers(), ...(opts.headers || {}) } });
+      if (res.status === 401) {
+        authOverlay.style.display = "flex";
+        throw new Error("unauthorized");
+      }
+      if (!res.ok) throw new Error(await res.text());
+      return res.json();
+    }
+
+    function setStatus(status, queued = 0) {
+      const pill = $("statusPill");
+      pill.textContent = queued > 0 ? `${status} · 排队 ${queued}` : status;
+      pill.classList.toggle("running", status === "running");
+    }
+
+    function renderItem(item) {
+      const timeline = $("timeline");
+      if (item.kind === "message" && item.message) {
+        const div = document.createElement("div");
+        div.className = "msg " + (item.message.role === "user" ? "user" : "assistant");
+        div.textContent = item.message.text;
+        timeline.appendChild(div);
+      } else if (item.kind === "tool_call" && item.tool_call) {
+        const details = document.createElement("details");
+        details.className = "tool";
+        details.innerHTML = `<summary>⚙ 工具调用: ${item.tool_call.name}</summary><pre></pre>`;
+        details.querySelector("pre").textContent = JSON.stringify(item.tool_call.arguments, null, 2);
+        timeline.appendChild(details);
+      } else if (item.kind === "tool_result" && item.tool_result) {
+        const details = document.createElement("details");
+        details.className = "tool";
+        const icon = item.tool_result.is_error ? "✖" : "✓";
+        details.innerHTML = `<summary>${icon} 工具结果: ${item.tool_result.name}</summary><pre></pre>`;
+        details.querySelector("pre").textContent = item.tool_result.output;
+        timeline.appendChild(details);
+      } else if (item.kind === "error" && item.error) {
+        const div = document.createElement("div");
+        div.className = "msg error";
+        div.textContent = "Error: " + item.error.message;
+        timeline.appendChild(div);
+      }
+      timeline.scrollTop = timeline.scrollHeight;
+    }
+
+    function connectWS(convId) {
+      if (ws) { ws.close(); ws = null; }
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      ws = new WebSocket(`${proto}//${location.host}/api/v1/ws?conversation_id=${encodeURIComponent(convId)}&token=${encodeURIComponent(token)}`);
+      ws.onmessage = (ev) => {
+        const data = JSON.parse(ev.data);
+        if (data.status) setStatus(data.status, data.queued_count || 0);
+        if (data.type === "item_added" && data.item) renderItem(data.item);
+        if (data.type === "turn_finished") loadConversations();
+      };
+      ws.onclose = () => {
+        if (activeConvId === convId) setTimeout(() => { if (activeConvId === convId) connectWS(convId); }, 2000);
+      };
+    }
+
+    async function selectConversation(convId) {
+      activeConvId = convId;
+      $("sidebar").classList.remove("open");
+      const snap = await api(`/api/v1/conversations/${encodeURIComponent(convId)}`);
+      $("timeline").innerHTML = "";
+      (snap.items || []).forEach(renderItem);
+      setStatus(snap.status || "idle", snap.queued_count || 0);
+      connectWS(convId);
+      await loadConversations();
+    }
+
+    async function loadConversations() {
+      const data = await api("/api/v1/conversations");
+      const list = $("convList");
+      list.innerHTML = "";
+      (data.conversations || []).forEach((c) => {
+        const el = document.createElement("div");
+        el.className = "conv-item" + (c.id === activeConvId ? " active" : "");
+        el.innerHTML = `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span><span class="dot ${c.status === "running" ? "running" : ""}"></span>`;
+        el.firstChild.textContent = c.title;
+        if (c.id === activeConvId) $("convTitle").textContent = c.title;
+        el.onclick = () => selectConversation(c.id);
+        list.appendChild(el);
+      });
+      return data.conversations || [];
+    }
+
+    async function createConversation() {
+      const conv = await api("/api/v1/conversations", { method: "POST", body: JSON.stringify({}) });
+      await selectConversation(conv.id);
+    }
+
+    async function submit(mode) {
+      const input = $("promptInput");
+      const text = input.value.trim();
+      if (!text) return;
+      if (!activeConvId) await createConversation();
+      input.value = "";
+      await api(`/api/v1/conversations/${encodeURIComponent(activeConvId)}/messages`, {
+        method: "POST",
+        body: JSON.stringify({ text, mode }),
+      });
+    }
+
+    $("newConvBtn").onclick = createConversation;
+    $("menuBtn").onclick = () => $("sidebar").classList.toggle("open");
+    $("sendBtn").onclick = () => submit("normal");
+    $("steerBtn").onclick = () => submit("steer");
+    $("interruptSendBtn").onclick = () => submit("interrupt");
+    $("stopBtn").onclick = async () => {
+      if (activeConvId) await api(`/api/v1/conversations/${encodeURIComponent(activeConvId)}/interrupt`, { method: "POST" });
+    };
+    $("promptInput").addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); submit("normal"); }
+    });
+    $("saveTokenBtn").onclick = () => {
+      token = $("tokenInput").value.trim();
+      localStorage.setItem("aura_token", token);
+      authOverlay.style.display = "none";
+      boot();
+    };
+
+    async function boot() {
+      try {
+        const list = await loadConversations();
+        if (list.length > 0) await selectConversation(list[0].id);
+        else await createConversation();
+      } catch (e) {
+        if (String(e.message) !== "unauthorized") console.error(e);
+      }
+    }
+    boot();
+  </script>
+</body>
+</html>

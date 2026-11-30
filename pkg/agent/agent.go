@@ -79,9 +79,12 @@ type AgentOpt struct {
 	SessionID      defs.SessionID
 	SystemPrompt   string
 	MaxSteps       int
-	Model          ModelClient
-	Workspace      workspace.Workspace
-	LogStorage     storage.LogStorage
+	InitialHistory []*defs.Item
+	// DrainSteer 在每次调用模型前被调用，取出运行期间收到的补充输入并注入时间线。
+	DrainSteer func() []string
+	Model      ModelClient
+	Workspace  workspace.Workspace
+	LogStorage storage.LogStorage
 }
 
 // NewAgentOpt 构造最小必填的 Agent 配置。
@@ -117,7 +120,9 @@ func NewAgent(opt AgentOpt) (Agent, error) {
 	if opt.MaxSteps <= 0 {
 		opt.MaxSteps = defaultMaxSteps
 	}
-	return &agentImpl{opt: opt}, nil
+	initial := make([]*defs.Item, len(opt.InitialHistory))
+	copy(initial, opt.InitialHistory)
+	return &agentImpl{opt: opt, draftItems: initial}, nil
 }
 
 // Run 执行用户输入落盘、模型推理与工具并发执行主循环。
@@ -147,6 +152,25 @@ func (a *agentImpl) Run(ctx context.Context, userPrompt string, events chan<- *A
 	for steps < a.opt.MaxSteps {
 		if err := ctx.Err(); err != nil {
 			return a.buildResult(steps), err
+		}
+		if a.opt.DrainSteer != nil {
+			for _, steerText := range a.opt.DrainSteer() {
+				if strings.TrimSpace(steerText) == "" {
+					continue
+				}
+				steerItem := &defs.Item{
+					ID:        defs.ItemID(defs.NewID("item")),
+					Kind:      defs.ItemKindMessage,
+					CreatedAt: time.Now().UnixMilli(),
+					Message: &defs.Message{
+						Role: defs.RoleUser,
+						Text: steerText,
+					},
+				}
+				if err := a.recordItem(ctx, steerItem, events); err != nil {
+					return a.buildResult(steps), err
+				}
+			}
 		}
 		steps++
 

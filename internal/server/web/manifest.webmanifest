@@ -1,0 +1,17 @@
+{
+  "name": "Aura",
+  "short_name": "Aura",
+  "description": "One Agent. Any Device. Anywhere.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0B0D14",
+  "theme_color": "#0B0D14",
+  "icons": [
+    {
+      "src": "/logo.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
