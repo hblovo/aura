@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Aura · 工作区</title>
+  <script src="appearance.js"></script>
+  <link rel="stylesheet" href="studio.css">
+</head>
+<body>
+<div class="window" id="app">
+  <header class="toolbar">
+    <div class="traffic" aria-hidden="true"><i></i><i></i><i></i></div>
+    <button id="sidebar" class="icon-button" data-icon="sidebar" aria-label="会话侧栏" aria-controls="rail" title="会话侧栏"></button>
+    <span class="toolbar-rule"></span>
+    <span class="project-path"><span data-icon="folder"></span>Aura</span>
+    <span class="path-break" aria-hidden="true">/</span><span id="crumb">新对话</span>
+    <div class="toolbar-end">
+      <button class="icon-button" id="inspect" data-icon="inspect" aria-label="执行详情" aria-controls="inspector" title="执行详情" hidden></button>
+      <label class="appearance icon-button" title="切换外观"><span data-icon="appearance"></span>
+        <select id="appearance" aria-label="外观"><option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select>
+      </label>
+    </div>
+  </header>
+  <div class="panes">
+    <aside id="rail" class="rail" aria-label="会话导航">
+      <div class="brand"><img src="../../assets/logo.svg" alt=""><b>Aura</b></div>
+      <button class="nav-action" id="new"><span data-icon="edit"></span>新对话 <kbd>⌘ N</kbd></button>
+      <button class="nav-action" id="find"><span data-icon="search"></span>搜索对话 <kbd>⌘ K</kbd></button>
+      <div class="nav-scroll">
+        <h2>工作区</h2>
+        <button id="project" class="project" aria-expanded="true" aria-controls="history"><span data-icon="folder"></span>Aura<span class="chevron" data-icon="chevron"></span></button>
+        <nav id="history" aria-label="Aura 的对话"></nav>
+      </div>
+      <div class="host" title="127.0.0.1:8790"><span data-icon="mac"></span><span>本机运行时</span><small><i></i>已连接</small></div>
+    </aside>
+    <button class="shade" id="dismissSidebar" aria-label="关闭会话侧栏" hidden></button>
+    <main>
+      <section class="work">
+        <div id="home" class="empty">
+          <div class="heroart" role="img" aria-label="Aura 的星轨 A 标识"></div>
+          <h1>想在 Aura 里做什么？</h1>
+        </div>
+        <section id="conversation" class="conversation" aria-label="对话记录" hidden>
+          <div id="timeline" class="timeline"></div>
+        </section>
+        <div class="dock">
+          <form id="composer" class="compose">
+            <div class="context"><span data-icon="mac"></span>此 Mac<span class="context-divider"></span><span data-icon="folder"></span>Aura</div>
+            <div class="input-surface">
+              <textarea id="ask" aria-label="消息" placeholder="发消息…" rows="2"></textarea>
+              <div class="composebar">
+                <button class="quiet" id="ideas" type="button" popovertarget="examples"><span data-icon="prompt"></span>常用提问</button>
+                <select id="mode" aria-label="运行中消息处理方式" hidden><option value="steer">补充本轮</option><option value="queue">排队发送</option><option value="interrupt">中断并发送</option></select>
+                <span class="compose-spacer"></span>
+                <button type="button" class="quiet" id="stop" hidden><span data-icon="stop"></span>停止</button>
+                <button type="submit" class="send" aria-label="发送消息" title="发送消息（Return）" data-icon="up" disabled></button>
+              </div>
+            </div>
+          </form>
+          <div id="examples" popover aria-label="常用提问">
+            <button data-prompt="梳理项目结构">梳理项目结构</button>
+            <button data-prompt="解读 go.mod">解读 go.mod</button>
+            <button data-prompt="了解如何启动服务">了解如何启动服务</button>
+          </div>
+        </div>
+      </section>
+      <aside class="inspector" id="inspector" aria-label="执行详情" hidden>
+        <div class="inspecthead"><h2>执行详情</h2><button id="closeInspector" class="icon-button" data-icon="close" aria-label="收起执行详情"></button></div>
+        <div class="orbitplot" id="orbitplot"><i class="ring"></i><i class="ring far"></i><img src="../../assets/logo.svg" alt=""><div id="nodes"></div></div>
+        <div class="inspectline"><h3>工具调用</h3><span id="count"></span></div><div id="tools"></div>
+      </aside>
+    </main>
+  </div>
+</div>
+<dialog id="dialog" aria-label="搜索对话">
+  <form method="dialog" class="dialogtop"><span data-icon="search"></span><input id="filter" placeholder="搜索对话…" aria-label="搜索对话"><button title="关闭">Esc</button></form>
+  <div id="matches"></div>
+</dialog>
+<script src="studio.js"></script>
+</body></html>
