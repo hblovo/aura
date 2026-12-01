@@ -130,14 +130,17 @@ func NewRuntime(opt RuntimeOpt) (Runtime, error) {
 }
 
 func (r *runtimeImpl) Run(ctx context.Context) error {
+	lifecycleCtx, cancelLifecycle := context.WithCancel(ctx)
+	defer cancelLifecycle()
+
 	r.mu.Lock()
-	r.runCtx = ctx
+	r.runCtx = lifecycleCtx
 	r.mu.Unlock()
 
-	if err := r.restoreConversations(ctx); err != nil {
-		r.mu.Lock()
+	if err := r.restoreConversations(lifecycleCtx); err != nil {
+		// 恢复中途失败时取消内部生命周期，确保已先行启动的 Session 退出并被 Wait 回收。
+		cancelLifecycle()
 		r.startErr = err
-		r.mu.Unlock()
 		close(r.started)
 		r.tasks.Wait()
 		return err
@@ -484,10 +487,7 @@ func (r *runtimeImpl) persistMeta(ctx context.Context, meta persistedConversatio
 func (r *runtimeImpl) waitStarted(ctx context.Context) error {
 	select {
 	case <-r.started:
-		r.mu.RLock()
-		err := r.startErr
-		r.mu.RUnlock()
-		return err
+		return r.startErr
 	case <-ctx.Done():
 		return ctx.Err()
 	}

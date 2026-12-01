@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -43,6 +44,7 @@ const (
 type EventType string
 
 const (
+	EventSnapshot          EventType = "snapshot"
 	EventTurnStarted       EventType = "turn_started"
 	EventItemDelta         EventType = "item_delta"
 	EventItemAdded         EventType = "item_added"
@@ -54,7 +56,7 @@ const (
 
 // SessionEvent 是 Session 向订阅客户端实时推送的状态变化事实。
 type SessionEvent struct {
-	// Seq 是单调递增的事件位置序号，供客户端与 Snapshot.EventSeq 对齐去重与补拉。
+	// Seq 是单调递增的事件位置序号；首帧 snapshot 为基线序号，后续事件严格按 Seq+1 连续递增。
 	Seq            uint64                `json:"seq"`
 	Type           EventType             `json:"type"`
 	ConversationID defs.ConversationID   `json:"conversation_id"`
@@ -63,6 +65,7 @@ type SessionEvent struct {
 	ItemID         defs.ItemID           `json:"item_id,omitempty"`
 	Delta          string                `json:"delta,omitempty"`
 	Item           *defs.Item            `json:"item,omitempty"`
+	Snapshot       *Snapshot             `json:"snapshot,omitempty"`
 	Approval       *defs.ApprovalRequest `json:"approval,omitempty"`
 	Approved       *bool                 `json:"approved,omitempty"`
 	Status         Status                `json:"status,omitempty"`
@@ -70,7 +73,7 @@ type SessionEvent struct {
 	Error          string                `json:"error,omitempty"`
 }
 
-// Snapshot 是新接入客户端用于追平历史的完整只读视图。
+// Snapshot 是新接入或重连客户端用于建立状态基线的完整只读视图。
 type Snapshot struct {
 	EventSeq         uint64                  `json:"event_seq"`
 	ConversationID   defs.ConversationID     `json:"conversation_id"`
@@ -79,11 +82,14 @@ type Snapshot struct {
 	ActiveTurnID     defs.TurnID             `json:"active_turn_id,omitempty"`
 	QueuedCount      int                     `json:"queued_count"`
 	Items            []*defs.Item            `json:"items"`
+	DraftItems       []*defs.Item            `json:"draft_items"`
 	PendingApprovals []*defs.ApprovalRequest `json:"pending_approvals,omitempty"`
 }
 
-// Subscription 表示一条实时事件订阅连接；当消费者落后导致缓冲溢出时，Events 会被关闭以触发客户端重同步。
+// Subscription 表示在同一事件循环步中原子建立的初始快照与后续连续事件流。
+// 当消费者落后导致缓冲溢出时，Events 会被关闭以触发客户端重连重同步。
 type Subscription struct {
+	Snapshot    Snapshot
 	Events      <-chan SessionEvent
 	Unsubscribe func()
 }
@@ -141,7 +147,8 @@ type snapshotRequest struct {
 func (snapshotRequest) isSessionRequest() {}
 
 type subscribeRequest struct {
-	reply chan *Subscription
+	canceled <-chan struct{}
+	reply    chan *Subscription
 }
 
 func (subscribeRequest) isSessionRequest() {}
@@ -235,6 +242,11 @@ func NewSessionOpt(
 	}
 }
 
+type streamingDraft struct {
+	createdAt int64
+	text      strings.Builder
+}
+
 type sessionImpl struct {
 	opt SessionOpt
 
@@ -247,10 +259,13 @@ type sessionImpl struct {
 	// 以下业务状态仅由 Run 事件循环单协程读写，无需加锁。
 	eventSeq         uint64
 	history          []*defs.Item
+	draftOrder       []defs.ItemID
+	drafts           map[defs.ItemID]*streamingDraft
 	queuedInputs     []string
 	unreadSteers     []string
 	activeTurnID     defs.TurnID
 	cancelActiveTurn context.CancelFunc
+	approvalOrder    []string
 	pendingApprovals map[string]*pendingApproval
 	nextSubID        uint64
 	subscribers      map[uint64]chan SessionEvent
@@ -279,6 +294,7 @@ func NewSession(opt SessionOpt) (Session, error) {
 		turnEvents:       make(chan turnEvent, 64),
 		runStarted:       make(chan struct{}, 1),
 		stopped:          make(chan struct{}),
+		drafts:           make(map[defs.ItemID]*streamingDraft),
 		pendingApprovals: make(map[string]*pendingApproval),
 		subscribers:      make(map[uint64]chan SessionEvent),
 	}, nil
@@ -294,7 +310,12 @@ func (s *sessionImpl) Run(ctx context.Context) error {
 	default:
 		return errors.New("session already started")
 	}
-	defer close(s.stopped)
+	defer func() {
+		if s.opt.External != nil {
+			_ = s.opt.External.Close()
+		}
+		close(s.stopped)
+	}()
 
 	if err := s.loadHistory(ctx); err != nil {
 		return err
@@ -305,9 +326,6 @@ func (s *sessionImpl) Run(ctx context.Context) error {
 		if stopping && s.activeTurnID == "" {
 			s.closeAllSubscribers()
 			s.tasks.Wait()
-			if s.opt.External != nil {
-				_ = s.opt.External.Close()
-			}
 			return ctx.Err()
 		}
 
@@ -420,8 +438,8 @@ func (s *sessionImpl) GetSnapshot(ctx context.Context) (Snapshot, error) {
 }
 
 func (s *sessionImpl) Subscribe(ctx context.Context) (*Subscription, error) {
-	reply := make(chan *Subscription, 1)
-	if err := s.sendRequest(ctx, subscribeRequest{reply: reply}); err != nil {
+	reply := make(chan *Subscription)
+	if err := s.sendRequest(ctx, subscribeRequest{canceled: ctx.Done(), reply: reply}); err != nil {
 		return nil, err
 	}
 	select {
@@ -519,40 +537,31 @@ func (s *sessionImpl) handleRequest(ctx context.Context, req sessionRequest, sto
 		}
 
 	case snapshotRequest:
-		itemsCopy := cloneItems(s.history)
-		approvals := make([]*defs.ApprovalRequest, 0, len(s.pendingApprovals))
-		for _, p := range s.pendingApprovals {
-			cp := p.req
-			approvals = append(approvals, &cp)
-		}
-		status := StatusIdle
-		if s.activeTurnID != "" {
-			status = StatusRunning
-		}
-		r.reply <- Snapshot{
-			EventSeq:         s.eventSeq,
-			ConversationID:   s.opt.ConversationID,
-			SessionID:        s.opt.SessionID,
-			Status:           status,
-			ActiveTurnID:     s.activeTurnID,
-			QueuedCount:      len(s.queuedInputs) + len(s.unreadSteers),
-			Items:            itemsCopy,
-			PendingApprovals: approvals,
-		}
+		r.reply <- s.buildSnapshot()
 
 	case subscribeRequest:
+		// 在同一事件循环步内原子注册订阅并捕获当前快照，保证后续事件严格从 Snapshot.EventSeq + 1 开始。
 		s.nextSubID++
 		id := s.nextSubID
 		ch := make(chan SessionEvent, 64)
 		s.subscribers[id] = ch
-		r.reply <- &Subscription{
-			Events: ch,
+		snap := s.buildSnapshot()
+		sub := &Subscription{
+			Snapshot: snap,
+			Events:   ch,
 			Unsubscribe: func() {
 				select {
 				case s.requests <- unsubscribeRequest{id: id}:
 				case <-s.stopped:
 				}
 			},
+		}
+
+		select {
+		case r.reply <- sub:
+		case <-r.canceled:
+			delete(s.subscribers, id)
+			close(ch)
 		}
 
 	case unsubscribeRequest:
@@ -573,6 +582,7 @@ func (s *sessionImpl) handleRequest(ctx context.Context, req sessionRequest, sto
 
 	case approvalAskRequest:
 		s.pendingApprovals[r.req.ID] = &pendingApproval{req: r.req, reply: r.reply}
+		s.approvalOrder = append(s.approvalOrder, r.req.ID)
 		cp := r.req
 		s.broadcast(SessionEvent{
 			Type:           EventApprovalRequested,
@@ -591,6 +601,7 @@ func (s *sessionImpl) handleRequest(ctx context.Context, req sessionRequest, sto
 			return
 		}
 		delete(s.pendingApprovals, r.approvalID)
+		s.approvalOrder = slices.DeleteFunc(s.approvalOrder, func(id string) bool { return id == r.approvalID })
 		pending.reply <- r.approved
 		cp := pending.req
 		decision := r.approved
@@ -608,9 +619,59 @@ func (s *sessionImpl) handleRequest(ctx context.Context, req sessionRequest, sto
 	}
 }
 
+func (s *sessionImpl) buildSnapshot() Snapshot {
+	itemsCopy := cloneItems(s.history)
+	drafts := make([]*defs.Item, 0, len(s.draftOrder))
+	for _, id := range s.draftOrder {
+		if d, ok := s.drafts[id]; ok {
+			drafts = append(drafts, &defs.Item{
+				ID:        id,
+				Kind:      defs.ItemKindMessage,
+				CreatedAt: d.createdAt,
+				Message: &defs.Message{
+					Role: defs.RoleAssistant,
+					Text: d.text.String(),
+				},
+			})
+		}
+	}
+	approvals := make([]*defs.ApprovalRequest, 0, len(s.approvalOrder))
+	for _, id := range s.approvalOrder {
+		if p, ok := s.pendingApprovals[id]; ok {
+			cp := p.req
+			approvals = append(approvals, &cp)
+		}
+	}
+	status := StatusIdle
+	if s.activeTurnID != "" {
+		status = StatusRunning
+	}
+	return Snapshot{
+		EventSeq:         s.eventSeq,
+		ConversationID:   s.opt.ConversationID,
+		SessionID:        s.opt.SessionID,
+		Status:           status,
+		ActiveTurnID:     s.activeTurnID,
+		QueuedCount:      len(s.queuedInputs) + len(s.unreadSteers),
+		Items:            itemsCopy,
+		DraftItems:       drafts,
+		PendingApprovals: approvals,
+	}
+}
+
 func (s *sessionImpl) handleTurnEvent(ctx context.Context, ev turnEvent, stopping bool) {
 	switch e := ev.(type) {
 	case turnDeltaEvent:
+		if s.activeTurnID != e.turnID || e.itemID == "" || e.delta == "" {
+			return
+		}
+		d, ok := s.drafts[e.itemID]
+		if !ok {
+			d = &streamingDraft{createdAt: time.Now().UnixMilli()}
+			s.drafts[e.itemID] = d
+			s.draftOrder = append(s.draftOrder, e.itemID)
+		}
+		d.text.WriteString(e.delta)
 		s.broadcast(SessionEvent{
 			Type:           EventItemDelta,
 			ConversationID: s.opt.ConversationID,
@@ -622,6 +683,12 @@ func (s *sessionImpl) handleTurnEvent(ctx context.Context, ev turnEvent, stoppin
 			QueuedCount:    len(s.queuedInputs) + len(s.unreadSteers),
 		})
 	case turnItemEvent:
+		if e.item != nil && e.item.ID != "" {
+			if _, ok := s.drafts[e.item.ID]; ok {
+				delete(s.drafts, e.item.ID)
+				s.draftOrder = slices.DeleteFunc(s.draftOrder, func(id defs.ItemID) bool { return id == e.item.ID })
+			}
+		}
 		s.history = append(s.history, e.item)
 		s.broadcast(SessionEvent{
 			Type:           EventItemAdded,
@@ -637,6 +704,9 @@ func (s *sessionImpl) handleTurnEvent(ctx context.Context, ev turnEvent, stoppin
 			s.activeTurnID = ""
 			s.cancelActiveTurn = nil
 		}
+		s.draftOrder = nil
+		clear(s.drafts)
+		s.approvalOrder = nil
 		for id, pending := range s.pendingApprovals {
 			delete(s.pendingApprovals, id)
 			select {

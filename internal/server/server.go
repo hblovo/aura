@@ -313,27 +313,44 @@ func (s *serverImpl) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	defer conn.CloseNow()
 
 	ctx := conn.CloseRead(r.Context())
+
+	// 首帧发送与订阅同一事件循环步捕获的基线快照：{type:"snapshot",snapshot:{...,draft_items:[...]}}
+	snapCopy := sub.Snapshot
+	initialFrame := struct {
+		Type     session.EventType `json:"type"`
+		Snapshot *session.Snapshot `json:"snapshot"`
+	}{
+		Type:     session.EventSnapshot,
+		Snapshot: &snapCopy,
+	}
+	if err := writeWSJSON(ctx, conn, initialFrame); err != nil {
+		return
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case ev, ok := <-sub.Events:
 			if !ok {
-				_ = conn.Close(websocket.StatusNormalClosure, "session closed")
+				_ = conn.Close(websocket.StatusGoingAway, "resync required")
 				return
 			}
-			payload, err := json.Marshal(ev)
-			if err != nil {
-				continue
-			}
-			writeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			err = conn.Write(writeCtx, websocket.MessageText, payload)
-			cancel()
-			if err != nil {
+			if err := writeWSJSON(ctx, conn, ev); err != nil {
 				return
 			}
 		}
 	}
+}
+
+func writeWSJSON(ctx context.Context, conn *websocket.Conn, value any) error {
+	payload, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	writeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return conn.Write(writeCtx, websocket.MessageText, payload)
 }
 
 func writeJSON(w http.ResponseWriter, code int, value any) {

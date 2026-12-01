@@ -30,11 +30,11 @@ if (location.hash.startsWith("#token=")) {
 
 let token = localStorage.getItem("aura_token") || "";
 let activeConvId = "";
-let selectGen = 0;
-let lastEventSeq = 0;
+let convListReqSeq = 0;
 let lastReviewHash = "";
 let lastReviewedFiles = [];
 let ws = null;
+let reconnectTimer = null;
 const pendingApprovals = new Map();
 
 const $ = (id) => document.getElementById(id);
@@ -94,12 +94,16 @@ function renderApprovals() {
 }
 
 async function resolveApproval(approvalId, approved) {
-  await api(`/api/v1/conversations/${encodeURIComponent(activeConvId)}/approvals/${encodeURIComponent(approvalId)}`, {
+  const convId = activeConvId;
+  if (!convId) return;
+  await api(`/api/v1/conversations/${encodeURIComponent(convId)}/approvals/${encodeURIComponent(approvalId)}`, {
     method: "POST",
     body: JSON.stringify({ approved }),
   });
-  pendingApprovals.delete(approvalId);
-  renderApprovals();
+  if (activeConvId === convId) {
+    pendingApprovals.delete(approvalId);
+    renderApprovals();
+  }
 }
 
 function renderDelta(itemId, delta) {
@@ -110,7 +114,10 @@ function renderDelta(itemId, delta) {
     div = document.createElement("div");
     div.className = "msg assistant";
     div.dataset.itemId = itemId;
+    div.dataset.draft = "true";
     timeline.appendChild(div);
+  } else if (!div.dataset.draft) {
+    return;
   }
   div.textContent += delta;
   $("conversation").scrollTop = $("conversation").scrollHeight;
@@ -118,73 +125,123 @@ function renderDelta(itemId, delta) {
 
 function renderItem(item) {
   const timeline = $("timeline");
+  const existing = item.id ? timeline.querySelector(`[data-item-id="${CSS.escape(item.id)}"]`) : null;
   if (item.kind === "message" && item.message) {
-    let div = item.id ? timeline.querySelector(`[data-item-id="${CSS.escape(item.id)}"]`) : null;
+    let div = existing;
     if (!div) {
       div = document.createElement("div");
-      div.className = "msg " + (item.message.role === "user" ? "user" : "assistant");
       if (item.id) div.dataset.itemId = item.id;
-      timeline.appendChild(div);
     }
+    div.className = "msg " + (item.message.role === "user" ? "user" : "assistant");
+    if (!existing || div.dataset.draft) timeline.insertBefore(div, timeline.querySelector("[data-draft]"));
+    delete div.dataset.draft;
     div.textContent = item.message.text;
+  } else if (existing) {
+    return;
   } else if (item.kind === "tool_call" && item.tool_call) {
     const details = document.createElement("details");
     details.className = "tool";
+    if (item.id) details.dataset.itemId = item.id;
     const summary = document.createElement("summary");
     summary.textContent = `⚙ 工具调用: ${item.tool_call.name}`;
     const pre = document.createElement("pre");
     pre.textContent = JSON.stringify(item.tool_call.arguments, null, 2);
     details.append(summary, pre);
-    timeline.appendChild(details);
+    timeline.insertBefore(details, timeline.querySelector("[data-draft]"));
   } else if (item.kind === "tool_result" && item.tool_result) {
     const details = document.createElement("details");
     details.className = "tool";
+    if (item.id) details.dataset.itemId = item.id;
     const icon = item.tool_result.is_error ? "✖" : "✓";
     const summary = document.createElement("summary");
     summary.textContent = `${icon} 工具结果: ${item.tool_result.name}`;
     const pre = document.createElement("pre");
     pre.textContent = item.tool_result.output;
     details.append(summary, pre);
-    timeline.appendChild(details);
+    timeline.insertBefore(details, timeline.querySelector("[data-draft]"));
   } else if (item.kind === "error" && item.error) {
     const div = document.createElement("div");
     div.className = "msg error";
+    if (item.id) div.dataset.itemId = item.id;
     div.textContent = "Error: " + item.error.message;
-    timeline.appendChild(div);
+    timeline.insertBefore(div, timeline.querySelector("[data-draft]"));
   }
   $("conversation").scrollTop = $("conversation").scrollHeight;
 }
 
 function applySnapshot(snap) {
-  lastEventSeq = snap.event_seq || 0;
-  $("timeline").innerHTML = "";
+  $("timeline").replaceChildren();
   (snap.items || []).forEach(renderItem);
+  for (const item of snap.draft_items || []) {
+    if (item?.id && item?.message?.text) renderDelta(item.id, item.message.text);
+  }
   pendingApprovals.clear();
   (snap.pending_approvals || []).forEach((a) => pendingApprovals.set(a.id, a));
   renderApprovals();
   setStatus(snap.status || "idle", snap.queued_count || 0);
 }
 
-async function resyncActiveConversation(convId, gen) {
-  try {
-    const snap = await api(`/api/v1/conversations/${encodeURIComponent(convId)}`);
-    if (gen !== selectGen || activeConvId !== convId) return;
-    applySnapshot(snap);
-  } catch (e) {
-    if (String(e.message) !== "unauthorized") console.error(e);
+function teardownWS() {
+  if (reconnectTimer !== null) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  if (ws) {
+    ws.onmessage = null;
+    ws.onclose = null;
+    ws.onerror = null;
+    ws.close();
+    ws = null;
   }
 }
 
-function connectWS(convId, gen) {
-  if (ws) { ws.onclose = null; ws.close(); ws = null; }
+function scheduleReconnect(convId, delayMs = 1200) {
+  if (activeConvId !== convId) return;
+  teardownWS();
+  setStatus("重新连接中…");
+  pendingApprovals.clear();
+  renderApprovals();
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    if (activeConvId === convId) connectWS(convId);
+  }, delayMs);
+}
+
+function connectWS(convId) {
+  teardownWS();
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const socket = new WebSocket(`${proto}//${location.host}/api/v1/ws?conversation_id=${encodeURIComponent(convId)}&token=${encodeURIComponent(token)}`);
   ws = socket;
+  let lastEventSeq = null;
   socket.onmessage = (ev) => {
-    if (gen !== selectGen || activeConvId !== convId) return;
-    const data = JSON.parse(ev.data);
-    if (data.seq && data.seq <= lastEventSeq) return;
-    if (data.seq) lastEventSeq = data.seq;
+    if (socket !== ws || activeConvId !== convId) return;
+    let data;
+    try {
+      data = JSON.parse(ev.data);
+    } catch {
+      scheduleReconnect(convId, 200);
+      return;
+    }
+    if (lastEventSeq === null) {
+      const snap = data?.snapshot;
+      if (data?.type !== "snapshot" || snap?.conversation_id !== convId || !Number.isSafeInteger(snap.event_seq)) {
+        scheduleReconnect(convId, 200);
+        return;
+      }
+      applySnapshot(snap);
+      lastEventSeq = snap.event_seq;
+      return;
+    }
+    if (data?.conversation_id !== convId || !Number.isSafeInteger(data.seq)) {
+      scheduleReconnect(convId, 200);
+      return;
+    }
+    if (data.seq <= lastEventSeq) return;
+    if (data.seq !== lastEventSeq + 1) {
+      scheduleReconnect(convId, 100);
+      return;
+    }
+    lastEventSeq = data.seq;
     if (data.status) setStatus(data.status, data.queued_count || 0);
     if (data.type === "item_delta") renderDelta(data.item_id, data.delta);
     if (data.type === "item_added" && data.item) renderItem(data.item);
@@ -197,33 +254,34 @@ function connectWS(convId, gen) {
       renderApprovals();
     }
     if (data.type === "turn_finished") {
+      for (const draft of $("timeline").querySelectorAll("[data-draft]")) draft.remove();
       pendingApprovals.clear();
       renderApprovals();
       loadConversations();
     }
   };
   socket.onclose = () => {
-    if (gen !== selectGen || activeConvId !== convId) return;
-    setTimeout(async () => {
-      if (gen !== selectGen || activeConvId !== convId) return;
-      // 重连前先补拉快照，确保断线或慢消费被断开期间的进度与终态完整收敛
-      await resyncActiveConversation(convId, gen);
-      if (gen === selectGen && activeConvId === convId) connectWS(convId, gen);
-    }, 1500);
+    if (socket !== ws || activeConvId !== convId) return;
+    ws = null;
+    scheduleReconnect(convId, 1200);
   };
 }
 
 async function selectConversation(convId) {
-  const gen = ++selectGen;
   activeConvId = convId;
   if (narrow.matches) setRail(false);
-  connectWS(convId, gen);
-  await resyncActiveConversation(convId, gen);
-  if (gen === selectGen) await loadConversations();
+  $("timeline").replaceChildren();
+  pendingApprovals.clear();
+  renderApprovals();
+  setStatus("连接中…");
+  connectWS(convId);
+  await loadConversations();
 }
 
 async function loadConversations() {
+  const reqSeq = ++convListReqSeq;
   const data = await api("/api/v1/conversations");
+  if (reqSeq !== convListReqSeq) return data.conversations || [];
   const list = $("history");
   list.innerHTML = "";
   (data.conversations || []).forEach((c) => {

@@ -3,7 +3,10 @@ package runtime
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -11,6 +14,7 @@ import (
 	"github.com/hblovo/aura/pkg/defs"
 	"github.com/hblovo/aura/pkg/harness"
 	"github.com/hblovo/aura/pkg/session"
+	"github.com/hblovo/aura/pkg/storage"
 	"github.com/hblovo/aura/pkg/storage/file"
 	"github.com/hblovo/aura/pkg/workspace"
 )
@@ -352,5 +356,165 @@ waitLoop:
 	}
 	if restoredThreadArg != "codex_thread_abc" {
 		t.Fatalf("expected factory to receive codex_thread_abc, got %q", restoredThreadArg)
+	}
+}
+
+type trackingExternalSession struct {
+	closedCount *atomic.Int32
+	closedCh    chan struct{}
+}
+
+func (s *trackingExternalSession) GetHarnessID() harness.ID  { return harness.IDCodex }
+func (s *trackingExternalSession) GetNativeThreadID() string { return "thr_started" }
+func (s *trackingExternalSession) Steer(_ context.Context, _ string) error {
+	return harness.ErrSteerUnsupported
+}
+func (s *trackingExternalSession) RunTurn(_ context.Context, _ string, _ harness.TurnCallbacks) error {
+	return nil
+}
+func (s *trackingExternalSession) Close() error {
+	if s.closedCount.Add(1) == 1 {
+		close(s.closedCh)
+	}
+	return nil
+}
+
+// TestRuntimeRestoreFailureReclaimsStartedSessions 回归验证 R4：恢复正常会话后遇到损坏或不完整元信息时，
+// 父 context 保持有效，Run 取消并回收已启动 Session 后返回原始恢复错误，且公开查询返回同一启动错误。
+func TestRuntimeRestoreFailureReclaimsStartedSessions(t *testing.T) {
+	tests := []struct {
+		name        string
+		prepareBad  func(t *testing.T, store storage.LogStorage, storeDir string)
+		wantErrPart string
+	}{
+		{
+			name: "incomplete metadata json after valid session",
+			prepareBad: func(t *testing.T, store storage.LogStorage, _ string) {
+				t.Helper()
+				if _, err := store.Append(context.Background(), "conv_z_incomplete", "metadata", json.RawMessage(`{"id":""}`)); err != nil {
+					t.Fatalf("append incomplete metadata: %v", err)
+				}
+			},
+			wantErrPart: "incomplete metadata for conv_z_incomplete",
+		},
+		{
+			name: "corrupt metadata log line after valid session",
+			prepareBad: func(t *testing.T, _ storage.LogStorage, storeDir string) {
+				t.Helper()
+				badDir := filepath.Join(storeDir, "conv_z_corrupt")
+				if err := os.MkdirAll(badDir, 0o755); err != nil {
+					t.Fatalf("mkdir corrupt dir: %v", err)
+				}
+				if err := os.WriteFile(filepath.Join(badDir, "metadata.jsonl"), []byte("{not-valid-json\n"), 0o644); err != nil {
+					t.Fatalf("write corrupt metadata.jsonl: %v", err)
+				}
+			},
+			wantErrPart: "conv_z_corrupt",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			wsDir := t.TempDir()
+			storeDir := t.TempDir()
+			ws, err := workspace.NewLocalWorkspace(workspace.NewLocalWorkspaceOpt(wsDir))
+			if err != nil {
+				t.Fatalf("NewLocalWorkspace: %v", err)
+			}
+			store, err := file.NewFileLogStorage(file.NewFileLogStorageOpt(storeDir))
+			if err != nil {
+				t.Fatalf("NewFileLogStorage: %v", err)
+			}
+
+			// 先持久化一条排序靠前的合法外部引擎会话（conv_a_* 排在 conv_z_* 之前，保证先被恢复启动）。
+			validMeta := `{"id":"conv_a_valid","root_session_id":"sess_a_valid","title":"Valid Session","harness_id":"codex","native_thread_id":"thr_started","created_at":1000}`
+			if _, err := store.Append(context.Background(), "conv_a_valid", "metadata", json.RawMessage(validMeta)); err != nil {
+				t.Fatalf("append valid metadata: %v", err)
+			}
+			tc.prepareBad(t, store, storeDir)
+
+			var closedCount atomic.Int32
+			closedCh := make(chan struct{})
+			var openedCount atomic.Int32
+
+			opt := NewRuntimeOpt(echoModel{}, ws, store)
+			opt.HarnessFactories = map[harness.ID]harness.Factory{
+				harness.IDCodex: func(_, _ string) (harness.ExternalSession, error) {
+					openedCount.Add(1)
+					return &trackingExternalSession{
+						closedCount: &closedCount,
+						closedCh:    closedCh,
+					}, nil
+				},
+			}
+
+			rt, err := NewRuntime(opt)
+			if err != nil {
+				t.Fatalf("NewRuntime: %v", err)
+			}
+
+			// 父 context 在整段断言期间保持有效；cleanupCancel 仅在测试失败退出时兜底防止泄露。
+			parentCtx, cleanupCancel := context.WithCancel(context.Background())
+			t.Cleanup(cleanupCancel)
+
+			// 启动前先挂一个并发查询者，验证恢复失败后阻塞的查询能立即拿到启动错误。
+			queryErrCh := make(chan error, 1)
+			go func() {
+				_, qErr := rt.ListConversations(parentCtx)
+				queryErrCh <- qErr
+			}()
+
+			runDone := make(chan error, 1)
+			go func() {
+				runDone <- rt.Run(parentCtx)
+			}()
+
+			var runErr error
+			select {
+			case runErr = <-runDone:
+			case <-time.After(1 * time.Second):
+				t.Fatalf("Runtime.Run hung without cancelling started sessions while parent context remained valid")
+			}
+
+			// 1. 验证父 context 仍然保持有效。
+			if err := parentCtx.Err(); err != nil {
+				t.Fatalf("parent context must remain valid, got %v", err)
+			}
+
+			// 2. 验证正常会话确实曾被启动，且在恢复中止后已被取消回收。
+			if openedCount.Load() != 1 {
+				t.Fatalf("expected 1 started session before failure, got %d", openedCount.Load())
+			}
+			select {
+			case <-closedCh:
+			case <-time.After(1 * time.Second):
+				t.Fatalf("expected started session to be closed and reclaimed")
+			}
+			if closedCount.Load() != 1 {
+				t.Fatalf("expected session Close count 1, got %d", closedCount.Load())
+			}
+
+			// 3. 验证 Run 返回原始恢复错误。
+			if runErr == nil || !strings.Contains(runErr.Error(), tc.wantErrPart) {
+				t.Fatalf("Run err = %v, want substring %q", runErr, tc.wantErrPart)
+			}
+
+			// 4. 验证并发及后续公开 API 查询者均获得同一启动错误。
+			select {
+			case qErr := <-queryErrCh:
+				if qErr == nil || !strings.Contains(qErr.Error(), tc.wantErrPart) {
+					t.Fatalf("concurrent ListConversations err = %v, want substring %q", qErr, tc.wantErrPart)
+				}
+			case <-time.After(1 * time.Second):
+				t.Fatalf("concurrent ListConversations hung")
+			}
+
+			if _, err := rt.GetSnapshot(parentCtx, "conv_a_valid"); err == nil || !strings.Contains(err.Error(), tc.wantErrPart) {
+				t.Fatalf("GetSnapshot err = %v, want startup error %q", err, tc.wantErrPart)
+			}
+			if _, err := rt.CreateConversation(parentCtx, "after fail"); err == nil || !strings.Contains(err.Error(), tc.wantErrPart) {
+				t.Fatalf("CreateConversation err = %v, want startup error %q", err, tc.wantErrPart)
+			}
+		})
 	}
 }
