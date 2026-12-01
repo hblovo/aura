@@ -15,6 +15,7 @@ import (
 	"github.com/hblovo/aura/internal/server"
 	"github.com/hblovo/aura/pkg/agent"
 	"github.com/hblovo/aura/pkg/defs"
+	"github.com/hblovo/aura/pkg/modelhub"
 	"github.com/hblovo/aura/pkg/runtime"
 	"github.com/hblovo/aura/pkg/storage/file"
 	"github.com/hblovo/aura/pkg/workspace"
@@ -93,12 +94,26 @@ func runServe(args []string) error {
 		return err
 	}
 
-	rt, err := runtime.NewRuntime(runtime.NewRuntimeOpt(model, ws, store))
+	configDir, err := os.UserConfigDir()
+	if err != nil {
+		return err
+	}
+	hub, err := modelhub.NewModelHub(modelhub.NewModelHubOpt(
+		filepath.Join(configDir, "Aura", "model_hub.json"),
+		model,
+		modeDesc,
+	))
+	if err != nil {
+		return err
+	}
+	modeDesc = hub.GetSnapshot().ActiveLabel
+	rt, err := runtime.NewRuntime(runtime.NewRuntimeOpt(hub, ws, store))
 	if err != nil {
 		return err
 	}
 	srvOpt := server.NewServerOpt(*addr, token, rt)
 	srvOpt.Workspace = ws
+	srvOpt.ModelHub = hub
 	srv, err := server.NewServer(srvOpt)
 	if err != nil {
 		return err

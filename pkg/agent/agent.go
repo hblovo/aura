@@ -31,6 +31,13 @@ type ModelClient interface {
 	Complete(ctx context.Context, request ModelRequest) (ModelResponse, error)
 }
 
+// StreamingModelClient 是支持流式文本增量推送的可选模型接口。
+type StreamingModelClient interface {
+	ModelClient
+	// StreamComplete 以流式方式调用模型，每收到文本分片即触发 onTextDelta，结束时返回完整响应与拼装好的工具调用。
+	StreamComplete(ctx context.Context, request ModelRequest, onTextDelta func(delta string)) (ModelResponse, error)
+}
+
 // ModelRequest 是发给模型的单次请求。
 type ModelRequest struct {
 	SystemPrompt string
@@ -53,7 +60,13 @@ type ToolDefinition struct {
 
 // AgentEvent 是 Agent 在运行期间发出的实时业务事件。
 type AgentEvent struct {
-	// Item 表示本次刚产出并已持久化的时间线条目。
+	// IsDelta 为 true 时表示对未落盘草稿消息的流式文本增量。
+	IsDelta bool
+	// ItemID 在流式增量事件中标识所属助手消息 ID。
+	ItemID defs.ItemID
+	// Delta 是本次新增的流式文本片段。
+	Delta string
+	// Item 表示本次刚产出并已持久化的完整时间线条目。
 	Item *defs.Item
 }
 
@@ -176,24 +189,41 @@ func (a *agentImpl) Run(ctx context.Context, userPrompt string, events chan<- *A
 		}
 		steps++
 
-		resp, err := a.opt.Model.Complete(ctx, ModelRequest{
+		msgID := defs.ItemID(defs.NewID("item"))
+		req := ModelRequest{
 			SystemPrompt: a.opt.SystemPrompt,
 			History:      a.draftItems,
 			Tools:        tools,
-		})
+		}
+		var (
+			resp ModelResponse
+			err  error
+		)
+		if streamer, ok := a.opt.Model.(StreamingModelClient); ok {
+			resp, err = streamer.StreamComplete(ctx, req, func(delta string) {
+				if delta != "" && events != nil {
+					events <- &AgentEvent{IsDelta: true, ItemID: msgID, Delta: delta}
+				}
+			})
+		} else {
+			resp, err = a.opt.Model.Complete(ctx, req)
+		}
 		if err != nil {
-			_ = a.recordItem(ctx, &defs.Item{
+			errItem := &defs.Item{
 				ID:        defs.ItemID(defs.NewID("item")),
 				Kind:      defs.ItemKindError,
 				CreatedAt: time.Now().UnixMilli(),
 				Error:     &defs.ErrorItem{Message: err.Error()},
-			}, events)
+			}
+			if recErr := a.recordItem(ctx, errItem, events); recErr != nil {
+				return a.buildResult(steps), errors.Join(err, recErr)
+			}
 			return a.buildResult(steps), err
 		}
 
 		if strings.TrimSpace(resp.Text) != "" {
 			msgItem := &defs.Item{
-				ID:        defs.ItemID(defs.NewID("item")),
+				ID:        msgID,
 				Kind:      defs.ItemKindMessage,
 				CreatedAt: time.Now().UnixMilli(),
 				Message: &defs.Message{
@@ -225,17 +255,8 @@ func (a *agentImpl) Run(ctx context.Context, userPrompt string, events chan<- *A
 			}
 		}
 
-		results := a.executeToolCalls(ctx, resp.ToolCalls)
-		for _, res := range results {
-			resItem := &defs.Item{
-				ID:         defs.ItemID(defs.NewID("item")),
-				Kind:       defs.ItemKindToolResult,
-				CreatedAt:  time.Now().UnixMilli(),
-				ToolResult: res,
-			}
-			if err := a.recordItem(ctx, resItem, events); err != nil {
-				return a.buildResult(steps), err
-			}
+		if err := a.executeAndRecordTools(ctx, resp.ToolCalls, events); err != nil {
+			return a.buildResult(steps), err
 		}
 	}
 
@@ -262,18 +283,38 @@ func (a *agentImpl) recordItem(ctx context.Context, item *defs.Item, events chan
 	return nil
 }
 
-func (a *agentImpl) executeToolCalls(ctx context.Context, calls []*defs.ToolCall) []*defs.ToolResult {
-	results := make([]*defs.ToolResult, len(calls))
+// executeAndRecordTools 并发执行一批工具调用，按先完成先发布的顺序逐条落盘并推送结果（R12）。
+func (a *agentImpl) executeAndRecordTools(ctx context.Context, calls []*defs.ToolCall, events chan<- *AgentEvent) error {
+	resCh := make(chan *defs.ToolResult, len(calls))
 	var wg sync.WaitGroup
-	for i, call := range calls {
+	for _, call := range calls {
 		wg.Add(1)
-		go func(idx int, tc *defs.ToolCall) {
+		go func(tc *defs.ToolCall) {
 			defer wg.Done()
-			results[idx] = a.executeSingleTool(ctx, tc)
-		}(i, call)
+			resCh <- a.executeSingleTool(ctx, tc)
+		}(call)
 	}
-	wg.Wait()
-	return results
+	go func() {
+		wg.Wait()
+		close(resCh)
+	}()
+
+	var firstRecordErr error
+	for res := range resCh {
+		if firstRecordErr != nil {
+			continue
+		}
+		resItem := &defs.Item{
+			ID:         defs.ItemID(defs.NewID("item")),
+			Kind:       defs.ItemKindToolResult,
+			CreatedAt:  time.Now().UnixMilli(),
+			ToolResult: res,
+		}
+		if err := a.recordItem(ctx, resItem, events); err != nil {
+			firstRecordErr = err
+		}
+	}
+	return firstRecordErr
 }
 
 func (a *agentImpl) executeSingleTool(ctx context.Context, call *defs.ToolCall) *defs.ToolResult {

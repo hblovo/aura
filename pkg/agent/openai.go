@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -8,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -22,10 +24,11 @@ type openAIModelClientImpl struct {
 
 // OpenAIModelClientOpt 是 OpenAI 兼容模型客户端的只读配置。
 type OpenAIModelClientOpt struct {
-	BaseURL string
-	APIKey  string
-	Model   string
-	Timeout time.Duration
+	BaseURL      string
+	APIKey       string
+	Model        string
+	ExtraHeaders map[string]string
+	Timeout      time.Duration
 }
 
 // NewOpenAIModelClientOpt 构造 OpenAI 兼容模型客户端配置。
@@ -39,13 +42,12 @@ func NewOpenAIModelClientOpt(baseURL, apiKey, model string) OpenAIModelClientOpt
 }
 
 // NewOpenAIModelClient 创建 OpenAI 兼容模型客户端。
+// 本地模型或无鉴权网关允许 APIKey 为空，此时不发送 Authorization 头。
 func NewOpenAIModelClient(opt OpenAIModelClientOpt) (ModelClient, error) {
 	if strings.TrimSpace(opt.BaseURL) == "" {
 		opt.BaseURL = "https://api.openai.com/v1"
 	}
-	if strings.TrimSpace(opt.APIKey) == "" {
-		return nil, errors.New("api key is required")
-	}
+	opt.BaseURL = strings.TrimRight(strings.TrimSpace(opt.BaseURL), "/")
 	if strings.TrimSpace(opt.Model) == "" {
 		return nil, errors.New("model is required")
 	}
@@ -59,16 +61,19 @@ func NewOpenAIModelClient(opt OpenAIModelClientOpt) (ModelClient, error) {
 }
 
 type openAIChatRequest struct {
-	Model    string           `json:"model"`
-	Messages []openAIMessage  `json:"messages"`
-	Tools    []openAIToolSpec `json:"tools,omitempty"`
+	ReasoningEffort string           `json:"reasoning_effort,omitempty"`
+	Model           string           `json:"model"`
+	Stream          bool             `json:"stream,omitempty"`
+	Messages        []openAIMessage  `json:"messages"`
+	Tools           []openAIToolSpec `json:"tools,omitempty"`
 }
 
 type openAIMessage struct {
-	Role       string           `json:"role"`
-	Content    string           `json:"content,omitempty"`
-	ToolCallID string           `json:"tool_call_id,omitempty"`
-	ToolCalls  []openAIToolCall `json:"tool_calls,omitempty"`
+	ReasoningContent string           `json:"reasoning_content,omitempty"`
+	Role             string           `json:"role"`
+	Content          string           `json:"content,omitempty"`
+	ToolCallID       string           `json:"tool_call_id,omitempty"`
+	ToolCalls        []openAIToolCall `json:"tool_calls,omitempty"`
 }
 
 type openAIToolSpec struct {
@@ -114,11 +119,15 @@ func (c *openAIModelClientImpl) Complete(ctx context.Context, request ModelReque
 		})
 	}
 
-	body, err := json.Marshal(openAIChatRequest{
+	payload := openAIChatRequest{
 		Model:    c.opt.Model,
 		Messages: messages,
 		Tools:    tools,
-	})
+	}
+	if c.opt.Model == "kimi-k3.1-pro" {
+		payload.ReasoningEffort = "low"
+	}
+	body, err := json.Marshal(payload)
 	if err != nil {
 		return ModelResponse{}, err
 	}
@@ -128,7 +137,14 @@ func (c *openAIModelClientImpl) Complete(ctx context.Context, request ModelReque
 		return ModelResponse{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+c.opt.APIKey)
+	if strings.TrimSpace(c.opt.APIKey) != "" {
+		req.Header.Set("Authorization", "Bearer "+c.opt.APIKey)
+	}
+	for k, v := range c.opt.ExtraHeaders {
+		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+			req.Header.Set(k, v)
+		}
+	}
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -168,6 +184,205 @@ func (c *openAIModelClientImpl) Complete(ctx context.Context, request ModelReque
 			Arguments: args,
 		})
 	}
+	if len(out.ToolCalls) > 0 {
+		out.ToolCalls[0].ReasoningContent = msg.ReasoningContent
+	}
+	return out, nil
+}
+
+type openAIStreamChunk struct {
+	Choices []struct {
+		Delta struct {
+			Content          string `json:"content"`
+			ReasoningContent string `json:"reasoning_content"`
+			ToolCalls        []struct {
+				Index    int    `json:"index"`
+				ID       string `json:"id"`
+				Function struct {
+					Name      string `json:"name"`
+					Arguments string `json:"arguments"`
+				} `json:"function"`
+			} `json:"tool_calls"`
+		} `json:"delta"`
+	} `json:"choices"`
+	Error *struct {
+		Message string `json:"message"`
+	} `json:"error,omitempty"`
+}
+
+func (c *openAIModelClientImpl) StreamComplete(ctx context.Context, request ModelRequest, onTextDelta func(delta string)) (ModelResponse, error) {
+	messages := buildOpenAIMessages(request.SystemPrompt, request.History)
+	tools := make([]openAIToolSpec, 0, len(request.Tools))
+	for _, t := range request.Tools {
+		tools = append(tools, openAIToolSpec{
+			Type: "function",
+			Function: openAIToolFunction{
+				Name:        t.Name,
+				Description: t.Description,
+				Parameters:  t.Parameters,
+			},
+		})
+	}
+
+	payload := openAIChatRequest{
+		Model:    c.opt.Model,
+		Stream:   true,
+		Messages: messages,
+		Tools:    tools,
+	}
+	if c.opt.Model == "kimi-k3.1-pro" {
+		payload.ReasoningEffort = "low"
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return ModelResponse{}, err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.opt.BaseURL+"/chat/completions", bytes.NewReader(body))
+	if err != nil {
+		return ModelResponse{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "text/event-stream")
+	if strings.TrimSpace(c.opt.APIKey) != "" {
+		req.Header.Set("Authorization", "Bearer "+c.opt.APIKey)
+	}
+	for k, v := range c.opt.ExtraHeaders {
+		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+			req.Header.Set(k, v)
+		}
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return ModelResponse{}, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+		return ModelResponse{}, fmt.Errorf("model api status %d: %s", resp.StatusCode, strings.TrimSpace(string(respBytes)))
+	}
+
+	// 若兼容网关忽略 stream:true 直接返回普通 JSON，自动降级按整包解析。
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if strings.Contains(ct, "application/json") && !strings.Contains(ct, "event-stream") {
+		respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+		if err != nil {
+			return ModelResponse{}, err
+		}
+		var parsed openAIChatResponse
+		if err := json.Unmarshal(respBytes, &parsed); err != nil {
+			return ModelResponse{}, err
+		}
+		if parsed.Error != nil {
+			return ModelResponse{}, errors.New(parsed.Error.Message)
+		}
+		if len(parsed.Choices) == 0 {
+			return ModelResponse{}, errors.New("model returned empty choices")
+		}
+		msg := parsed.Choices[0].Message
+		if msg.Content != "" && onTextDelta != nil {
+			onTextDelta(msg.Content)
+		}
+		out := ModelResponse{Text: msg.Content}
+		for _, tc := range msg.ToolCalls {
+			args := json.RawMessage(tc.Function.Arguments)
+			if len(bytes.TrimSpace(args)) == 0 {
+				args = json.RawMessage(`{}`)
+			}
+			out.ToolCalls = append(out.ToolCalls, &defs.ToolCall{
+				CallID:    tc.ID,
+				Name:      tc.Function.Name,
+				Arguments: args,
+			})
+		}
+		if len(out.ToolCalls) > 0 {
+			out.ToolCalls[0].ReasoningContent = msg.ReasoningContent
+		}
+		return out, nil
+	}
+
+	type toolAccum struct {
+		id   string
+		name string
+		args strings.Builder
+	}
+	toolMap := make(map[int]*toolAccum)
+	var textBuf strings.Builder
+	var reasoningBuf strings.Builder
+
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if data == "[DONE]" {
+			break
+		}
+		var chunk openAIStreamChunk
+		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+			return ModelResponse{}, fmt.Errorf("decode sse chunk: %w", err)
+		}
+		if chunk.Error != nil {
+			return ModelResponse{}, errors.New(chunk.Error.Message)
+		}
+		for _, choice := range chunk.Choices {
+			if choice.Delta.ReasoningContent != "" {
+				reasoningBuf.WriteString(choice.Delta.ReasoningContent)
+			}
+			if choice.Delta.Content != "" {
+				textBuf.WriteString(choice.Delta.Content)
+				if onTextDelta != nil {
+					onTextDelta(choice.Delta.Content)
+				}
+			}
+			for _, tc := range choice.Delta.ToolCalls {
+				acc, ok := toolMap[tc.Index]
+				if !ok {
+					acc = &toolAccum{}
+					toolMap[tc.Index] = acc
+				}
+				if tc.ID != "" {
+					acc.id = tc.ID
+				}
+				if tc.Function.Name != "" {
+					acc.name += tc.Function.Name
+				}
+				if tc.Function.Arguments != "" {
+					acc.args.WriteString(tc.Function.Arguments)
+				}
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return ModelResponse{}, err
+	}
+
+	out := ModelResponse{Text: textBuf.String()}
+	if len(toolMap) > 0 {
+		indices := make([]int, 0, len(toolMap))
+		for idx := range toolMap {
+			indices = append(indices, idx)
+		}
+		sort.Ints(indices)
+		for _, idx := range indices {
+			acc := toolMap[idx]
+			rawArgs := strings.TrimSpace(acc.args.String())
+			if rawArgs == "" {
+				rawArgs = "{}"
+			}
+			out.ToolCalls = append(out.ToolCalls, &defs.ToolCall{
+				CallID:    acc.id,
+				Name:      acc.name,
+				Arguments: json.RawMessage(rawArgs),
+			})
+		}
+		out.ToolCalls[0].ReasoningContent = reasoningBuf.String()
+	}
 	return out, nil
 }
 
@@ -191,11 +406,15 @@ func buildOpenAIMessages(systemPrompt string, history []*defs.Item) []openAIMess
 				tc.Function.Name = item.ToolCall.Name
 				tc.Function.Arguments = string(item.ToolCall.Arguments)
 				if len(messages) > 0 && messages[len(messages)-1].Role == "assistant" {
+					if item.ToolCall.ReasoningContent != "" {
+						messages[len(messages)-1].ReasoningContent = item.ToolCall.ReasoningContent
+					}
 					messages[len(messages)-1].ToolCalls = append(messages[len(messages)-1].ToolCalls, tc)
 				} else {
 					messages = append(messages, openAIMessage{
-						Role:      "assistant",
-						ToolCalls: []openAIToolCall{tc},
+						Role:             "assistant",
+						ReasoningContent: item.ToolCall.ReasoningContent,
+						ToolCalls:        []openAIToolCall{tc},
 					})
 				}
 			}

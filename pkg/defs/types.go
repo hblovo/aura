@@ -80,9 +80,10 @@ type Message struct {
 
 // ToolCall 表示模型发起的一次工具调用。
 type ToolCall struct {
-	CallID    string          `json:"call_id"`
-	Name      string          `json:"name"`
-	Arguments json.RawMessage `json:"arguments"`
+	ReasoningContent string          `json:"reasoning_content,omitempty"`
+	CallID           string          `json:"call_id"`
+	Name             string          `json:"name"`
+	Arguments        json.RawMessage `json:"arguments"`
 }
 
 // ToolResult 表示与 CallID 对应的工具执行输出。

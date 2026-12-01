@@ -9,6 +9,7 @@ import (
 
 	"github.com/hblovo/aura/pkg/agent"
 	"github.com/hblovo/aura/pkg/defs"
+	"github.com/hblovo/aura/pkg/harness"
 	"github.com/hblovo/aura/pkg/session"
 	"github.com/hblovo/aura/pkg/storage/file"
 	"github.com/hblovo/aura/pkg/workspace"
@@ -228,5 +229,128 @@ func TestRuntimeConcurrentListAndFirstSubmit(t *testing.T) {
 		if err := <-errCh; err != nil {
 			t.Fatalf("concurrent op failed: %v", err)
 		}
+	}
+}
+
+type fakeExternalHarness struct {
+	threadID string
+}
+
+func (f *fakeExternalHarness) GetHarnessID() harness.ID  { return harness.IDCodex }
+func (f *fakeExternalHarness) GetNativeThreadID() string { return f.threadID }
+func (f *fakeExternalHarness) Steer(_ context.Context, _ string) error {
+	return harness.ErrSteerUnsupported
+}
+func (f *fakeExternalHarness) Close() error { return nil }
+func (f *fakeExternalHarness) RunTurn(ctx context.Context, prompt string, cb harness.TurnCallbacks) error {
+	if f.threadID == "" {
+		f.threadID = "codex_thread_abc"
+	}
+	msgID := defs.ItemID(defs.NewID("item"))
+	if cb.OnDelta != nil {
+		cb.OnDelta(msgID, "external ")
+		cb.OnDelta(msgID, "reply")
+	}
+	if cb.OnItem != nil {
+		return cb.OnItem(ctx, &defs.Item{
+			ID:        msgID,
+			Kind:      defs.ItemKindMessage,
+			CreatedAt: time.Now().UnixMilli(),
+			Message:   &defs.Message{Role: defs.RoleAssistant, Text: "external reply for " + prompt},
+		})
+	}
+	return nil
+}
+
+func TestRuntimeExternalHarnessAndThreadPersist(t *testing.T) {
+	wsDir := t.TempDir()
+	storeDir := t.TempDir()
+	ws, err := workspace.NewLocalWorkspace(workspace.NewLocalWorkspaceOpt(wsDir))
+	if err != nil {
+		t.Fatalf("NewLocalWorkspace: %v", err)
+	}
+	store, err := file.NewFileLogStorage(file.NewFileLogStorageOpt(storeDir))
+	if err != nil {
+		t.Fatalf("NewFileLogStorage: %v", err)
+	}
+
+	var restoredThreadArg string
+	makeOpt := func() RuntimeOpt {
+		opt := NewRuntimeOpt(echoModel{}, ws, store)
+		opt.HarnessFactories = map[harness.ID]harness.Factory{
+			harness.IDCodex: func(_, resumeThreadID string) (harness.ExternalSession, error) {
+				restoredThreadArg = resumeThreadID
+				return &fakeExternalHarness{threadID: resumeThreadID}, nil
+			},
+		}
+		return opt
+	}
+
+	rt1, err := NewRuntime(makeOpt())
+	if err != nil {
+		t.Fatalf("NewRuntime 1: %v", err)
+	}
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	done1 := make(chan error, 1)
+	go func() { done1 <- rt1.Run(ctx1) }()
+
+	conv, err := rt1.CreateConversationWithHarness(context.Background(), "Codex Job", harness.IDCodex)
+	if err != nil {
+		t.Fatalf("CreateConversationWithHarness: %v", err)
+	}
+	sub, err := rt1.Subscribe(context.Background(), conv.ID)
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	if err := rt1.SubmitInput(context.Background(), conv.ID, "inspect repo", session.InputModeNormal); err != nil {
+		t.Fatalf("SubmitInput: %v", err)
+	}
+
+	sawDelta := false
+	deadline := time.After(5 * time.Second)
+waitLoop:
+	for {
+		select {
+		case ev := <-sub.Events:
+			if ev.Type == session.EventItemDelta {
+				sawDelta = true
+			}
+			if ev.Type == session.EventTurnFinished {
+				break waitLoop
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for external turn")
+		}
+	}
+	sub.Unsubscribe()
+	cancel1()
+	<-done1
+
+	if !sawDelta {
+		t.Fatalf("expected item_delta event from external harness")
+	}
+
+	// 重启后验证 HarnessID 与 NativeThreadID 自动恢复并传入工厂。
+	rt2, err := NewRuntime(makeOpt())
+	if err != nil {
+		t.Fatalf("NewRuntime 2: %v", err)
+	}
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	done2 := make(chan error, 1)
+	go func() { done2 <- rt2.Run(ctx2) }()
+	defer func() {
+		cancel2()
+		<-done2
+	}()
+
+	list, err := rt2.ListConversations(context.Background())
+	if err != nil || len(list) != 1 {
+		t.Fatalf("ListConversations: %v, len=%d", err, len(list))
+	}
+	if list[0].HarnessID != harness.IDCodex || list[0].NativeThreadID != "codex_thread_abc" {
+		t.Fatalf("unexpected restored summary: %+v", list[0])
+	}
+	if restoredThreadArg != "codex_thread_abc" {
+		t.Fatalf("expected factory to receive codex_thread_abc, got %q", restoredThreadArg)
 	}
 }

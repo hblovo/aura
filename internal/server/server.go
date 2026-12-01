@@ -15,6 +15,8 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/hblovo/aura/pkg/defs"
+	"github.com/hblovo/aura/pkg/harness"
+	"github.com/hblovo/aura/pkg/modelhub"
 	"github.com/hblovo/aura/pkg/runtime"
 	"github.com/hblovo/aura/pkg/session"
 	"github.com/hblovo/aura/pkg/workspace"
@@ -37,6 +39,7 @@ type ServerOpt struct {
 	Token     string
 	Runtime   runtime.Runtime
 	Workspace workspace.Workspace
+	ModelHub  modelhub.ModelHub
 }
 
 // NewServerOpt 构造服务端配置。
@@ -101,7 +104,18 @@ func (s *serverImpl) Run(ctx context.Context) error {
 
 func (s *serverImpl) buildRouter() http.Handler {
 	mux := http.NewServeMux()
+	if s.opt.ModelHub != nil {
+		mux.HandleFunc("GET /api/v1/models/hub", s.withAuth(s.handleGetModelHub))
+		mux.HandleFunc("PUT /api/v1/models/providers/{id}", s.withAuth(s.handleUpsertProvider))
+		mux.HandleFunc("DELETE /api/v1/models/providers/{id}", s.withAuth(s.handleDeleteProvider))
+		mux.HandleFunc("PUT /api/v1/models/routes/{id}", s.withAuth(s.handleUpsertRoute))
+		mux.HandleFunc("DELETE /api/v1/models/routes/{id}", s.withAuth(s.handleDeleteRoute))
+		mux.HandleFunc("PUT /api/v1/models/active", s.withAuth(s.handleSetActiveModel))
+		mux.HandleFunc("POST /api/v1/models/discover", s.withAuth(s.handleDiscoverModels))
+		mux.HandleFunc("POST /api/v1/models/test", s.withAuth(s.handleTestProvider))
+	}
 	mux.HandleFunc("GET /api/v1/health", s.handleHealth)
+	mux.HandleFunc("GET /api/v1/harnesses", s.withAuth(s.handleListHarnesses))
 	mux.HandleFunc("GET /api/v1/conversations", s.withAuth(s.handleListConversations))
 	mux.HandleFunc("POST /api/v1/conversations", s.withAuth(s.handleCreateConversation))
 	mux.HandleFunc("GET /api/v1/conversations/{id}", s.withAuth(s.handleGetConversation))
@@ -146,6 +160,10 @@ func (s *serverImpl) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
+func (s *serverImpl) handleListHarnesses(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"harnesses": harness.ProbeAll(r.Context())})
+}
+
 func (s *serverImpl) handleListConversations(w http.ResponseWriter, r *http.Request) {
 	list, err := s.opt.Runtime.ListConversations(r.Context())
 	if err != nil {
@@ -157,15 +175,16 @@ func (s *serverImpl) handleListConversations(w http.ResponseWriter, r *http.Requ
 
 func (s *serverImpl) handleCreateConversation(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Title string `json:"title"`
+		Title     string     `json:"title"`
+		HarnessID harness.ID `json:"harness_id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 		return
 	}
-	conv, err := s.opt.Runtime.CreateConversation(r.Context(), body.Title)
+	conv, err := s.opt.Runtime.CreateConversationWithHarness(r.Context(), body.Title, body.HarnessID)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusCreated, conv)

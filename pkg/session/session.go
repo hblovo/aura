@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/hblovo/aura/pkg/agent"
 	"github.com/hblovo/aura/pkg/defs"
+	"github.com/hblovo/aura/pkg/harness"
 	"github.com/hblovo/aura/pkg/storage"
 	"github.com/hblovo/aura/pkg/workspace"
 )
@@ -42,6 +44,7 @@ type EventType string
 
 const (
 	EventTurnStarted       EventType = "turn_started"
+	EventItemDelta         EventType = "item_delta"
 	EventItemAdded         EventType = "item_added"
 	EventTurnFinished      EventType = "turn_finished"
 	EventQueueUpdated      EventType = "queue_updated"
@@ -57,6 +60,8 @@ type SessionEvent struct {
 	ConversationID defs.ConversationID   `json:"conversation_id"`
 	SessionID      defs.SessionID        `json:"session_id"`
 	TurnID         defs.TurnID           `json:"turn_id,omitempty"`
+	ItemID         defs.ItemID           `json:"item_id,omitempty"`
+	Delta          string                `json:"delta,omitempty"`
 	Item           *defs.Item            `json:"item,omitempty"`
 	Approval       *defs.ApprovalRequest `json:"approval,omitempty"`
 	Approved       *bool                 `json:"approved,omitempty"`
@@ -177,6 +182,14 @@ type turnEvent interface {
 	isTurnEvent()
 }
 
+type turnDeltaEvent struct {
+	turnID defs.TurnID
+	itemID defs.ItemID
+	delta  string
+}
+
+func (turnDeltaEvent) isTurnEvent() {}
+
 type turnItemEvent struct {
 	turnID defs.TurnID
 	item   *defs.Item
@@ -195,12 +208,14 @@ func (turnFinishedEvent) isTurnEvent() {}
 
 // SessionOpt 是创建 Session 所需的只读依赖配置。
 type SessionOpt struct {
-	ConversationID defs.ConversationID
-	SessionID      defs.SessionID
-	SystemPrompt   string
-	Model          agent.ModelClient
-	Workspace      workspace.Workspace
-	LogStorage     storage.LogStorage
+	ConversationID      defs.ConversationID
+	SessionID           defs.SessionID
+	SystemPrompt        string
+	Model               agent.ModelClient
+	External            harness.ExternalSession
+	OnNativeThreadBound func(threadID string)
+	Workspace           workspace.Workspace
+	LogStorage          storage.LogStorage
 }
 
 // NewSessionOpt 构造 Session 配置。
@@ -249,8 +264,8 @@ func NewSession(opt SessionOpt) (Session, error) {
 	if opt.SessionID == "" {
 		return nil, errors.New("session id is required")
 	}
-	if opt.Model == nil {
-		return nil, errors.New("model client is required")
+	if opt.Model == nil && opt.External == nil {
+		return nil, errors.New("model client or external harness is required")
 	}
 	if opt.Workspace == nil {
 		return nil, errors.New("workspace is required")
@@ -290,6 +305,9 @@ func (s *sessionImpl) Run(ctx context.Context) error {
 		if stopping && s.activeTurnID == "" {
 			s.closeAllSubscribers()
 			s.tasks.Wait()
+			if s.opt.External != nil {
+				_ = s.opt.External.Close()
+			}
 			return ctx.Err()
 		}
 
@@ -437,6 +455,22 @@ func (s *sessionImpl) handleRequest(ctx context.Context, req sessionRequest, sto
 		switch r.mode {
 		case InputModeSteer:
 			if s.activeTurnID != "" {
+				if s.opt.External != nil {
+					steerCtx, cancelSteer := context.WithTimeout(ctx, 2*time.Second)
+					err := s.opt.External.Steer(steerCtx, r.text)
+					cancelSteer()
+					if err == nil {
+						steerItem := &defs.Item{
+							ID:        defs.ItemID(defs.NewID("item")),
+							Kind:      defs.ItemKindMessage,
+							CreatedAt: time.Now().UnixMilli(),
+							Message:   &defs.Message{Role: defs.RoleUser, Text: r.text},
+						}
+						_ = s.appendAndEmitExternalItem(ctx, s.activeTurnID, steerItem)
+						r.reply <- nil
+						return
+					}
+				}
 				s.unreadSteers = append(s.unreadSteers, r.text)
 				s.broadcast(SessionEvent{
 					Type:           EventQueueUpdated,
@@ -576,6 +610,17 @@ func (s *sessionImpl) handleRequest(ctx context.Context, req sessionRequest, sto
 
 func (s *sessionImpl) handleTurnEvent(ctx context.Context, ev turnEvent, stopping bool) {
 	switch e := ev.(type) {
+	case turnDeltaEvent:
+		s.broadcast(SessionEvent{
+			Type:           EventItemDelta,
+			ConversationID: s.opt.ConversationID,
+			SessionID:      s.opt.SessionID,
+			TurnID:         e.turnID,
+			ItemID:         e.itemID,
+			Delta:          e.delta,
+			Status:         StatusRunning,
+			QueuedCount:    len(s.queuedInputs) + len(s.unreadSteers),
+		})
 	case turnItemEvent:
 		s.history = append(s.history, e.item)
 		s.broadcast(SessionEvent{
@@ -649,7 +694,65 @@ func (s *sessionImpl) startTurn(ctx context.Context, prompt string) {
 		QueuedCount:    len(s.queuedInputs) + len(s.unreadSteers),
 	})
 
-	opt := agent.NewAgentOpt(s.opt.Model, s.opt.Workspace, s.opt.LogStorage)
+	approveFn := func(callCtx context.Context, req defs.ApprovalRequest) (bool, error) {
+		reply := make(chan bool, 1)
+		select {
+		case s.requests <- approvalAskRequest{req: req, reply: reply}:
+		case <-callCtx.Done():
+			return false, callCtx.Err()
+		case <-s.stopped:
+			return false, errors.New("session stopped")
+		}
+		select {
+		case approved := <-reply:
+			return approved, nil
+		case <-callCtx.Done():
+			return false, callCtx.Err()
+		case <-s.stopped:
+			return false, errors.New("session stopped")
+		}
+	}
+
+	if s.opt.External != nil {
+		s.tasks.Add(1)
+		go func() {
+			defer s.tasks.Done()
+			defer cancel()
+
+			userItem := &defs.Item{
+				ID:        defs.ItemID(defs.NewID("item")),
+				Kind:      defs.ItemKindMessage,
+				CreatedAt: time.Now().UnixMilli(),
+				Message:   &defs.Message{Role: defs.RoleUser, Text: prompt},
+			}
+			if err := s.appendAndEmitExternalItem(turnCtx, turnID, userItem); err != nil {
+				s.turnEvents <- turnFinishedEvent{turnID: turnID, err: err}
+				return
+			}
+
+			prevThreadID := s.opt.External.GetNativeThreadID()
+			runErr := s.opt.External.RunTurn(turnCtx, prompt, harness.TurnCallbacks{
+				OnDelta: func(itemID defs.ItemID, delta string) {
+					s.turnEvents <- turnDeltaEvent{turnID: turnID, itemID: itemID, delta: delta}
+				},
+				OnItem: func(itemCtx context.Context, item *defs.Item) error {
+					return s.appendAndEmitExternalItem(itemCtx, turnID, item)
+				},
+				Approve: approveFn,
+			})
+			if curThreadID := s.opt.External.GetNativeThreadID(); curThreadID != "" && curThreadID != prevThreadID && s.opt.OnNativeThreadBound != nil {
+				s.opt.OnNativeThreadBound(curThreadID)
+			}
+			s.turnEvents <- turnFinishedEvent{turnID: turnID, err: runErr}
+		}()
+		return
+	}
+
+	model := s.opt.Model
+	if source, ok := model.(interface{ GetTurnModel() agent.ModelClient }); ok {
+		model = source.GetTurnModel()
+	}
+	opt := agent.NewAgentOpt(model, s.opt.Workspace, s.opt.LogStorage)
 	opt.ConversationID = s.opt.ConversationID
 	opt.SessionID = s.opt.SessionID
 	if s.opt.SystemPrompt != "" {
@@ -674,24 +777,7 @@ func (s *sessionImpl) startTurn(ctx context.Context, prompt string) {
 			return nil
 		}
 	}
-	opt.ApproveTool = func(callCtx context.Context, req defs.ApprovalRequest) (bool, error) {
-		reply := make(chan bool, 1)
-		select {
-		case s.requests <- approvalAskRequest{req: req, reply: reply}:
-		case <-callCtx.Done():
-			return false, callCtx.Err()
-		case <-s.stopped:
-			return false, errors.New("session stopped")
-		}
-		select {
-		case approved := <-reply:
-			return approved, nil
-		case <-callCtx.Done():
-			return false, callCtx.Err()
-		case <-s.stopped:
-			return false, errors.New("session stopped")
-		}
-	}
+	opt.ApproveTool = approveFn
 
 	s.tasks.Add(1)
 	go func() {
@@ -710,7 +796,13 @@ func (s *sessionImpl) startTurn(ctx context.Context, prompt string) {
 		go func() {
 			defer forwardWG.Done()
 			for ev := range agentEvents {
-				s.turnEvents <- turnItemEvent{turnID: turnID, item: ev.Item}
+				if ev.IsDelta {
+					s.turnEvents <- turnDeltaEvent{turnID: turnID, itemID: ev.ItemID, delta: ev.Delta}
+					continue
+				}
+				if ev.Item != nil {
+					s.turnEvents <- turnItemEvent{turnID: turnID, item: ev.Item}
+				}
 			}
 		}()
 
@@ -718,6 +810,23 @@ func (s *sessionImpl) startTurn(ctx context.Context, prompt string) {
 		forwardWG.Wait()
 		s.turnEvents <- turnFinishedEvent{turnID: turnID, err: runErr}
 	}()
+}
+
+func (s *sessionImpl) appendAndEmitExternalItem(ctx context.Context, turnID defs.TurnID, item *defs.Item) error {
+	payload, err := json.Marshal(item)
+	if err != nil {
+		return err
+	}
+	if _, err := s.opt.LogStorage.Append(
+		ctx,
+		storage.StreamPath(s.opt.ConversationID),
+		storage.StreamID(s.opt.SessionID),
+		payload,
+	); err != nil {
+		return err
+	}
+	s.turnEvents <- turnItemEvent{turnID: turnID, item: item}
+	return nil
 }
 
 func (s *sessionImpl) loadHistory(ctx context.Context) error {

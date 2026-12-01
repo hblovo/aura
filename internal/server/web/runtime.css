@@ -1,0 +1,20 @@
+.work:has(#timeline:empty) .conversation,
+.work:has(#timeline:not(:empty)) .empty { display: none; }
+.msg { white-space: pre-wrap; overflow-wrap: anywhere; margin: 18px 0; }
+.msg.user { margin-left: auto; width: fit-content; max-width: 88%; padding: 9px 14px; border-radius: 15px; background: var(--control); }
+.msg.assistant::before { content: "Aura"; display: block; font-weight: 600; font-size: 13px; margin-bottom: 5px; }
+.tool { margin: 8px 0; font-size: 13px; color: var(--secondary); }
+.tool summary { cursor: pointer; }
+.tool pre,.diff-box,.approval-cmd { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--control); padding: 9px; border-radius: 7px; }
+.inspector { width: min(360px,calc(100% - 16px)); }
+.diff-box,.approval-cmd { font: 12px/1.6 ui-monospace,Menlo,monospace; margin: 12px 0; }
+.diff-add { color: var(--green); display: block; }
+.diff-del,.error { color: #bf5252; }
+.diff-hunk { color: var(--active); display: block; }
+.commit-input,.auth-card input { width: 100%; background: var(--input); border: 1px solid var(--border); border-radius: 7px; padding: 8px; }
+.btn { background: var(--control); padding: 6px 10px; margin: 4px 4px 4px 0; }
+.auth-overlay { position: fixed; inset: 0; background: #17171c55; z-index: 10; display: none; align-items: center; justify-content: center; }
+.auth-card,.approval-card { border: 1px solid var(--border); background: var(--panel); border-radius: 14px; padding: 16px; }
+.auth-card { width: min(360px,90%); display: grid; gap: 14px; }
+#approvals { max-height: 32vh; overflow: auto; width: min(800px,94%); margin: 0 auto; }
+.approval-card { margin-bottom: 8px; }

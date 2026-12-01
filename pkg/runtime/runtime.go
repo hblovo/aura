@@ -12,6 +12,7 @@ import (
 
 	"github.com/hblovo/aura/pkg/agent"
 	"github.com/hblovo/aura/pkg/defs"
+	"github.com/hblovo/aura/pkg/harness"
 	"github.com/hblovo/aura/pkg/session"
 	"github.com/hblovo/aura/pkg/storage"
 	"github.com/hblovo/aura/pkg/workspace"
@@ -21,19 +22,23 @@ const metadataStreamID storage.StreamID = "metadata"
 
 // ConversationSummary 是对话列表展示与持久化的不可变元信息摘要。
 type ConversationSummary struct {
-	ID            defs.ConversationID `json:"id"`
-	RootSessionID defs.SessionID      `json:"root_session_id"`
-	Title         string              `json:"title"`
-	CreatedAt     int64               `json:"created_at"`
-	Status        session.Status      `json:"status"`
+	ID             defs.ConversationID `json:"id"`
+	RootSessionID  defs.SessionID      `json:"root_session_id"`
+	Title          string              `json:"title"`
+	HarnessID      harness.ID          `json:"harness_id"`
+	NativeThreadID string              `json:"native_thread_id,omitempty"`
+	CreatedAt      int64               `json:"created_at"`
+	Status         session.Status      `json:"status"`
 }
 
 // Runtime 持有所有活动对话，对外提供统一的创建、恢复、查询、输入、审批与实时订阅入口。
 type Runtime interface {
 	// Run 加载磁盘上已保存的对话并启动 Runtime 生命周期；ctx 取消时停止所有活动 Session 并等待退出。
 	Run(ctx context.Context) error
-	// CreateConversation 创建一个新对话并启动其根 Session。
+	// CreateConversation 使用默认内置引擎创建一个新对话并启动其根 Session。
 	CreateConversation(ctx context.Context, title string) (ConversationSummary, error)
+	// CreateConversationWithHarness 使用指定执行引擎（builtin / codex 等）创建新对话。
+	CreateConversationWithHarness(ctx context.Context, title string, harnessID harness.ID) (ConversationSummary, error)
 	// DeleteConversation 按“拒绝新写入 -> 等待 Session 退出 -> 删除存储 -> 移出内存”的顺序删除对话。
 	DeleteConversation(ctx context.Context, id defs.ConversationID) error
 	// ListConversations 按创建时间倒序返回全部对话摘要。
@@ -52,37 +57,47 @@ type Runtime interface {
 
 // RuntimeOpt 是创建 Runtime 所需的只读配置。
 type RuntimeOpt struct {
-	SystemPrompt string
-	Model        agent.ModelClient
-	Workspace    workspace.Workspace
-	LogStorage   storage.LogStorage
+	SystemPrompt     string
+	Model            agent.ModelClient
+	Workspace        workspace.Workspace
+	LogStorage       storage.LogStorage
+	HarnessFactories map[harness.ID]harness.Factory
 }
 
-// NewRuntimeOpt 构造 Runtime 配置。
+// NewRuntimeOpt 构造 Runtime 配置（默认注册 Codex app-server 外部引擎工厂）。
 func NewRuntimeOpt(model agent.ModelClient, ws workspace.Workspace, logStorage storage.LogStorage) RuntimeOpt {
 	return RuntimeOpt{
 		Model:      model,
 		Workspace:  ws,
 		LogStorage: logStorage,
+		HarnessFactories: map[harness.ID]harness.Factory{
+			harness.IDCodex: func(workspaceDir, resumeThreadID string) (harness.ExternalSession, error) {
+				return harness.NewCodexSession(harness.NewCodexSessionOpt(workspaceDir, resumeThreadID))
+			},
+		},
 	}
 }
 
 type persistedConversationMeta struct {
-	ID            defs.ConversationID `json:"id"`
-	RootSessionID defs.SessionID      `json:"root_session_id"`
-	Title         string              `json:"title"`
-	CreatedAt     int64               `json:"created_at"`
+	ID             defs.ConversationID `json:"id"`
+	RootSessionID  defs.SessionID      `json:"root_session_id"`
+	Title          string              `json:"title"`
+	HarnessID      harness.ID          `json:"harness_id,omitempty"`
+	NativeThreadID string              `json:"native_thread_id,omitempty"`
+	CreatedAt      int64               `json:"created_at"`
 }
 
 type runtimeConversation struct {
-	id            defs.ConversationID
-	rootSessionID defs.SessionID
-	title         string
-	createdAt     int64
-	deleting      bool
-	session       session.Session
-	cancel        context.CancelFunc
-	done          chan struct{}
+	id             defs.ConversationID
+	rootSessionID  defs.SessionID
+	title          string
+	harnessID      harness.ID
+	nativeThreadID string
+	createdAt      int64
+	deleting       bool
+	session        session.Session
+	cancel         context.CancelFunc
+	done           chan struct{}
 }
 
 type runtimeImpl struct {
@@ -135,14 +150,27 @@ func (r *runtimeImpl) Run(ctx context.Context) error {
 }
 
 func (r *runtimeImpl) CreateConversation(ctx context.Context, title string) (ConversationSummary, error) {
+	return r.CreateConversationWithHarness(ctx, title, harness.IDBuiltin)
+}
+
+func (r *runtimeImpl) CreateConversationWithHarness(ctx context.Context, title string, harnessID harness.ID) (ConversationSummary, error) {
 	if err := r.waitStarted(ctx); err != nil {
 		return ConversationSummary{}, err
+	}
+	if harnessID == "" {
+		harnessID = harness.IDBuiltin
+	}
+	if harnessID != harness.IDBuiltin {
+		if _, ok := r.opt.HarnessFactories[harnessID]; !ok {
+			return ConversationSummary{}, fmt.Errorf("unsupported harness %q", harnessID)
+		}
 	}
 
 	meta := persistedConversationMeta{
 		ID:            defs.ConversationID(defs.NewID("conv")),
 		RootSessionID: defs.SessionID(defs.NewID("sess")),
 		Title:         title,
+		HarnessID:     harnessID,
 		CreatedAt:     time.Now().UnixMilli(),
 	}
 	if meta.Title == "" {
@@ -158,11 +186,13 @@ func (r *runtimeImpl) CreateConversation(ctx context.Context, title string) (Con
 	}
 
 	return ConversationSummary{
-		ID:            rec.id,
-		RootSessionID: rec.rootSessionID,
-		Title:         meta.Title,
-		CreatedAt:     rec.createdAt,
-		Status:        session.StatusIdle,
+		ID:             rec.id,
+		RootSessionID:  rec.rootSessionID,
+		Title:          meta.Title,
+		HarnessID:      rec.harnessID,
+		NativeThreadID: rec.nativeThreadID,
+		CreatedAt:      rec.createdAt,
+		Status:         session.StatusIdle,
 	}, nil
 }
 
@@ -222,11 +252,13 @@ func (r *runtimeImpl) ListConversations(ctx context.Context) ([]ConversationSumm
 		}
 		items = append(items, listItem{
 			summary: ConversationSummary{
-				ID:            rec.id,
-				RootSessionID: rec.rootSessionID,
-				Title:         rec.title,
-				CreatedAt:     rec.createdAt,
-				Status:        session.StatusIdle,
+				ID:             rec.id,
+				RootSessionID:  rec.rootSessionID,
+				Title:          rec.title,
+				HarnessID:      rec.harnessID,
+				NativeThreadID: rec.nativeThreadID,
+				CreatedAt:      rec.createdAt,
+				Status:         session.StatusIdle,
 			},
 			sess: rec.session,
 		})
@@ -272,10 +304,12 @@ func (r *runtimeImpl) SubmitInput(ctx context.Context, id defs.ConversationID, t
 			newTitle = string(runes[:36]) + "…"
 		}
 		updatedMeta = &persistedConversationMeta{
-			ID:            rec.id,
-			RootSessionID: rec.rootSessionID,
-			Title:         newTitle,
-			CreatedAt:     rec.createdAt,
+			ID:             rec.id,
+			RootSessionID:  rec.rootSessionID,
+			Title:          newTitle,
+			HarnessID:      rec.harnessID,
+			NativeThreadID: rec.nativeThreadID,
+			CreatedAt:      rec.createdAt,
 		}
 	}
 	r.mu.Unlock()
@@ -348,10 +382,34 @@ func (r *runtimeImpl) restoreConversations(ctx context.Context) error {
 }
 
 func (r *runtimeImpl) openConversation(meta persistedConversationMeta) (*runtimeConversation, error) {
+	harnessID := meta.HarnessID
+	if harnessID == "" {
+		harnessID = harness.IDBuiltin
+	}
+
 	opt := session.NewSessionOpt(meta.ID, meta.RootSessionID, r.opt.Model, r.opt.Workspace, r.opt.LogStorage)
 	opt.SystemPrompt = r.opt.SystemPrompt
+	if harnessID != harness.IDBuiltin {
+		factory, ok := r.opt.HarnessFactories[harnessID]
+		if !ok {
+			return nil, fmt.Errorf("unsupported harness %q", harnessID)
+		}
+		ext, err := factory(r.opt.Workspace.GetRootDirectory(), meta.NativeThreadID)
+		if err != nil {
+			return nil, err
+		}
+		opt.External = ext
+		convID := meta.ID
+		opt.OnNativeThreadBound = func(threadID string) {
+			r.saveNativeThreadID(convID, threadID)
+		}
+	}
+
 	sess, err := session.NewSession(opt)
 	if err != nil {
+		if opt.External != nil {
+			_ = opt.External.Close()
+		}
 		return nil, err
 	}
 
@@ -359,18 +417,23 @@ func (r *runtimeImpl) openConversation(meta persistedConversationMeta) (*runtime
 	runCtx := r.runCtx
 	if runCtx == nil || runCtx.Err() != nil {
 		r.mu.Unlock()
+		if opt.External != nil {
+			_ = opt.External.Close()
+		}
 		return nil, errors.New("runtime is stopping")
 	}
 	sessCtx, cancel := context.WithCancel(runCtx)
 	done := make(chan struct{})
 	record := &runtimeConversation{
-		id:            meta.ID,
-		rootSessionID: meta.RootSessionID,
-		title:         meta.Title,
-		createdAt:     meta.CreatedAt,
-		session:       sess,
-		cancel:        cancel,
-		done:          done,
+		id:             meta.ID,
+		rootSessionID:  meta.RootSessionID,
+		title:          meta.Title,
+		harnessID:      harnessID,
+		nativeThreadID: meta.NativeThreadID,
+		createdAt:      meta.CreatedAt,
+		session:        sess,
+		cancel:         cancel,
+		done:           done,
 	}
 	r.conversations[meta.ID] = record
 	r.tasks.Add(1)
@@ -383,6 +446,30 @@ func (r *runtimeImpl) openConversation(meta persistedConversationMeta) (*runtime
 		_ = sess.Run(sessCtx)
 	}()
 	return record, nil
+}
+
+func (r *runtimeImpl) saveNativeThreadID(id defs.ConversationID, threadID string) {
+	r.mu.Lock()
+	rec, ok := r.conversations[id]
+	if !ok || rec.deleting || rec.nativeThreadID == threadID {
+		r.mu.Unlock()
+		return
+	}
+	rec.nativeThreadID = threadID
+	meta := persistedConversationMeta{
+		ID:             rec.id,
+		RootSessionID:  rec.rootSessionID,
+		Title:          rec.title,
+		HarnessID:      rec.harnessID,
+		NativeThreadID: rec.nativeThreadID,
+		CreatedAt:      rec.createdAt,
+	}
+	runCtx := r.runCtx
+	r.mu.Unlock()
+
+	if runCtx != nil {
+		_ = r.persistMeta(runCtx, meta)
+	}
 }
 
 func (r *runtimeImpl) persistMeta(ctx context.Context, meta persistedConversationMeta) error {
