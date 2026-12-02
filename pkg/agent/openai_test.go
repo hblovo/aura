@@ -16,12 +16,15 @@ import (
 
 func TestOpenAIStreamComplete(t *testing.T) {
 	tests := []struct {
-		name         string
-		sseLines     []string
-		wantText     string
-		wantDeltas   int
-		wantToolName string
-		wantToolArgs string
+		name              string
+		sseLines          []string
+		wantText          string
+		wantReasoning     string
+		wantTextDeltas    int
+		wantReasonDeltas  int
+		wantToolName      string
+		wantToolArgs      string
+		wantToolReasoning string
 	}{
 		{
 			name: "stream text deltas",
@@ -31,8 +34,22 @@ func TestOpenAIStreamComplete(t *testing.T) {
 				`data: {"choices":[{"delta":{"content":"Stream!"}}]}`,
 				`data: [DONE]`,
 			},
-			wantText:   "Hello Aura Stream!",
-			wantDeltas: 3,
+			wantText:       "Hello Aura Stream!",
+			wantTextDeltas: 3,
+		},
+		{
+			name: "stream reasoning then content deltas",
+			sseLines: []string{
+				`data: {"choices":[{"delta":{"reasoning_content":"step 1, "}}]}`,
+				`data: {"choices":[{"delta":{"reasoning":"step 2"}}]}`,
+				`data: {"choices":[{"delta":{"content":"Final "}}]}`,
+				`data: {"choices":[{"delta":{"content":"Answer"}}]}`,
+				`data: [DONE]`,
+			},
+			wantText:         "Final Answer",
+			wantReasoning:    "step 1, step 2",
+			wantTextDeltas:   2,
+			wantReasonDeltas: 2,
 		},
 		{
 			name: "stream fragmented tool call arguments",
@@ -41,8 +58,11 @@ func TestOpenAIStreamComplete(t *testing.T) {
 				`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"dir","arguments":"th\":\".\"}"}}]}}]}`,
 				`data: [DONE]`,
 			},
-			wantToolName: "list_dir",
-			wantToolArgs: `{"path":"."}`,
+			wantReasoning:     "need list_dir",
+			wantReasonDeltas:  1,
+			wantToolName:      "list_dir",
+			wantToolArgs:      `{"path":"."}`,
+			wantToolReasoning: "need list_dir",
 		},
 	}
 
@@ -67,11 +87,15 @@ func TestOpenAIStreamComplete(t *testing.T) {
 			}
 			streamer := client.(StreamingModelClient)
 
-			var deltas []string
+			var textDeltas, reasonDeltas []string
 			resp, err := streamer.StreamComplete(context.Background(), ModelRequest{
 				SystemPrompt: "test",
-			}, func(delta string) {
-				deltas = append(deltas, delta)
+			}, func(delta StreamDelta) {
+				if delta.Kind == defs.DeltaKindReasoning {
+					reasonDeltas = append(reasonDeltas, delta.Text)
+				} else {
+					textDeltas = append(textDeltas, delta.Text)
+				}
 			})
 			if err != nil {
 				t.Fatalf("StreamComplete: %v", err)
@@ -79,8 +103,14 @@ func TestOpenAIStreamComplete(t *testing.T) {
 			if resp.Text != tc.wantText {
 				t.Fatalf("Text = %q, want %q", resp.Text, tc.wantText)
 			}
-			if len(deltas) != tc.wantDeltas {
-				t.Fatalf("deltas count = %d, want %d", len(deltas), tc.wantDeltas)
+			if resp.Reasoning != tc.wantReasoning {
+				t.Fatalf("Reasoning = %q, want %q", resp.Reasoning, tc.wantReasoning)
+			}
+			if len(textDeltas) != tc.wantTextDeltas {
+				t.Fatalf("text deltas count = %d, want %d", len(textDeltas), tc.wantTextDeltas)
+			}
+			if len(reasonDeltas) != tc.wantReasonDeltas {
+				t.Fatalf("reasoning deltas count = %d, want %d", len(reasonDeltas), tc.wantReasonDeltas)
 			}
 			if tc.wantToolName != "" {
 				if len(resp.ToolCalls) != 1 {
@@ -89,8 +119,8 @@ func TestOpenAIStreamComplete(t *testing.T) {
 				if resp.ToolCalls[0].Name != tc.wantToolName || string(resp.ToolCalls[0].Arguments) != tc.wantToolArgs {
 					t.Fatalf("got tool %+v", resp.ToolCalls[0])
 				}
-				if resp.ToolCalls[0].ReasoningContent != "need list_dir" {
-					t.Fatalf("ReasoningContent = %q", resp.ToolCalls[0].ReasoningContent)
+				if resp.ToolCalls[0].ReasoningContent != tc.wantToolReasoning {
+					t.Fatalf("ReasoningContent = %q, want %q", resp.ToolCalls[0].ReasoningContent, tc.wantToolReasoning)
 				}
 			}
 		})

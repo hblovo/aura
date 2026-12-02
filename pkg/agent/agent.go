@@ -31,11 +31,17 @@ type ModelClient interface {
 	Complete(ctx context.Context, request ModelRequest) (ModelResponse, error)
 }
 
-// StreamingModelClient 是支持流式文本增量推送的可选模型接口。
+// StreamDelta 表示模型流式推送的单个增量分片（正文或推理过程）。
+type StreamDelta struct {
+	Kind defs.DeltaKind
+	Text string
+}
+
+// StreamingModelClient 是支持流式增量推送的可选模型接口。
 type StreamingModelClient interface {
 	ModelClient
-	// StreamComplete 以流式方式调用模型，每收到文本分片即触发 onTextDelta，结束时返回完整响应与拼装好的工具调用。
-	StreamComplete(ctx context.Context, request ModelRequest, onTextDelta func(delta string)) (ModelResponse, error)
+	// StreamComplete 以流式方式调用模型，每收到正文或推理分片即触发 onDelta，结束时返回完整响应与拼装好的工具调用。
+	StreamComplete(ctx context.Context, request ModelRequest, onDelta func(delta StreamDelta)) (ModelResponse, error)
 }
 
 // ModelRequest 是发给模型的单次请求。
@@ -45,9 +51,10 @@ type ModelRequest struct {
 	Tools        []ToolDefinition
 }
 
-// ModelResponse 是模型单次调用返回的文本与工具调用列表。
+// ModelResponse 是模型单次调用返回的文本、推理过程与工具调用列表。
 type ModelResponse struct {
 	Text      string
+	Reasoning string
 	ToolCalls []*defs.ToolCall
 }
 
@@ -60,8 +67,10 @@ type ToolDefinition struct {
 
 // AgentEvent 是 Agent 在运行期间发出的实时业务事件。
 type AgentEvent struct {
-	// IsDelta 为 true 时表示对未落盘草稿消息的流式文本增量。
+	// IsDelta 为 true 时表示对未落盘草稿消息的流式增量。
 	IsDelta bool
+	// DeltaKind 区分增量属于正文文本还是思考过程；空值默认视为正文文本。
+	DeltaKind defs.DeltaKind
 	// ItemID 在流式增量事件中标识所属助手消息 ID。
 	ItemID defs.ItemID
 	// Delta 是本次新增的流式文本片段。
@@ -90,6 +99,7 @@ type agentImpl struct {
 type AgentOpt struct {
 	ConversationID defs.ConversationID
 	SessionID      defs.SessionID
+	TurnID         defs.TurnID
 	SystemPrompt   string
 	MaxSteps       int
 	InitialHistory []*defs.Item
@@ -200,9 +210,13 @@ func (a *agentImpl) Run(ctx context.Context, userPrompt string, events chan<- *A
 			err  error
 		)
 		if streamer, ok := a.opt.Model.(StreamingModelClient); ok {
-			resp, err = streamer.StreamComplete(ctx, req, func(delta string) {
-				if delta != "" && events != nil {
-					events <- &AgentEvent{IsDelta: true, ItemID: msgID, Delta: delta}
+			resp, err = streamer.StreamComplete(ctx, req, func(delta StreamDelta) {
+				if delta.Text != "" && events != nil {
+					kind := delta.Kind
+					if kind == "" {
+						kind = defs.DeltaKindText
+					}
+					events <- &AgentEvent{IsDelta: true, DeltaKind: kind, ItemID: msgID, Delta: delta.Text}
 				}
 			})
 		} else {
@@ -221,14 +235,15 @@ func (a *agentImpl) Run(ctx context.Context, userPrompt string, events chan<- *A
 			return a.buildResult(steps), err
 		}
 
-		if strings.TrimSpace(resp.Text) != "" {
+		if strings.TrimSpace(resp.Text) != "" || strings.TrimSpace(resp.Reasoning) != "" {
 			msgItem := &defs.Item{
 				ID:        msgID,
 				Kind:      defs.ItemKindMessage,
 				CreatedAt: time.Now().UnixMilli(),
 				Message: &defs.Message{
-					Role: defs.RoleAssistant,
-					Text: resp.Text,
+					Role:      defs.RoleAssistant,
+					Text:      resp.Text,
+					Reasoning: resp.Reasoning,
 				},
 			}
 			if err := a.recordItem(ctx, msgItem, events); err != nil {
@@ -264,6 +279,9 @@ func (a *agentImpl) Run(ctx context.Context, userPrompt string, events chan<- *A
 }
 
 func (a *agentImpl) recordItem(ctx context.Context, item *defs.Item, events chan<- *AgentEvent) error {
+	if item.TurnID == "" && a.opt.TurnID != "" {
+		item.TurnID = a.opt.TurnID
+	}
 	payload, err := json.Marshal(item)
 	if err != nil {
 		return err

@@ -3,12 +3,14 @@ package modelhub
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"testing"
 
 	"github.com/hblovo/aura/pkg/agent"
+	"github.com/hblovo/aura/pkg/defs"
 )
 
 type stubModel struct {
@@ -197,5 +199,61 @@ func TestModelHubKeyPreservationAndSecurity(t *testing.T) {
 		APIKey:   "sk-test",
 	}); err == nil {
 		t.Fatalf("expected error for non-https remote endpoint")
+	}
+}
+
+func TestModelHubDirectStreamCompleteForwardsReasoningAndText(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+		lines := []string{
+			`data: {"choices":[{"delta":{"reasoning_content":"analyzing "}}]}`,
+			`data: {"choices":[{"delta":{"content":"done"}}]}`,
+			`data: [DONE]`,
+		}
+		for _, line := range lines {
+			fmt.Fprintln(w, line)
+			fmt.Fprintln(w)
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+	}))
+	defer srv.Close()
+
+	hub, err := NewModelHub(NewModelHubOpt(filepath.Join(t.TempDir(), "hub.json"), stubModel{text: "startup"}, "Demo"))
+	if err != nil {
+		t.Fatalf("NewModelHub: %v", err)
+	}
+	if _, err := hub.UpsertProvider(ProviderConfig{
+		ID:           "kimi",
+		PresetID:     "kimi",
+		Protocol:     ProtocolOpenAI,
+		BaseURL:      srv.URL + "/v1",
+		APIKey:       "sk-test-1234",
+		DefaultModel: "kimi-k3.1-pro",
+	}); err != nil {
+		t.Fatalf("UpsertProvider: %v", err)
+	}
+	if _, err := hub.SetActive(ActiveSelection{Mode: ActiveModeProvider, ProviderID: "kimi", Model: "kimi-k3.1-pro"}); err != nil {
+		t.Fatalf("SetActive: %v", err)
+	}
+
+	streamer, ok := any(hub).(agent.StreamingModelClient)
+	if !ok {
+		t.Fatalf("ModelHub must implement agent.StreamingModelClient")
+	}
+	var got []agent.StreamDelta
+	resp, err := streamer.StreamComplete(context.Background(), agent.ModelRequest{}, func(d agent.StreamDelta) {
+		got = append(got, d)
+	})
+	if err != nil {
+		t.Fatalf("StreamComplete: %v", err)
+	}
+	if resp.Reasoning != "analyzing " || resp.Text != "done" {
+		t.Fatalf("unexpected resp: %+v", resp)
+	}
+	if len(got) != 2 || got[0].Kind != defs.DeltaKindReasoning || got[1].Kind != defs.DeltaKindText {
+		t.Fatalf("unexpected deltas: %+v", got)
 	}
 }

@@ -277,6 +277,9 @@ func executeAgent(ctx context.Context, rootDir string, model agent.ModelClient, 
 	go func() {
 		defer close(done)
 		for ev := range events {
+			if ev.IsDelta || ev.Item == nil {
+				continue
+			}
 			printItem(ev.Item)
 		}
 	}()

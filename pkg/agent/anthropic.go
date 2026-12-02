@@ -214,6 +214,9 @@ func buildAnthropicMessages(history []*defs.Item) []anthropicMessage {
 			if item.Message == nil {
 				continue
 			}
+			if item.Message.Role == defs.RoleAssistant && strings.TrimSpace(item.Message.Text) == "" {
+				continue
+			}
 			role := "user"
 			if item.Message.Role == defs.RoleAssistant {
 				role = "assistant"

@@ -64,6 +64,7 @@ const (
 // Item 是 Session 时间线中的统一记录单元，UI 渲染、上下文组装和持久化共用同一结构。
 type Item struct {
 	ID         ItemID      `json:"id"`
+	TurnID     TurnID      `json:"turn_id,omitempty"`
 	Kind       ItemKind    `json:"kind"`
 	CreatedAt  int64       `json:"created_at"`
 	Message    *Message    `json:"message,omitempty"`
@@ -72,10 +73,39 @@ type Item struct {
 	Error      *ErrorItem  `json:"error,omitempty"`
 }
 
-// Message 表示用户或助手的文本消息。
+// TurnStatus 表示一次持久化轮次的生命周期状态。
+type TurnStatus string
+
+const (
+	TurnStatusRunning     TurnStatus = "running"
+	TurnStatusCompleted   TurnStatus = "completed"
+	TurnStatusInterrupted TurnStatus = "interrupted"
+	TurnStatusFailed      TurnStatus = "failed"
+)
+
+// DeltaKind 区分流式增量片段属于正文文本还是推理思考过程。
+type DeltaKind string
+
+const (
+	DeltaKindText      DeltaKind = "text"
+	DeltaKindReasoning DeltaKind = "reasoning"
+)
+
+// TurnRecord 记录轮次的启动、首字与终态，供重启恢复与运行记录展示。
+type TurnRecord struct {
+	TurnID       TurnID     `json:"turn_id"`
+	Status       TurnStatus `json:"status"`
+	Error        string     `json:"error,omitempty"`
+	StartedAt    int64      `json:"started_at,omitempty"`
+	FirstTokenAt int64      `json:"first_token_at,omitempty"`
+	UpdatedAt    int64      `json:"updated_at"`
+}
+
+// Message 表示用户或助手的文本消息，助手消息可附带思考过程。
 type Message struct {
-	Role Role   `json:"role"`
-	Text string `json:"text"`
+	Role      Role   `json:"role"`
+	Text      string `json:"text"`
+	Reasoning string `json:"reasoning,omitempty"`
 }
 
 // ToolCall 表示模型发起的一次工具调用。

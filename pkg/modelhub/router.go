@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/hblovo/aura/pkg/agent"
+	"github.com/hblovo/aura/pkg/defs"
 )
 
 type resolvedRouteCandidate struct {
@@ -55,7 +56,7 @@ func (f *failoverModelClient) Complete(ctx context.Context, req agent.ModelReque
 	return agent.ModelResponse{}, fmt.Errorf("all %d route targets failed: %s", len(f.candidates), strings.Join(errs, " | "))
 }
 
-func (f *failoverModelClient) StreamComplete(ctx context.Context, req agent.ModelRequest, onTextDelta func(delta string)) (agent.ModelResponse, error) {
+func (f *failoverModelClient) StreamComplete(ctx context.Context, req agent.ModelRequest, onDelta func(delta agent.StreamDelta)) (agent.ModelResponse, error) {
 	if len(f.candidates) == 0 {
 		return agent.ModelResponse{}, errors.New("route group has no available candidates")
 	}
@@ -70,19 +71,25 @@ func (f *failoverModelClient) StreamComplete(ctx context.Context, req agent.Mode
 			err  error
 		)
 		if streamer, ok := cand.client.(agent.StreamingModelClient); ok {
-			resp, err = streamer.StreamComplete(ctx, req, func(delta string) {
-				if delta != "" {
+			resp, err = streamer.StreamComplete(ctx, req, func(delta agent.StreamDelta) {
+				if delta.Text != "" {
 					emitted = true
-					if onTextDelta != nil {
-						onTextDelta(delta)
+					if onDelta != nil {
+						onDelta(delta)
 					}
 				}
 			})
 		} else {
 			resp, err = cand.client.Complete(ctx, req)
-			if err == nil && resp.Text != "" && onTextDelta != nil {
-				emitted = true
-				onTextDelta(resp.Text)
+			if err == nil && onDelta != nil {
+				if resp.Reasoning != "" {
+					emitted = true
+					onDelta(agent.StreamDelta{Kind: defs.DeltaKindReasoning, Text: resp.Reasoning})
+				}
+				if resp.Text != "" {
+					emitted = true
+					onDelta(agent.StreamDelta{Kind: defs.DeltaKindText, Text: resp.Text})
+				}
 			}
 		}
 		if err == nil {

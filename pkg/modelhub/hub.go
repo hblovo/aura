@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/hblovo/aura/pkg/agent"
+	"github.com/hblovo/aura/pkg/defs"
 )
 
 // ==================== 公开接口与配置 ====================
@@ -135,8 +136,27 @@ func (h *modelHubImpl) GetTurnModel() agent.ModelClient {
 	return h.turnClient
 }
 
+var _ agent.StreamingModelClient = (*modelHubImpl)(nil)
+
 func (h *modelHubImpl) Complete(ctx context.Context, req agent.ModelRequest) (agent.ModelResponse, error) {
 	return h.GetTurnModel().Complete(ctx, req)
+}
+
+func (h *modelHubImpl) StreamComplete(ctx context.Context, req agent.ModelRequest, onDelta func(delta agent.StreamDelta)) (agent.ModelResponse, error) {
+	client := h.GetTurnModel()
+	if streamer, ok := client.(agent.StreamingModelClient); ok {
+		return streamer.StreamComplete(ctx, req, onDelta)
+	}
+	resp, err := client.Complete(ctx, req)
+	if err == nil && onDelta != nil {
+		if resp.Reasoning != "" {
+			onDelta(agent.StreamDelta{Kind: defs.DeltaKindReasoning, Text: resp.Reasoning})
+		}
+		if resp.Text != "" {
+			onDelta(agent.StreamDelta{Kind: defs.DeltaKindText, Text: resp.Text})
+		}
+	}
+	return resp, err
 }
 
 // ==================== 快照与 CRUD 操作 ====================

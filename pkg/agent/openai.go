@@ -18,8 +18,9 @@ import (
 
 // openAIModelClientImpl 通过标准 OpenAI Chat Completions 协议调用兼容模型服务。
 type openAIModelClientImpl struct {
-	opt        OpenAIModelClientOpt
-	httpClient *http.Client
+	opt          OpenAIModelClientOpt
+	httpClient   *http.Client
+	streamClient *http.Client
 }
 
 // OpenAIModelClientOpt 是 OpenAI 兼容模型客户端的只读配置。
@@ -54,9 +55,12 @@ func NewOpenAIModelClient(opt OpenAIModelClientOpt) (ModelClient, error) {
 	if opt.Timeout <= 0 {
 		opt.Timeout = 120 * time.Second
 	}
+	streamTransport := http.DefaultTransport.(*http.Transport).Clone()
+	streamTransport.ResponseHeaderTimeout = opt.Timeout
 	return &openAIModelClientImpl{
-		opt:        opt,
-		httpClient: &http.Client{Timeout: opt.Timeout},
+		opt:          opt,
+		httpClient:   &http.Client{Timeout: opt.Timeout},
+		streamClient: &http.Client{Transport: streamTransport},
 	}, nil
 }
 
@@ -70,6 +74,7 @@ type openAIChatRequest struct {
 
 type openAIMessage struct {
 	ReasoningContent string           `json:"reasoning_content,omitempty"`
+	Reasoning        string           `json:"reasoning,omitempty"`
 	Role             string           `json:"role"`
 	Content          string           `json:"content,omitempty"`
 	ToolCallID       string           `json:"tool_call_id,omitempty"`
@@ -172,7 +177,8 @@ func (c *openAIModelClientImpl) Complete(ctx context.Context, request ModelReque
 	}
 
 	msg := parsed.Choices[0].Message
-	out := ModelResponse{Text: msg.Content}
+	reasoning := pickReasoning(msg.ReasoningContent, msg.Reasoning)
+	out := ModelResponse{Text: msg.Content, Reasoning: reasoning}
 	for _, tc := range msg.ToolCalls {
 		args := json.RawMessage(tc.Function.Arguments)
 		if len(bytes.TrimSpace(args)) == 0 {
@@ -185,7 +191,7 @@ func (c *openAIModelClientImpl) Complete(ctx context.Context, request ModelReque
 		})
 	}
 	if len(out.ToolCalls) > 0 {
-		out.ToolCalls[0].ReasoningContent = msg.ReasoningContent
+		out.ToolCalls[0].ReasoningContent = reasoning
 	}
 	return out, nil
 }
@@ -195,6 +201,7 @@ type openAIStreamChunk struct {
 		Delta struct {
 			Content          string `json:"content"`
 			ReasoningContent string `json:"reasoning_content"`
+			Reasoning        string `json:"reasoning"`
 			ToolCalls        []struct {
 				Index    int    `json:"index"`
 				ID       string `json:"id"`
@@ -210,7 +217,7 @@ type openAIStreamChunk struct {
 	} `json:"error,omitempty"`
 }
 
-func (c *openAIModelClientImpl) StreamComplete(ctx context.Context, request ModelRequest, onTextDelta func(delta string)) (ModelResponse, error) {
+func (c *openAIModelClientImpl) StreamComplete(ctx context.Context, request ModelRequest, onDelta func(delta StreamDelta)) (ModelResponse, error) {
 	messages := buildOpenAIMessages(request.SystemPrompt, request.History)
 	tools := make([]openAIToolSpec, 0, len(request.Tools))
 	for _, t := range request.Tools {
@@ -253,7 +260,7 @@ func (c *openAIModelClientImpl) StreamComplete(ctx context.Context, request Mode
 		}
 	}
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.streamClient.Do(req)
 	if err != nil {
 		return ModelResponse{}, err
 	}
@@ -282,10 +289,14 @@ func (c *openAIModelClientImpl) StreamComplete(ctx context.Context, request Mode
 			return ModelResponse{}, errors.New("model returned empty choices")
 		}
 		msg := parsed.Choices[0].Message
-		if msg.Content != "" && onTextDelta != nil {
-			onTextDelta(msg.Content)
+		reasoning := pickReasoning(msg.ReasoningContent, msg.Reasoning)
+		if reasoning != "" && onDelta != nil {
+			onDelta(StreamDelta{Kind: defs.DeltaKindReasoning, Text: reasoning})
 		}
-		out := ModelResponse{Text: msg.Content}
+		if msg.Content != "" && onDelta != nil {
+			onDelta(StreamDelta{Kind: defs.DeltaKindText, Text: msg.Content})
+		}
+		out := ModelResponse{Text: msg.Content, Reasoning: reasoning}
 		for _, tc := range msg.ToolCalls {
 			args := json.RawMessage(tc.Function.Arguments)
 			if len(bytes.TrimSpace(args)) == 0 {
@@ -298,7 +309,7 @@ func (c *openAIModelClientImpl) StreamComplete(ctx context.Context, request Mode
 			})
 		}
 		if len(out.ToolCalls) > 0 {
-			out.ToolCalls[0].ReasoningContent = msg.ReasoningContent
+			out.ToolCalls[0].ReasoningContent = reasoning
 		}
 		return out, nil
 	}
@@ -331,13 +342,16 @@ func (c *openAIModelClientImpl) StreamComplete(ctx context.Context, request Mode
 			return ModelResponse{}, errors.New(chunk.Error.Message)
 		}
 		for _, choice := range chunk.Choices {
-			if choice.Delta.ReasoningContent != "" {
-				reasoningBuf.WriteString(choice.Delta.ReasoningContent)
+			if rDelta := pickReasoning(choice.Delta.ReasoningContent, choice.Delta.Reasoning); rDelta != "" {
+				reasoningBuf.WriteString(rDelta)
+				if onDelta != nil {
+					onDelta(StreamDelta{Kind: defs.DeltaKindReasoning, Text: rDelta})
+				}
 			}
 			if choice.Delta.Content != "" {
 				textBuf.WriteString(choice.Delta.Content)
-				if onTextDelta != nil {
-					onTextDelta(choice.Delta.Content)
+				if onDelta != nil {
+					onDelta(StreamDelta{Kind: defs.DeltaKindText, Text: choice.Delta.Content})
 				}
 			}
 			for _, tc := range choice.Delta.ToolCalls {
@@ -362,7 +376,7 @@ func (c *openAIModelClientImpl) StreamComplete(ctx context.Context, request Mode
 		return ModelResponse{}, err
 	}
 
-	out := ModelResponse{Text: textBuf.String()}
+	out := ModelResponse{Text: textBuf.String(), Reasoning: reasoningBuf.String()}
 	if len(toolMap) > 0 {
 		indices := make([]int, 0, len(toolMap))
 		for idx := range toolMap {
@@ -386,6 +400,13 @@ func (c *openAIModelClientImpl) StreamComplete(ctx context.Context, request Mode
 	return out, nil
 }
 
+func pickReasoning(primary, fallback string) string {
+	if primary != "" {
+		return primary
+	}
+	return fallback
+}
+
 func buildOpenAIMessages(systemPrompt string, history []*defs.Item) []openAIMessage {
 	var messages []openAIMessage
 	if strings.TrimSpace(systemPrompt) != "" {
@@ -395,6 +416,9 @@ func buildOpenAIMessages(systemPrompt string, history []*defs.Item) []openAIMess
 		switch item.Kind {
 		case defs.ItemKindMessage:
 			if item.Message != nil {
+				if item.Message.Role == defs.RoleAssistant && strings.TrimSpace(item.Message.Text) == "" {
+					continue
+				}
 				messages = append(messages, openAIMessage{
 					Role:    string(item.Message.Role),
 					Content: item.Message.Text,

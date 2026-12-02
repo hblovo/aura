@@ -62,7 +62,9 @@ type SessionEvent struct {
 	ConversationID defs.ConversationID   `json:"conversation_id"`
 	SessionID      defs.SessionID        `json:"session_id"`
 	TurnID         defs.TurnID           `json:"turn_id,omitempty"`
+	Turn           *defs.TurnRecord      `json:"turn,omitempty"`
 	ItemID         defs.ItemID           `json:"item_id,omitempty"`
+	DeltaKind      defs.DeltaKind        `json:"delta_kind,omitempty"`
 	Delta          string                `json:"delta,omitempty"`
 	Item           *defs.Item            `json:"item,omitempty"`
 	Snapshot       *Snapshot             `json:"snapshot,omitempty"`
@@ -83,6 +85,7 @@ type Snapshot struct {
 	QueuedCount      int                     `json:"queued_count"`
 	Items            []*defs.Item            `json:"items"`
 	DraftItems       []*defs.Item            `json:"draft_items"`
+	Turns            []defs.TurnRecord       `json:"turns,omitempty"`
 	PendingApprovals []*defs.ApprovalRequest `json:"pending_approvals,omitempty"`
 }
 
@@ -192,6 +195,7 @@ type turnEvent interface {
 type turnDeltaEvent struct {
 	turnID defs.TurnID
 	itemID defs.ItemID
+	kind   defs.DeltaKind
 	delta  string
 }
 
@@ -245,6 +249,7 @@ func NewSessionOpt(
 type streamingDraft struct {
 	createdAt int64
 	text      strings.Builder
+	reasoning strings.Builder
 }
 
 type sessionImpl struct {
@@ -259,6 +264,7 @@ type sessionImpl struct {
 	// 以下业务状态仅由 Run 事件循环单协程读写，无需加锁。
 	eventSeq         uint64
 	history          []*defs.Item
+	turns            []defs.TurnRecord
 	draftOrder       []defs.ItemID
 	drafts           map[defs.ItemID]*streamingDraft
 	queuedInputs     []string
@@ -629,12 +635,15 @@ func (s *sessionImpl) buildSnapshot() Snapshot {
 				Kind:      defs.ItemKindMessage,
 				CreatedAt: d.createdAt,
 				Message: &defs.Message{
-					Role: defs.RoleAssistant,
-					Text: d.text.String(),
+					Role:      defs.RoleAssistant,
+					Text:      d.text.String(),
+					Reasoning: d.reasoning.String(),
 				},
 			})
 		}
 	}
+	turnsCopy := make([]defs.TurnRecord, len(s.turns))
+	copy(turnsCopy, s.turns)
 	approvals := make([]*defs.ApprovalRequest, 0, len(s.approvalOrder))
 	for _, id := range s.approvalOrder {
 		if p, ok := s.pendingApprovals[id]; ok {
@@ -655,6 +664,7 @@ func (s *sessionImpl) buildSnapshot() Snapshot {
 		QueuedCount:      len(s.queuedInputs) + len(s.unreadSteers),
 		Items:            itemsCopy,
 		DraftItems:       drafts,
+		Turns:            turnsCopy,
 		PendingApprovals: approvals,
 	}
 }
@@ -665,24 +675,39 @@ func (s *sessionImpl) handleTurnEvent(ctx context.Context, ev turnEvent, stoppin
 		if s.activeTurnID != e.turnID || e.itemID == "" || e.delta == "" {
 			return
 		}
+		kind := e.kind
+		if kind == "" {
+			kind = defs.DeltaKindText
+		}
+		s.markTurnFirstToken(e.turnID)
 		d, ok := s.drafts[e.itemID]
 		if !ok {
 			d = &streamingDraft{createdAt: time.Now().UnixMilli()}
 			s.drafts[e.itemID] = d
 			s.draftOrder = append(s.draftOrder, e.itemID)
 		}
-		d.text.WriteString(e.delta)
+		if kind == defs.DeltaKindReasoning {
+			d.reasoning.WriteString(e.delta)
+		} else {
+			d.text.WriteString(e.delta)
+		}
 		s.broadcast(SessionEvent{
 			Type:           EventItemDelta,
 			ConversationID: s.opt.ConversationID,
 			SessionID:      s.opt.SessionID,
 			TurnID:         e.turnID,
 			ItemID:         e.itemID,
+			DeltaKind:      kind,
 			Delta:          e.delta,
 			Status:         StatusRunning,
 			QueuedCount:    len(s.queuedInputs) + len(s.unreadSteers),
 		})
 	case turnItemEvent:
+		if e.item != nil {
+			if e.item.Kind != defs.ItemKindMessage || (e.item.Message != nil && e.item.Message.Role != defs.RoleUser) {
+				s.markTurnFirstToken(e.turnID)
+			}
+		}
 		if e.item != nil && e.item.ID != "" {
 			if _, ok := s.drafts[e.item.ID]; ok {
 				delete(s.drafts, e.item.ID)
@@ -720,14 +745,24 @@ func (s *sessionImpl) handleTurnEvent(ctx context.Context, ev turnEvent, stoppin
 			s.unreadSteers = nil
 		}
 		errMsg := ""
+		termStatus := defs.TurnStatusCompleted
 		if e.err != nil {
 			errMsg = e.err.Error()
+			if errors.Is(e.err, context.Canceled) {
+				termStatus = defs.TurnStatusInterrupted
+			} else {
+				termStatus = defs.TurnStatusFailed
+			}
 		}
+		rec := s.finishTurnRecord(e.turnID, termStatus, errMsg)
+		_ = s.persistTurnRecord(context.Background(), rec)
+		recCopy := rec
 		s.broadcast(SessionEvent{
 			Type:           EventTurnFinished,
 			ConversationID: s.opt.ConversationID,
 			SessionID:      s.opt.SessionID,
 			TurnID:         e.turnID,
+			Turn:           &recCopy,
 			Status:         StatusIdle,
 			QueuedCount:    len(s.queuedInputs),
 			Error:          errMsg,
@@ -753,13 +788,25 @@ func (s *sessionImpl) startTurn(ctx context.Context, prompt string) {
 	s.activeTurnID = turnID
 	s.cancelActiveTurn = cancel
 
+	now := time.Now().UnixMilli()
+	turnRec := defs.TurnRecord{
+		TurnID:    turnID,
+		Status:    defs.TurnStatusRunning,
+		StartedAt: now,
+		UpdatedAt: now,
+	}
+	s.turns = append(s.turns, turnRec)
+	_ = s.persistTurnRecord(ctx, turnRec)
+
 	historySnapshot := cloneItems(s.history)
 
+	turnRecCopy := turnRec
 	s.broadcast(SessionEvent{
 		Type:           EventTurnStarted,
 		ConversationID: s.opt.ConversationID,
 		SessionID:      s.opt.SessionID,
 		TurnID:         turnID,
+		Turn:           &turnRecCopy,
 		Status:         StatusRunning,
 		QueuedCount:    len(s.queuedInputs) + len(s.unreadSteers),
 	})
@@ -825,6 +872,7 @@ func (s *sessionImpl) startTurn(ctx context.Context, prompt string) {
 	opt := agent.NewAgentOpt(model, s.opt.Workspace, s.opt.LogStorage)
 	opt.ConversationID = s.opt.ConversationID
 	opt.SessionID = s.opt.SessionID
+	opt.TurnID = turnID
 	if s.opt.SystemPrompt != "" {
 		opt.SystemPrompt = s.opt.SystemPrompt
 	}
@@ -867,7 +915,7 @@ func (s *sessionImpl) startTurn(ctx context.Context, prompt string) {
 			defer forwardWG.Done()
 			for ev := range agentEvents {
 				if ev.IsDelta {
-					s.turnEvents <- turnDeltaEvent{turnID: turnID, itemID: ev.ItemID, delta: ev.Delta}
+					s.turnEvents <- turnDeltaEvent{turnID: turnID, itemID: ev.ItemID, kind: ev.DeltaKind, delta: ev.Delta}
 					continue
 				}
 				if ev.Item != nil {
@@ -883,6 +931,9 @@ func (s *sessionImpl) startTurn(ctx context.Context, prompt string) {
 }
 
 func (s *sessionImpl) appendAndEmitExternalItem(ctx context.Context, turnID defs.TurnID, item *defs.Item) error {
+	if item.TurnID == "" && turnID != "" {
+		item.TurnID = turnID
+	}
 	payload, err := json.Marshal(item)
 	if err != nil {
 		return err
@@ -899,6 +950,54 @@ func (s *sessionImpl) appendAndEmitExternalItem(ctx context.Context, turnID defs
 	return nil
 }
 
+func (s *sessionImpl) turnsStreamID() storage.StreamID {
+	return storage.StreamID(string(s.opt.SessionID) + "_turns")
+}
+
+func (s *sessionImpl) markTurnFirstToken(turnID defs.TurnID) {
+	for i := len(s.turns) - 1; i >= 0; i-- {
+		if s.turns[i].TurnID == turnID {
+			if s.turns[i].FirstTokenAt == 0 {
+				s.turns[i].FirstTokenAt = time.Now().UnixMilli()
+			}
+			return
+		}
+	}
+}
+
+func (s *sessionImpl) finishTurnRecord(turnID defs.TurnID, status defs.TurnStatus, errMsg string) defs.TurnRecord {
+	now := time.Now().UnixMilli()
+	for i := len(s.turns) - 1; i >= 0; i-- {
+		if s.turns[i].TurnID == turnID {
+			s.turns[i].Status = status
+			s.turns[i].Error = errMsg
+			s.turns[i].UpdatedAt = now
+			return s.turns[i]
+		}
+	}
+	rec := defs.TurnRecord{
+		TurnID:    turnID,
+		Status:    status,
+		Error:     errMsg,
+		StartedAt: now,
+		UpdatedAt: now,
+	}
+	s.turns = append(s.turns, rec)
+	return rec
+}
+
+func (s *sessionImpl) persistTurnRecord(ctx context.Context, rec defs.TurnRecord) error {
+	if rec.UpdatedAt == 0 {
+		rec.UpdatedAt = time.Now().UnixMilli()
+	}
+	payload, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	_, err = s.opt.LogStorage.Append(ctx, storage.StreamPath(s.opt.ConversationID), s.turnsStreamID(), payload)
+	return err
+}
+
 func (s *sessionImpl) loadHistory(ctx context.Context) error {
 	page, err := s.opt.LogStorage.List(ctx, storage.ListLogEntriesRequest{
 		Path:     storage.StreamPath(s.opt.ConversationID),
@@ -913,6 +1012,128 @@ func (s *sessionImpl) loadHistory(ctx context.Context) error {
 			return err
 		}
 		s.history = append(s.history, &item)
+	}
+
+	turnsPage, err := s.opt.LogStorage.List(ctx, storage.ListLogEntriesRequest{
+		Path:     storage.StreamPath(s.opt.ConversationID),
+		StreamID: s.turnsStreamID(),
+	})
+	if err != nil {
+		return err
+	}
+	var turnOrder []defs.TurnID
+	latestTurns := make(map[defs.TurnID]defs.TurnRecord)
+	for _, entry := range turnsPage.Items {
+		var rec defs.TurnRecord
+		if err := json.Unmarshal(entry.Payload, &rec); err != nil {
+			return fmt.Errorf("corrupt turn record: %w", err)
+		}
+		prev, exists := latestTurns[rec.TurnID]
+		if !exists {
+			turnOrder = append(turnOrder, rec.TurnID)
+			if rec.StartedAt == 0 {
+				rec.StartedAt = rec.UpdatedAt
+			}
+		} else {
+			if rec.StartedAt == 0 {
+				rec.StartedAt = prev.StartedAt
+			}
+			if rec.FirstTokenAt == 0 {
+				rec.FirstTokenAt = prev.FirstTokenAt
+			}
+		}
+		latestTurns[rec.TurnID] = rec
+	}
+
+	if err := s.repairInterruptedState(ctx, turnOrder, latestTurns); err != nil {
+		return err
+	}
+	s.turns = make([]defs.TurnRecord, 0, len(turnOrder))
+	for _, turnID := range turnOrder {
+		s.turns = append(s.turns, latestTurns[turnID])
+	}
+	return nil
+}
+
+// repairInterruptedState 在启动恢复时检查未闭合轮次与未落盘结果的工具调用，
+// 写入明确的结果未知/中断条目并闭合轮次，不盲目重做有副作用的操作。
+func (s *sessionImpl) repairInterruptedState(ctx context.Context, turnOrder []defs.TurnID, latestTurns map[defs.TurnID]defs.TurnRecord) error {
+	resolvedCalls := make(map[string]struct{})
+	for _, item := range s.history {
+		if item.Kind == defs.ItemKindToolResult && item.ToolResult != nil && item.ToolResult.CallID != "" {
+			resolvedCalls[item.ToolResult.CallID] = struct{}{}
+		}
+	}
+
+	repairedTurnIDs := make(map[defs.TurnID]bool)
+	now := time.Now().UnixMilli()
+	for _, item := range s.history {
+		if item.Kind != defs.ItemKindToolCall || item.ToolCall == nil || item.ToolCall.CallID == "" {
+			continue
+		}
+		if _, ok := resolvedCalls[item.ToolCall.CallID]; ok {
+			continue
+		}
+		repairItem := &defs.Item{
+			ID:        defs.ItemID(defs.NewID("item")),
+			TurnID:    item.TurnID,
+			Kind:      defs.ItemKindToolResult,
+			CreatedAt: now,
+			ToolResult: &defs.ToolResult{
+				CallID:  item.ToolCall.CallID,
+				Name:    item.ToolCall.Name,
+				Output:  "interrupted before tool result was persisted; side-effect outcome is unknown — verify workspace state before retrying",
+				IsError: true,
+			},
+		}
+		payload, err := json.Marshal(repairItem)
+		if err != nil {
+			return err
+		}
+		if _, err := s.opt.LogStorage.Append(ctx, storage.StreamPath(s.opt.ConversationID), storage.StreamID(s.opt.SessionID), payload); err != nil {
+			return err
+		}
+		s.history = append(s.history, repairItem)
+		resolvedCalls[item.ToolCall.CallID] = struct{}{}
+		if item.TurnID != "" {
+			repairedTurnIDs[item.TurnID] = true
+		}
+	}
+
+	for _, turnID := range turnOrder {
+		rec := latestTurns[turnID]
+		if rec.Status != defs.TurnStatusRunning {
+			continue
+		}
+		if !repairedTurnIDs[turnID] {
+			errItem := &defs.Item{
+				ID:        defs.ItemID(defs.NewID("item")),
+				TurnID:    turnID,
+				Kind:      defs.ItemKindError,
+				CreatedAt: now,
+				Error:     &defs.ErrorItem{Message: "turn interrupted by runtime restart before completion"},
+			}
+			payload, err := json.Marshal(errItem)
+			if err != nil {
+				return err
+			}
+			if _, err := s.opt.LogStorage.Append(ctx, storage.StreamPath(s.opt.ConversationID), storage.StreamID(s.opt.SessionID), payload); err != nil {
+				return err
+			}
+			s.history = append(s.history, errItem)
+		}
+		repairedRec := defs.TurnRecord{
+			TurnID:       turnID,
+			Status:       defs.TurnStatusInterrupted,
+			Error:        "runtime restarted before turn finished",
+			StartedAt:    rec.StartedAt,
+			FirstTokenAt: rec.FirstTokenAt,
+			UpdatedAt:    now,
+		}
+		if err := s.persistTurnRecord(ctx, repairedRec); err != nil {
+			return err
+		}
+		latestTurns[turnID] = repairedRec
 	}
 	return nil
 }
