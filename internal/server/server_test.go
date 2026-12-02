@@ -152,6 +152,25 @@ func TestGitReviewBoundCommit(t *testing.T) {
 	if snap.ReviewHash == "" || len(snap.Files) != 2 {
 		t.Fatalf("unexpected snap: %+v", snap)
 	}
+	if snap.Files[0].Additions != 1 || snap.Files[0].Deletions != 1 {
+		t.Fatalf("expected +1/-1 numstat for a.txt, got %+v", snap.Files[0])
+	}
+	if snap.Files[1].Additions != 1 || snap.Files[1].Status != "??" {
+		t.Fatalf("expected +1 untracked for c.txt, got %+v", snap.Files[1])
+	}
+
+	// 单文件精确 Diff：已修改文件、未跟踪文件与未变更文件拒绝。
+	diffA, err := inspectGitFileDiff(context.Background(), ws, "a.txt")
+	if err != nil || diffA.Additions != 1 || diffA.Deletions != 1 || !strings.Contains(diffA.Diff, "+v2") {
+		t.Fatalf("inspectGitFileDiff a.txt: diff=%+v err=%v", diffA, err)
+	}
+	diffC, err := inspectGitFileDiff(context.Background(), ws, "c.txt")
+	if err != nil || diffC.Additions != 1 || !strings.Contains(diffC.Diff, "+new") {
+		t.Fatalf("inspectGitFileDiff c.txt: diff=%+v err=%v", diffC, err)
+	}
+	if _, err := inspectGitFileDiff(context.Background(), ws, "b.txt"); err == nil {
+		t.Fatalf("expected error for unchanged file b.txt")
+	}
 
 	// 模拟外部修改 b.txt，旧 review_hash 必须失效。
 	if err := ws.WriteFile(context.Background(), "b.txt", []byte("surprise\n"), 0o644); err != nil {
@@ -272,7 +291,7 @@ func (m *scriptedSyncModel) Complete(ctx context.Context, req agent.ModelRequest
 	return m.StreamComplete(ctx, req, nil)
 }
 
-func (m *scriptedSyncModel) StreamComplete(ctx context.Context, req agent.ModelRequest, onTextDelta func(delta string)) (agent.ModelResponse, error) {
+func (m *scriptedSyncModel) StreamComplete(ctx context.Context, req agent.ModelRequest, onDelta func(delta agent.StreamDelta)) (agent.ModelResponse, error) {
 	m.mu.Lock()
 	m.calls++
 	callNum := m.calls
@@ -280,12 +299,28 @@ func (m *scriptedSyncModel) StreamComplete(ctx context.Context, req agent.ModelR
 	m.mu.Unlock()
 
 	emit := func(s string) {
-		if onTextDelta != nil {
-			onTextDelta(s)
+		if onDelta != nil {
+			onDelta(agent.StreamDelta{Kind: defs.DeltaKindText, Text: s})
+		}
+	}
+	emitReasoning := func(s string) {
+		if onDelta != nil {
+			onDelta(agent.StreamDelta{Kind: defs.DeltaKindReasoning, Text: s})
 		}
 	}
 
 	switch mode {
+	case "reasoning_and_text":
+		emitReasoning("thinking...")
+		close(m.chunk1SentCh)
+		select {
+		case <-m.releaseCh:
+		case <-ctx.Done():
+			return agent.ModelResponse{}, ctx.Err()
+		}
+		emit("Final Reply")
+		return agent.ModelResponse{Reasoning: "thinking...", Text: "Final Reply"}, nil
+
 	case "approval_flow":
 		if callNum == 1 {
 			emit("checking ")
@@ -586,6 +621,83 @@ func TestDualWebSocketSyncAndRecovery(t *testing.T) {
 				t.Fatalf("convA did not converge after switch back: status=%s items=%d", viewA2.status, len(viewA2.items))
 			}
 			time.Sleep(20 * time.Millisecond)
+		}
+	})
+
+	t.Run("reasoning stream draft recovery and turn telemetry", func(t *testing.T) {
+		model := &scriptedSyncModel{
+			mode:         "reasoning_and_text",
+			chunk1SentCh: make(chan struct{}),
+			releaseCh:    make(chan struct{}),
+		}
+		ts, cleanup := setupEnv(t, model)
+		defer cleanup()
+
+		var conv runtime.ConversationSummary
+		postJSON(t, ts.URL+"/api/v1/conversations", `{"title":"Reasoning"}`, http.StatusCreated, &conv)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		desktopConn, desktopView := dialConvWS(t, ctx, ts.URL, conv.ID)
+		defer desktopConn.CloseNow()
+
+		postJSON(t, ts.URL+"/api/v1/conversations/"+string(conv.ID)+"/messages", `{"text":"think hard","mode":"normal"}`, http.StatusAccepted, nil)
+
+		<-model.chunk1SentCh
+		var sawReasoningDelta bool
+		for !sawReasoningDelta {
+			ev := readNext(t, ctx, desktopConn, desktopView)
+			if ev.Type == session.EventItemDelta && ev.DeltaKind == defs.DeltaKindReasoning && ev.Delta == "thinking..." {
+				sawReasoningDelta = true
+			}
+		}
+
+		// 思考阶段中途重连，快照应包含草稿中的 Reasoning 以及包含 StartedAt/FirstTokenAt 的运行中 TurnRecord。
+		mobileConn, mobileView := dialConvWS(t, ctx, ts.URL, conv.ID)
+		defer mobileConn.CloseNow()
+		snapReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/v1/conversations/"+string(conv.ID), nil)
+		snapReq.Header.Set("Authorization", "Bearer r2-token")
+		snapResp, err := http.DefaultClient.Do(snapReq)
+		if err != nil {
+			t.Fatalf("GET conversation snapshot: %v", err)
+		}
+		if snapResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET conversation snapshot status = %d, want 200", snapResp.StatusCode)
+		}
+		var midSnap session.Snapshot
+		if err := json.NewDecoder(snapResp.Body).Decode(&midSnap); err != nil {
+			t.Fatalf("decode snapshot: %v", err)
+		}
+		_ = snapResp.Body.Close()
+
+		if len(midSnap.DraftItems) != 1 || midSnap.DraftItems[0].Message == nil || midSnap.DraftItems[0].Message.Reasoning != "thinking..." {
+			t.Fatalf("mid-thought draft missing reasoning: %+v", midSnap.DraftItems)
+		}
+		if len(midSnap.Turns) != 1 || midSnap.Turns[0].Status != defs.TurnStatusRunning || midSnap.Turns[0].StartedAt == 0 || midSnap.Turns[0].FirstTokenAt < midSnap.Turns[0].StartedAt {
+			t.Fatalf("unexpected running turn telemetry: %+v", midSnap.Turns)
+		}
+
+		close(model.releaseCh)
+		var finishedEv session.SessionEvent
+		for {
+			ev := readNext(t, ctx, desktopConn, desktopView)
+			if ev.Type == session.EventTurnFinished {
+				finishedEv = ev
+				break
+			}
+		}
+		for {
+			if readNext(t, ctx, mobileConn, mobileView).Type == session.EventTurnFinished {
+				break
+			}
+		}
+
+		if finishedEv.Turn == nil || finishedEv.Turn.Status != defs.TurnStatusCompleted || finishedEv.Turn.FirstTokenAt == 0 {
+			t.Fatalf("unexpected finished turn record: %+v", finishedEv.Turn)
+		}
+		if len(desktopView.items) != 2 || desktopView.items[1].Message == nil || desktopView.items[1].Message.Reasoning != "thinking..." || desktopView.items[1].Message.Text != "Final Reply" {
+			t.Fatalf("final assistant item mismatch: %+v", desktopView.items)
 		}
 	})
 }

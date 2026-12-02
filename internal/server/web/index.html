@@ -11,10 +11,10 @@
   <link rel="icon" type="image/svg+xml" href="/logo.svg" />
   <link rel="apple-touch-icon" href="/logo.svg" />
   <title>Aura · 工作区</title>
-  <link rel="stylesheet" href="runtime.css">
   <script src="appearance.js"></script>
   <link rel="stylesheet" href="studio.css">
   <link rel="stylesheet" href="galaxy.css">
+  <link rel="stylesheet" href="runtime.css">
 </head>
 <body>
 <div class="window" id="app">
@@ -26,7 +26,8 @@
     <span class="path-break" aria-hidden="true">/</span><span id="crumb">新对话</span>
     <div class="toolbar-end">
       <button id="openSettings" class="model-pill is-demo" type="button" title="打开 Aura 模型星系"><span class="pill-dot"></span><span class="pill-label">模型星系</span></button>
-      <button class="icon-button" id="tabDiff" data-icon="inspect" aria-label="工作区 Diff" aria-controls="diffView" title="工作区 Diff"></button>
+      <button class="icon-button" id="tabRuns" data-icon="activity" aria-label="运行记录" aria-controls="diffView" aria-expanded="false" title="运行记录"></button>
+      <button class="icon-button" id="tabDiff" data-icon="inspect" aria-label="工作区 Diff" aria-controls="diffView" aria-expanded="false" title="工作区 Diff"></button>
       <label class="appearance icon-button" title="切换外观"><span data-icon="appearance"></span>
         <select id="appearance" aria-label="外观"><option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select>
       </label>
@@ -42,7 +43,7 @@
         <button id="project" class="project" aria-expanded="true" aria-controls="history"><span data-icon="folder"></span>Aura<span class="chevron" data-icon="chevron"></span></button>
         <nav id="history" aria-label="Aura 的对话"></nav>
       </div>
-      <div class="host" ><span data-icon="mac"></span><span>本机运行时</span><small id="statusPill"></small></div>
+      <button type="button" class="host host-btn" id="hostStatusBtn" title="查看运行记录"><span data-icon="mac"></span><span>本机运行时</span><small id="statusPill"></small></button>
     </aside>
     <button class="shade" id="dismissSidebar" aria-label="关闭会话侧栏" hidden></button>
     <main>
@@ -56,6 +57,12 @@
         </div>
         <section id="conversation" class="conversation" aria-label="对话记录">
           <div id="timeline" class="timeline"></div>
+          <div id="turnActivity" class="turn-activity" hidden>
+            <span class="activity-dot" aria-hidden="true"></span>
+            <span id="turnActivityLabel" class="turn-activity-label">正在等待模型响应…</span>
+            <span id="turnActivityTimer" class="turn-activity-timer">0.0s</span>
+            <button type="button" id="openRunsInline" class="turn-activity-link">查看运行记录</button>
+          </div>
         </section>
         <div id="approvals"></div>
         <div class="dock">
@@ -81,18 +88,69 @@
         </div>
       </section>
 <section class="inspector" hidden id="diffView">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-          <strong style="font-size:14px;">工作区变更</strong>
-          <div><button id="refreshDiffBtn">刷新</button><button id="tabChat" aria-label="关闭 Diff">关闭</button></div>
+        <div id="inspectorResize" class="inspector-resize" role="separator" aria-orientation="vertical" aria-label="拖拽调整右侧面板宽度" title="拖拽调整宽度（双击复位）"></div>
+        <div class="pane-inspector-head">
+          <div class="inspector-tabs" role="tablist" aria-label="右侧检视面板">
+            <button type="button" class="inspector-tab" id="inspectorTabRuns" role="tab" aria-selected="false">运行记录</button>
+            <button type="button" class="inspector-tab" id="inspectorTabDiff" role="tab" aria-selected="false">工作区变更</button>
+          </div>
+          <button type="button" class="icon-button" id="tabChat" data-icon="close" aria-label="关闭检视面板" title="关闭"></button>
         </div>
-        <div class="orbitplot" aria-hidden="true"><i class="ring"></i><i class="ring far"></i><img src="/logo.svg" alt=""></div>
-        <div class="diff-box" id="gitStatusBox">加载中…</div>
-        <div class="diff-box" id="gitDiffBox"></div>
-        <div class="composer-row">
-          <input class="commit-input" id="commitMsgInput" placeholder="输入 Commit Message…" />
-          <button class="btn primary" id="commitBtn">提交已审阅变更</button>
+        <div id="runsPane" class="runs-pane" hidden>
+          <div class="run-meta-card">
+            <div class="run-meta-row"><span>连接与状态</span><strong id="runStateBadge">空闲</strong></div>
+            <div class="run-meta-row"><span>当前阶段</span><span id="runPhaseText">等待输入</span></div>
+            <div class="run-meta-row"><span>会话目录</span><code id="runLogPath" class="run-path">—</code></div>
+            <div class="run-meta-actions">
+              <button type="button" class="btn" id="copyLogPathBtn">复制 JSONL 路径</button>
+              <button type="button" class="btn" id="copyTailCmdBtn">复制 tail 命令</button>
+            </div>
+          </div>
+          <div class="run-section">
+            <div class="run-section-title">轮次记录 (Turns)</div>
+            <div id="runTurnsList" class="run-turns-list"></div>
+          </div>
+          <div class="run-section">
+            <div class="run-section-title">实时事件流</div>
+            <div id="runEventList" class="run-event-list"></div>
+          </div>
         </div>
-        <div id="commitResult" style="font-size:12px;color:var(--muted);"></div>
+        <div id="diffPane" class="diff-pane" hidden>
+          <div id="gitListView" class="git-list-view">
+            <div class="git-toolbar">
+              <div class="git-filters" role="tablist" aria-label="文件状态筛选">
+                <button type="button" class="git-filter is-active" data-git-filter="modified" role="tab" aria-selected="true">已修改 <span id="gitCountM">0</span></button>
+                <button type="button" class="git-filter" data-git-filter="untracked" role="tab" aria-selected="false" title="尚未 git add 的新文件">新增 <span id="gitCountU">0</span></button>
+                <button type="button" class="git-filter" data-git-filter="all" role="tab" aria-selected="false">全部 <span id="gitCountAll">0</span></button>
+              </div>
+              <button type="button" class="btn git-refresh-btn" id="refreshDiffBtn">刷新</button>
+            </div>
+            <div id="gitSummaryBar" class="git-summary-bar">加载中…</div>
+            <div id="gitFileList" class="git-file-list"></div>
+            <div id="gitCommitSection" class="git-commit-section">
+              <input class="commit-input" id="commitMsgInput" placeholder="输入 Commit Message…" />
+              <button type="button" class="btn git-commit-btn" id="commitBtn">提交已审阅变更</button>
+              <div id="commitResult" class="git-commit-result"></div>
+            </div>
+          </div>
+          <div id="gitFileDetail" class="git-file-detail" hidden>
+            <div class="git-detail-head">
+              <button type="button" class="btn git-back-btn" id="gitBackBtn">← 文件列表</button>
+              <button type="button" class="icon-button git-more-btn" id="gitDetailMoreBtn" aria-label="更多文件操作" aria-haspopup="menu" aria-expanded="false" title="复制路径与更多操作">⋯</button>
+            </div>
+            <div class="git-detail-meta">
+              <span id="gitDetailBadge" class="git-badge">M</span>
+              <div class="git-detail-path-wrap">
+                <div id="gitDetailName" class="git-detail-name"></div>
+                <div id="gitDetailDir" class="git-detail-dir"></div>
+              </div>
+              <span id="gitDetailStat" class="git-stat"></span>
+            </div>
+            <div id="gitFileDiffBody" class="diff-viewer"></div>
+          </div>
+          <div id="gitToast" class="git-toast" role="status" aria-live="polite" hidden></div>
+        </div>
+        <div id="gitActionMenu" class="git-action-menu" role="menu" hidden></div>
       </section>
 
       </main></div></div>
@@ -144,6 +202,7 @@
     </div>
   </div>
 </dialog>
+<script src="markdown.js"></script>
 <script src="runtime.js"></script>
 <script src="logos.js"></script>
 <script src="galaxy.js"></script>

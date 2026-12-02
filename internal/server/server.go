@@ -124,6 +124,7 @@ func (s *serverImpl) buildRouter() http.Handler {
 	mux.HandleFunc("POST /api/v1/conversations/{id}/interrupt", s.withAuth(s.handleInterrupt))
 	mux.HandleFunc("POST /api/v1/conversations/{id}/approvals/{approval_id}", s.withAuth(s.handleResolveApproval))
 	mux.HandleFunc("GET /api/v1/git/status", s.withAuth(s.handleGitStatus))
+	mux.HandleFunc("GET /api/v1/git/diff", s.withAuth(s.handleGitFileDiff))
 	mux.HandleFunc("POST /api/v1/git/commit", s.withAuth(s.handleGitCommit))
 	mux.HandleFunc("GET /api/v1/ws", s.handleWebSocket)
 
@@ -260,6 +261,20 @@ func (s *serverImpl) handleGitStatus(w http.ResponseWriter, r *http.Request) {
 	snap, err := inspectGitReview(r.Context(), s.opt.Workspace)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *serverImpl) handleGitFileDiff(w http.ResponseWriter, r *http.Request) {
+	if s.opt.Workspace == nil {
+		writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "workspace not configured"})
+		return
+	}
+	relPath := r.URL.Query().Get("path")
+	snap, err := inspectGitFileDiff(r.Context(), s.opt.Workspace, relPath)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, snap)
