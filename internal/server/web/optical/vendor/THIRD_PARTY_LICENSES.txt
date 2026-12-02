@@ -1,0 +1,14 @@
+Third-Party Licenses for Aura Optical Transfer
+==============================================
+
+1. uqr (v0.1.3) — uqr.mjs
+   Repository: https://github.com/unjs/uqr
+   License: MIT
+   Copyright (c) Project Nayuki
+   Copyright (c) 2023 Anthony Fu
+
+2. zxing-wasm (v3.1.8) — zxing-reader.iife.js, zxing_reader.wasm
+   Repository: https://github.com/Sec-ant/zxing-wasm
+   License: MIT
+   Copyright (c) 2023 Ze-Zheng Wu
+   (Wraps ZXing-C++, licensed under Apache-2.0)
