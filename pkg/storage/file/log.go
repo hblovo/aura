@@ -3,6 +3,7 @@ package file
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,10 +17,24 @@ import (
 	"github.com/hblovo/aura/pkg/storage"
 )
 
+type streamKey struct {
+	path     storage.StreamPath
+	streamID storage.StreamID
+}
+
+type streamState struct {
+	mu          sync.Mutex
+	hasTail     bool
+	lastOrdinal storage.Ordinal
+}
+
 // fileLogStorageImpl 按 <root>/<path>/<streamID>.jsonl 保存只追加日志流。
+// 跨流读写并发互不阻塞，单流缓存已校验尾序号避免重复全量扫描，仅在 DeletePath 时持有目录写锁。
 type fileLogStorageImpl struct {
-	opt FileLogStorageOpt
-	mu  sync.Mutex
+	opt     FileLogStorageOpt
+	dirMu   sync.RWMutex
+	mapMu   sync.Mutex
+	streams map[streamKey]*streamState
 }
 
 // FileLogStorageOpt 是文件日志存储的只读配置。
@@ -37,7 +52,10 @@ func NewFileLogStorage(opt FileLogStorageOpt) (storage.LogStorage, error) {
 	if strings.TrimSpace(opt.RootDir) == "" {
 		return nil, errors.New("root directory is required")
 	}
-	return &fileLogStorageImpl{opt: opt}, nil
+	return &fileLogStorageImpl{
+		opt:     opt,
+		streams: make(map[streamKey]*streamState),
+	}, nil
 }
 
 func (s *fileLogStorageImpl) Append(ctx context.Context, path storage.StreamPath, streamID storage.StreamID, payloads ...json.RawMessage) ([]storage.LogEntryInfo, error) {
@@ -54,34 +72,38 @@ func (s *fileLogStorageImpl) Append(ctx context.Context, path storage.StreamPath
 		return nil, errors.New("at least one payload is required")
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	// 落盘前先完整校验整批 Payload，避免后部非法 JSON 导致前半批已写入磁盘。
+	for i, payload := range payloads {
+		if !json.Valid(payload) {
+			return nil, fmt.Errorf("payload[%d] is not valid json", i)
+		}
+	}
+
+	s.dirMu.RLock()
+	defer s.dirMu.RUnlock()
+
+	st := s.getStreamState(path, streamID)
+	st.mu.Lock()
+	defer st.mu.Unlock()
 
 	streamFile := s.streamFilePath(path, streamID)
-	if err := os.MkdirAll(filepath.Dir(streamFile), 0o755); err != nil {
-		return nil, err
+	if !st.hasTail {
+		last, err := readLastOrdinal(streamFile)
+		if err != nil {
+			return nil, err
+		}
+		st.lastOrdinal = last
+		st.hasTail = true
 	}
-
-	lastOrdinal, err := readLastOrdinal(streamFile)
-	if err != nil {
-		return nil, err
-	}
-
-	f, err := os.OpenFile(streamFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
 
 	now := time.Now().UnixMilli()
+	nextOrdinal := st.lastOrdinal
 	infos := make([]storage.LogEntryInfo, 0, len(payloads))
+	var batch bytes.Buffer
 	for _, payload := range payloads {
-		if !json.Valid(payload) {
-			return nil, errors.New("payload is not valid json")
-		}
-		lastOrdinal++
+		nextOrdinal++
 		entry := storage.LogEntry{
-			Ordinal:   lastOrdinal,
+			Ordinal:   nextOrdinal,
 			UpdatedAt: now,
 			Payload:   payload,
 		}
@@ -89,18 +111,38 @@ func (s *fileLogStorageImpl) Append(ctx context.Context, path storage.StreamPath
 		if err != nil {
 			return nil, err
 		}
-		if _, err := f.Write(append(line, '\n')); err != nil {
-			return nil, err
-		}
+		batch.Write(line)
+		batch.WriteByte('\n')
 		infos = append(infos, storage.LogEntryInfo{
-			Ordinal:   lastOrdinal,
+			Ordinal:   nextOrdinal,
 			UpdatedAt: now,
 		})
 	}
 
-	if err := f.Sync(); err != nil {
+	if err := os.MkdirAll(filepath.Dir(streamFile), 0o755); err != nil {
 		return nil, err
 	}
+	f, err := os.OpenFile(streamFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return nil, err
+	}
+
+	if _, err := f.Write(batch.Bytes()); err != nil {
+		_ = f.Close()
+		st.hasTail = false
+		return nil, err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		st.hasTail = false
+		return nil, err
+	}
+	if err := f.Close(); err != nil {
+		st.hasTail = false
+		return nil, err
+	}
+
+	st.lastOrdinal = nextOrdinal
 	return infos, nil
 }
 
@@ -115,8 +157,12 @@ func (s *fileLogStorageImpl) List(ctx context.Context, request storage.ListLogEn
 		return storage.Page[storage.LogEntry, storage.Ordinal]{}, fmt.Errorf("invalid stream id: %w", err)
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.dirMu.RLock()
+	defer s.dirMu.RUnlock()
+
+	st := s.getStreamState(request.Path, request.StreamID)
+	st.mu.Lock()
+	defer st.mu.Unlock()
 
 	f, err := os.Open(s.streamFilePath(request.Path, request.StreamID))
 	if errors.Is(err, os.ErrNotExist) {
@@ -129,6 +175,7 @@ func (s *fileLogStorageImpl) List(ctx context.Context, request storage.ListLogEn
 
 	var items []storage.LogEntry
 	var next storage.Ordinal
+	var prevOrdinal storage.Ordinal
 
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
@@ -141,6 +188,11 @@ func (s *fileLogStorageImpl) List(ctx context.Context, request storage.ListLogEn
 		if err := json.Unmarshal([]byte(line), &entry); err != nil {
 			return storage.Page[storage.LogEntry, storage.Ordinal]{}, fmt.Errorf("corrupt log entry: %w", err)
 		}
+		if entry.Ordinal == 0 || entry.Ordinal <= prevOrdinal {
+			return storage.Page[storage.LogEntry, storage.Ordinal]{}, fmt.Errorf("corrupt log entry: non-monotonic ordinal %d after %d", entry.Ordinal, prevOrdinal)
+		}
+		prevOrdinal = entry.Ordinal
+
 		if entry.Ordinal <= request.Cursor {
 			continue
 		}
@@ -161,8 +213,8 @@ func (s *fileLogStorageImpl) ListPaths(ctx context.Context) ([]storage.StreamPat
 		return nil, err
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.dirMu.RLock()
+	defer s.dirMu.RUnlock()
 
 	entries, err := os.ReadDir(s.opt.RootDir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -188,10 +240,30 @@ func (s *fileLogStorageImpl) DeletePath(ctx context.Context, path storage.Stream
 		return fmt.Errorf("invalid stream path: %w", err)
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.dirMu.Lock()
+	defer s.dirMu.Unlock()
+
+	s.mapMu.Lock()
+	for key := range s.streams {
+		if key.path == path {
+			delete(s.streams, key)
+		}
+	}
+	s.mapMu.Unlock()
 
 	return os.RemoveAll(filepath.Join(s.opt.RootDir, string(path)))
+}
+
+func (s *fileLogStorageImpl) getStreamState(path storage.StreamPath, streamID storage.StreamID) *streamState {
+	key := streamKey{path: path, streamID: streamID}
+	s.mapMu.Lock()
+	defer s.mapMu.Unlock()
+	if st, ok := s.streams[key]; ok {
+		return st
+	}
+	st := &streamState{}
+	s.streams[key] = st
+	return st
 }
 
 func (s *fileLogStorageImpl) streamFilePath(path storage.StreamPath, streamID storage.StreamID) string {
@@ -219,6 +291,9 @@ func readLastOrdinal(filePath string) (storage.Ordinal, error) {
 		var entry storage.LogEntry
 		if err := json.Unmarshal([]byte(line), &entry); err != nil {
 			return 0, fmt.Errorf("corrupt log entry: %w", err)
+		}
+		if entry.Ordinal == 0 || entry.Ordinal <= last {
+			return 0, fmt.Errorf("corrupt log entry: non-monotonic ordinal %d after %d", entry.Ordinal, last)
 		}
 		last = entry.Ordinal
 	}

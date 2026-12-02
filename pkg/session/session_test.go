@@ -15,6 +15,7 @@ import (
 	"github.com/hblovo/aura/pkg/agent"
 	"github.com/hblovo/aura/pkg/defs"
 	"github.com/hblovo/aura/pkg/harness"
+	"github.com/hblovo/aura/pkg/storage"
 	"github.com/hblovo/aura/pkg/storage/file"
 	"github.com/hblovo/aura/pkg/workspace"
 )
@@ -417,6 +418,206 @@ func TestSlowSubscriptionRecoversQueuedInputs(t *testing.T) {
 				}
 			case <-ctx.Done():
 				t.Fatal(ctx.Err())
+			}
+		})
+	}
+}
+
+type staticReplyModel struct {
+	mu          sync.Mutex
+	lastHistory []*defs.Item
+	reply       string
+}
+
+func (m *staticReplyModel) Complete(_ context.Context, req agent.ModelRequest) (agent.ModelResponse, error) {
+	m.mu.Lock()
+	m.lastHistory = append([]*defs.Item(nil), req.History...)
+	m.mu.Unlock()
+	return agent.ModelResponse{Text: m.reply}, nil
+}
+
+func TestSessionRestartRepairsInterruptedTurnAndUnresolvedToolCall(t *testing.T) {
+	const (
+		convID = defs.ConversationID("conv_recover")
+		sessID = defs.SessionID("sess_recover")
+		turnID = defs.TurnID("turn_crashed")
+	)
+
+	tests := []struct {
+		name           string
+		seedItems      []*defs.Item
+		wantTotalItems int
+		verifyRepaired func(t *testing.T, items []*defs.Item)
+	}{
+		{
+			name: "unresolved tool call gets explicit unknown-outcome tool result",
+			seedItems: []*defs.Item{
+				{
+					ID:        "item_u1",
+					TurnID:    turnID,
+					Kind:      defs.ItemKindMessage,
+					CreatedAt: 1000,
+					Message:   &defs.Message{Role: defs.RoleUser, Text: "run dangerous command"},
+				},
+				{
+					ID:        "item_tc1",
+					TurnID:    turnID,
+					Kind:      defs.ItemKindToolCall,
+					CreatedAt: 1001,
+					ToolCall:  &defs.ToolCall{CallID: "call_crash_1", Name: "bash", Arguments: json.RawMessage(`{"command":"rm -rf tmp"}`)},
+				},
+			},
+			wantTotalItems: 3,
+			verifyRepaired: func(t *testing.T, items []*defs.Item) {
+				t.Helper()
+				last := items[len(items)-1]
+				if last.Kind != defs.ItemKindToolResult || last.ToolResult == nil {
+					t.Fatalf("last item = %+v, want ToolResult", last)
+				}
+				if last.ToolResult.CallID != "call_crash_1" || !last.ToolResult.IsError {
+					t.Fatalf("repaired ToolResult = %+v, want call_crash_1 with IsError=true", last.ToolResult)
+				}
+				if !strings.Contains(last.ToolResult.Output, "outcome is unknown") {
+					t.Fatalf("repaired ToolResult output = %q, want mention of unknown outcome", last.ToolResult.Output)
+				}
+			},
+		},
+		{
+			name: "interrupted llm turn without tool call gets explicit error item",
+			seedItems: []*defs.Item{
+				{
+					ID:        "item_u1",
+					TurnID:    turnID,
+					Kind:      defs.ItemKindMessage,
+					CreatedAt: 1000,
+					Message:   &defs.Message{Role: defs.RoleUser, Text: "explain architecture"},
+				},
+			},
+			wantTotalItems: 2,
+			verifyRepaired: func(t *testing.T, items []*defs.Item) {
+				t.Helper()
+				last := items[len(items)-1]
+				if last.Kind != defs.ItemKindError || last.Error == nil {
+					t.Fatalf("last item = %+v, want ErrorItem", last)
+				}
+				if !strings.Contains(last.Error.Message, "runtime restart") {
+					t.Fatalf("repaired ErrorItem = %q, want mention of runtime restart", last.Error.Message)
+				}
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			ws, err := workspace.NewLocalWorkspace(workspace.NewLocalWorkspaceOpt(t.TempDir()))
+			if err != nil {
+				t.Fatalf("NewLocalWorkspace: %v", err)
+			}
+			storeDir := t.TempDir()
+			store, err := file.NewFileLogStorage(file.NewFileLogStorageOpt(storeDir))
+			if err != nil {
+				t.Fatalf("NewFileLogStorage: %v", err)
+			}
+
+			// 模拟进程崩溃前：turns 流仅写入 running，items 流存在未闭合条目。
+			turnPayload, err := json.Marshal(defs.TurnRecord{
+				TurnID:    turnID,
+				Status:    defs.TurnStatusRunning,
+				UpdatedAt: 1000,
+			})
+			if err != nil {
+				t.Fatalf("marshal turn record: %v", err)
+			}
+			if _, err := store.Append(ctx, storage.StreamPath(convID), storage.StreamID(string(sessID)+"_turns"), turnPayload); err != nil {
+				t.Fatalf("append turn record: %v", err)
+			}
+			for _, item := range tc.seedItems {
+				payload, err := json.Marshal(item)
+				if err != nil {
+					t.Fatalf("marshal item: %v", err)
+				}
+				if _, err := store.Append(ctx, storage.StreamPath(convID), storage.StreamID(sessID), payload); err != nil {
+					t.Fatalf("append item: %v", err)
+				}
+			}
+
+			// 首次重启恢复。
+			runAndSnapshot := func(model agent.ModelClient, followUp bool) Snapshot {
+				runCtx, runCancel := context.WithCancel(ctx)
+				sess, err := NewSession(NewSessionOpt(convID, sessID, model, ws, store))
+				if err != nil {
+					runCancel()
+					t.Fatalf("NewSession: %v", err)
+				}
+				done := make(chan error, 1)
+				go func() { done <- sess.Run(runCtx) }()
+				defer func() {
+					runCancel()
+					<-done
+				}()
+
+				snap, err := sess.GetSnapshot(ctx)
+				if err != nil {
+					t.Fatalf("GetSnapshot: %v", err)
+				}
+				if !followUp {
+					return snap
+				}
+
+				sub, err := sess.Subscribe(ctx)
+				if err != nil {
+					t.Fatalf("Subscribe: %v", err)
+				}
+				defer sub.Unsubscribe()
+
+				if err := sess.Submit(ctx, "continue after crash", InputModeNormal); err != nil {
+					t.Fatalf("Submit: %v", err)
+				}
+				for {
+					select {
+					case ev := <-sub.Events:
+						if ev.Type == EventTurnFinished {
+							if ev.Error != "" {
+								t.Fatalf("follow-up turn error = %q", ev.Error)
+							}
+							after, err := sess.GetSnapshot(ctx)
+							if err != nil {
+								t.Fatalf("GetSnapshot after follow-up: %v", err)
+							}
+							return after
+						}
+					case <-ctx.Done():
+						t.Fatalf("timeout waiting for follow-up turn")
+					}
+				}
+			}
+
+			firstSnap := runAndSnapshot(&staticReplyModel{reply: "ok"}, false)
+			if len(firstSnap.Items) != tc.wantTotalItems {
+				t.Fatalf("first restart items = %d, want %d", len(firstSnap.Items), tc.wantTotalItems)
+			}
+			tc.verifyRepaired(t, firstSnap.Items)
+
+			// 二次重启必须幂等，不得重复写入修复条目。
+			secondSnap := runAndSnapshot(&staticReplyModel{reply: "ok"}, false)
+			if len(secondSnap.Items) != tc.wantTotalItems {
+				t.Fatalf("second restart items = %d, want %d (must be idempotent)", len(secondSnap.Items), tc.wantTotalItems)
+			}
+
+			// 恢复后可继续正常对话，且模型收到的历史已包含修复后的完整上下文。
+			model := &staticReplyModel{reply: "recovered cleanly"}
+			afterSnap := runAndSnapshot(model, true)
+			if len(afterSnap.Items) != tc.wantTotalItems+2 {
+				t.Fatalf("items after follow-up = %d, want %d", len(afterSnap.Items), tc.wantTotalItems+2)
+			}
+			model.mu.Lock()
+			gotHistoryLen := len(model.lastHistory)
+			model.mu.Unlock()
+			if gotHistoryLen != tc.wantTotalItems+1 {
+				t.Fatalf("model received history len = %d, want %d", gotHistoryLen, tc.wantTotalItems+1)
 			}
 		})
 	}
