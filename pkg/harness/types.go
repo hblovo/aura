@@ -3,6 +3,7 @@ package harness
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 
 	"github.com/hblovo/aura/pkg/defs"
@@ -41,8 +42,13 @@ type Descriptor struct {
 
 // TurnCallbacks 由宿主 Session 提供，接收外部引擎在单轮执行中产生的增量、完整条目与审批请求。
 type TurnCallbacks struct {
+	Images []defs.InputImage
+	// ReasoningEffort 可选，用于按轮次覆盖外部引擎的推理强度。
+	ReasoningEffort defs.ReasoningEffort
 	// OnDelta 推送尚未结束的助手文本增量。
 	OnDelta func(itemID defs.ItemID, delta string)
+	// OnReasoningDelta 推送尚未结束的助手思考过程增量。
+	OnReasoningDelta func(itemID defs.ItemID, delta string)
 	// OnItem 提交一条完整产出（消息、工具调用、工具结果或错误），由宿主负责持久化与广播。
 	OnItem func(ctx context.Context, item *defs.Item) error
 	// Approve 将外部引擎发起的操作审批转发给操作者，返回 true 表示放行。
@@ -65,3 +71,19 @@ type ExternalSession interface {
 
 // Factory 根据工作目录与可选的已保存原生线程 ID 构造外部引擎会话。
 type Factory func(workspaceDir string, resumeThreadID string) (ExternalSession, error)
+
+// ==================== 外部引擎 JSON-RPC 消息 ====================
+
+type rpcEnvelope struct {
+	JSONRPC string          `json:"jsonrpc,omitempty"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method,omitempty"`
+	Params  json.RawMessage `json:"params,omitempty"`
+	Result  json.RawMessage `json:"result,omitempty"`
+	Error   *rpcError       `json:"error,omitempty"`
+}
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}

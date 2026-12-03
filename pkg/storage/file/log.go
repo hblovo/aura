@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -177,22 +178,16 @@ func (s *fileLogStorageImpl) List(ctx context.Context, request storage.ListLogEn
 	var next storage.Ordinal
 	var prevOrdinal storage.Ordinal
 
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
+	reader := bufio.NewReader(f)
+	for {
+		entry, err := readLogEntry(reader, prevOrdinal)
+		if err == io.EOF {
+			break
 		}
-		var entry storage.LogEntry
-		if err := json.Unmarshal([]byte(line), &entry); err != nil {
-			return storage.Page[storage.LogEntry, storage.Ordinal]{}, fmt.Errorf("corrupt log entry: %w", err)
-		}
-		if entry.Ordinal == 0 || entry.Ordinal <= prevOrdinal {
-			return storage.Page[storage.LogEntry, storage.Ordinal]{}, fmt.Errorf("corrupt log entry: non-monotonic ordinal %d after %d", entry.Ordinal, prevOrdinal)
+		if err != nil {
+			return storage.Page[storage.LogEntry, storage.Ordinal]{}, err
 		}
 		prevOrdinal = entry.Ordinal
-
 		if entry.Ordinal <= request.Cursor {
 			continue
 		}
@@ -201,9 +196,6 @@ func (s *fileLogStorageImpl) List(ctx context.Context, request storage.ListLogEn
 			break
 		}
 		items = append(items, entry)
-	}
-	if err := scanner.Err(); err != nil {
-		return storage.Page[storage.LogEntry, storage.Ordinal]{}, err
 	}
 	return storage.Page[storage.LogEntry, storage.Ordinal]{Items: items, Next: next}, nil
 }
@@ -281,23 +273,40 @@ func readLastOrdinal(filePath string) (storage.Ordinal, error) {
 	defer f.Close()
 
 	var last storage.Ordinal
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
+	reader := bufio.NewReader(f)
+	for {
+		entry, err := readLogEntry(reader, last)
+		if err == io.EOF {
+			return last, nil
 		}
-		var entry storage.LogEntry
-		if err := json.Unmarshal([]byte(line), &entry); err != nil {
-			return 0, fmt.Errorf("corrupt log entry: %w", err)
-		}
-		if entry.Ordinal == 0 || entry.Ordinal <= last {
-			return 0, fmt.Errorf("corrupt log entry: non-monotonic ordinal %d after %d", entry.Ordinal, last)
+		if err != nil {
+			return 0, err
 		}
 		last = entry.Ordinal
 	}
-	return last, scanner.Err()
+}
+
+func readLogEntry(reader *bufio.Reader, previous storage.Ordinal) (storage.LogEntry, error) {
+	for {
+		line, err := reader.ReadBytes('\n')
+		if err == io.EOF && len(line) > 0 {
+			return storage.LogEntry{}, errors.New("corrupt log entry: unterminated final line")
+		}
+		if err != nil {
+			return storage.LogEntry{}, err
+		}
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		var entry storage.LogEntry
+		if err := json.Unmarshal(line, &entry); err != nil {
+			return storage.LogEntry{}, fmt.Errorf("corrupt log entry: %w", err)
+		}
+		if entry.Ordinal <= previous {
+			return storage.LogEntry{}, fmt.Errorf("corrupt log entry: non-monotonic ordinal %d after %d", entry.Ordinal, previous)
+		}
+		return entry, nil
+	}
 }
 
 func validateSegment(value string) error {

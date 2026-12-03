@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -38,10 +40,11 @@ func NewID(prefix string) string {
 type ItemKind string
 
 const (
-	ItemKindMessage    ItemKind = "message"
-	ItemKindToolCall   ItemKind = "tool_call"
-	ItemKindToolResult ItemKind = "tool_result"
-	ItemKindError      ItemKind = "error"
+	ItemKindContextSummary ItemKind = "context_summary"
+	ItemKindMessage        ItemKind = "message"
+	ItemKindToolCall       ItemKind = "tool_call"
+	ItemKindToolResult     ItemKind = "tool_result"
+	ItemKindError          ItemKind = "error"
 )
 
 // ApprovalRequest 描述一次需要操作者确认的高危工具调用。
@@ -61,16 +64,23 @@ const (
 	RoleAssistant Role = "assistant"
 )
 
+// ContextSummary 记录摘要覆盖的最后一条原文以及模型生成的摘要。
+type ContextSummary struct {
+	Through ItemID `json:"through_item_id"`
+	Text    string `json:"text"`
+}
+
 // Item 是 Session 时间线中的统一记录单元，UI 渲染、上下文组装和持久化共用同一结构。
 type Item struct {
-	ID         ItemID      `json:"id"`
-	TurnID     TurnID      `json:"turn_id,omitempty"`
-	Kind       ItemKind    `json:"kind"`
-	CreatedAt  int64       `json:"created_at"`
-	Message    *Message    `json:"message,omitempty"`
-	ToolCall   *ToolCall   `json:"tool_call,omitempty"`
-	ToolResult *ToolResult `json:"tool_result,omitempty"`
-	Error      *ErrorItem  `json:"error,omitempty"`
+	ContextSummary *ContextSummary `json:"context_summary,omitempty"`
+	ID             ItemID          `json:"id"`
+	TurnID         TurnID          `json:"turn_id,omitempty"`
+	Kind           ItemKind        `json:"kind"`
+	CreatedAt      int64           `json:"created_at"`
+	Message        *Message        `json:"message,omitempty"`
+	ToolCall       *ToolCall       `json:"tool_call,omitempty"`
+	ToolResult     *ToolResult     `json:"tool_result,omitempty"`
+	Error          *ErrorItem      `json:"error,omitempty"`
 }
 
 // TurnStatus 表示一次持久化轮次的生命周期状态。
@@ -93,6 +103,7 @@ const (
 
 // TurnRecord 记录轮次的启动、首字与终态，供重启恢复与运行记录展示。
 type TurnRecord struct {
+	Compaction   bool       `json:"compaction,omitempty"`
 	TurnID       TurnID     `json:"turn_id"`
 	Status       TurnStatus `json:"status"`
 	Error        string     `json:"error,omitempty"`
@@ -101,11 +112,55 @@ type TurnRecord struct {
 	UpdatedAt    int64      `json:"updated_at"`
 }
 
+// Attachment 是消息引用的文件快照。正文日志只保存元信息。
+type Attachment struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	MediaType string `json:"media_type"`
+	Size      int    `json:"size"`
+	SHA256    string `json:"sha256"`
+}
+
+func (a Attachment) Path(conv ConversationID) string {
+	return filepath.Join(".aura", "conversations", string(conv), "attachments", a.ID, a.Name)
+}
+func (a Attachment) IsImage() bool {
+	switch a.MediaType {
+	case "image/png", "image/jpeg", "image/webp", "image/gif":
+		return true
+	}
+	return false
+}
+
+// GetModelText 组合用户输入、提交时的扩展上下文和附件路径。
+func (m Message) GetModelText(conv ConversationID) string {
+	var b strings.Builder
+	if m.InputContext != "" {
+		b.WriteString(m.InputContext)
+		b.WriteString("\n\n")
+	}
+	b.WriteString(m.Text)
+	for _, a := range m.Attachments {
+		fmt.Fprintf(&b, "\n[会话附件] %q", a.Path(conv))
+	}
+	return b.String()
+}
+
+// InputImage 携带本轮请求的视觉输入，不进入会话日志。
+type InputImage struct {
+	MediaType string
+	Data      string
+}
+
+func (i InputImage) DataURL() string { return "data:" + i.MediaType + ";base64," + i.Data }
+
 // Message 表示用户或助手的文本消息，助手消息可附带思考过程。
 type Message struct {
-	Role      Role   `json:"role"`
-	Text      string `json:"text"`
-	Reasoning string `json:"reasoning,omitempty"`
+	InputContext string       `json:"input_context,omitempty"`
+	Attachments  []Attachment `json:"attachments,omitempty"`
+	Role         Role         `json:"role"`
+	Text         string       `json:"text"`
+	Reasoning    string       `json:"reasoning,omitempty"`
 }
 
 // ToolCall 表示模型发起的一次工具调用。

@@ -35,8 +35,10 @@ func TestHelperCodexAppServer(t *testing.T) {
 			writeJSON(map[string]any{"jsonrpc": "2.0", "id": env.ID, "result": map[string]any{"serverInfo": map[string]string{"name": "fake-codex"}}})
 		case "initialized":
 			// notification
+		case "model/list":
+			writeJSON(map[string]any{"id": env.ID, "result": map[string]any{"data": []any{map[string]any{"model": "fixture", "defaultReasoningEffort": "medium", "supportedReasoningEfforts": []map[string]string{{"reasoningEffort": "low"}, {"reasoningEffort": "medium"}, {"reasoningEffort": "high"}}}}}})
 		case "thread/start":
-			writeJSON(map[string]any{"jsonrpc": "2.0", "id": env.ID, "result": map[string]any{"thread": map[string]string{"id": "thr_created_1"}}})
+			writeJSON(map[string]any{"jsonrpc": "2.0", "id": env.ID, "result": map[string]any{"model": "fixture", "thread": map[string]string{"id": "thr_created_1"}}})
 		case "thread/resume":
 			var p struct {
 				ThreadID string `json:"threadId"`
@@ -47,6 +49,17 @@ func TestHelperCodexAppServer(t *testing.T) {
 			writeJSON(map[string]any{"jsonrpc": "2.0", "id": env.ID, "result": map[string]any{"turn": map[string]string{"id": "turn_1"}}})
 
 			switch mode {
+			case "image":
+				var p struct{ Input []struct{ Type, URL string } }
+				if json.Unmarshal(env.Params, &p) != nil || len(p.Input) != 2 || p.Input[1].Type != "image" || p.Input[1].URL != "data:image/png;base64,YWJj" {
+					os.Exit(13)
+				}
+				writeJSON(map[string]any{"method": "turn/completed", "params": map[string]any{"turn": map[string]string{"status": "completed"}}})
+			case "effort":
+				var p struct{ Effort string }
+				_ = json.Unmarshal(env.Params, &p)
+				writeJSON(map[string]any{"method": "item/agentMessage/delta", "params": map[string]string{"itemId": "effort", "delta": p.Effort}})
+				writeJSON(map[string]any{"method": "turn/completed", "params": map[string]any{"turn": map[string]string{"status": "completed"}}})
 			case "crash":
 				fmt.Fprintln(os.Stderr, "simulated fatal crash")
 				os.Exit(2)
@@ -221,4 +234,37 @@ func TestCodexSessionLifecycle(t *testing.T) {
 			t.Fatalf("expected unexpected exit error, got %v", err)
 		}
 	})
+}
+
+func TestCodexEffortPerTurn(t *testing.T) {
+	s, err := NewCodexSession(helperCodexOpt(t, "effort", ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for _, tc := range []struct {
+		value defs.ReasoningEffort
+		want  string
+	}{{"max", "high"}, {"", "medium"}, {"low", "low"}} {
+		var got string
+		err := s.RunTurn(ctx, "effort", TurnCallbacks{ReasoningEffort: tc.value, OnDelta: func(_ defs.ItemID, delta string) { got += delta }})
+		if err != nil || got != tc.want {
+			t.Fatalf("effort %q: got %q / %v, want %q", tc.value, got, err, tc.want)
+		}
+	}
+}
+
+func TestCodexImageInput(t *testing.T) {
+	s, err := NewCodexSession(helperCodexOpt(t, "image", ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := s.RunTurn(ctx, "inspect", TurnCallbacks{Images: []defs.InputImage{{MediaType: "image/png", Data: "YWJj"}}}); err != nil {
+		t.Fatal(err)
+	}
 }

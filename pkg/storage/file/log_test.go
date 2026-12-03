@@ -142,6 +142,11 @@ func TestFileLogStorageValidationAndIntegrity(t *testing.T) {
 			wantErrPart: "non-monotonic ordinal",
 		},
 		{
+			name:        "complete json missing line terminator",
+			content:     `{"ordinal":1,"updated_at":1,"payload":{}}`,
+			wantErrPart: "unterminated",
+		},
+		{
 			name:        "corrupt tail line",
 			content:     "{\"ordinal\":1,\"updated_at\":1,\"payload\":{\"a\":1}}\n{truncated-tail\n",
 			wantErrPart: "corrupt log entry",

@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -24,6 +26,12 @@ import (
 
 // ModelHub 管理 Aura 的多供应商模型池、实时目录探测、自动容灾路由与运行时激活切换。
 type ModelHub interface {
+	// GetProviderForModel 仅在服务端解析会话绑定的供应商和模型。
+	GetProviderForModel(target RouteTarget) (ProviderConfig, error)
+	// GetConversationModel 在一个配置快照内选择模型及其已知输入上限。
+	GetConversationModel(target *RouteTarget) (agent.ModelClient, int, error)
+	// GetInputTokenLimit 返回该配置已知的输入上限，未知时返回零。
+	GetInputTokenLimit(target *RouteTarget) int
 	agent.ModelClient
 	// GetTurnModel 为新启动的 Turn 固定一份不可变模型客户端（单模型或容灾路由链）。
 	GetTurnModel() agent.ModelClient
@@ -47,10 +55,11 @@ type ModelHub interface {
 
 // ModelHubOpt 是创建 ModelHub 所需的只读配置。
 type ModelHubOpt struct {
-	StorePath    string
-	StartupModel agent.ModelClient
-	StartupLabel string
-	ProbeTimeout time.Duration
+	StorePath      string
+	StartupModel   agent.ModelClient
+	StartupLabel   string
+	StartupModelID string
+	ProbeTimeout   time.Duration
 }
 
 // NewModelHubOpt 构造 ModelHub 配置。
@@ -365,20 +374,28 @@ func (h *modelHubImpl) SetActive(sel ActiveSelection) (HubSnapshot, error) {
 // ==================== 实时模型发现与连通性测试 ====================
 
 func (h *modelHubImpl) DiscoverModels(ctx context.Context, req DiscoverRequest) (DiscoverResult, error) {
+	if req.PresetID == "magpie" && req.BaseURL == "" && req.ProviderID == "" {
+		baseURL, err := getLocalMagpieURL(ctx, h.opt.ProbeTimeout)
+		if err != nil {
+			return DiscoverResult{}, err
+		}
+		req.BaseURL = baseURL
+	}
 	protocol, baseURL, apiKey, err := h.resolveProbeParams(req)
 	if err != nil {
 		return DiscoverResult{}, err
 	}
 
 	started := time.Now()
-	models, err := probeUpstreamModels(ctx, h.opt.ProbeTimeout, protocol, baseURL, apiKey)
+	catalog, err := probeUpstreamModels(ctx, h.opt.ProbeTimeout, protocol, baseURL, apiKey)
 	latency := time.Since(started).Milliseconds()
 	if err != nil {
-		h.recordProbeStatus(req.ProviderID, "error", latency, nil)
+		h.recordProbeStatus(req.ProviderID, protocol, baseURL, "error", latency, nil)
 		return DiscoverResult{}, err
 	}
-	h.recordProbeStatus(req.ProviderID, "ok", latency, models)
-	return DiscoverResult{Models: models, LatencyMs: latency}, nil
+	catalog.BaseURL, catalog.LatencyMs = baseURL, latency
+	h.recordProbeStatus(req.ProviderID, protocol, baseURL, "ok", latency, &catalog)
+	return catalog, nil
 }
 
 func (h *modelHubImpl) TestProvider(ctx context.Context, req DiscoverRequest) (TestResult, error) {
@@ -388,22 +405,23 @@ func (h *modelHubImpl) TestProvider(ctx context.Context, req DiscoverRequest) (T
 	}
 
 	started := time.Now()
-	models, err := probeUpstreamModels(ctx, h.opt.ProbeTimeout, protocol, baseURL, apiKey)
+	catalog, err := probeUpstreamModels(ctx, h.opt.ProbeTimeout, protocol, baseURL, apiKey)
 	latency := time.Since(started).Milliseconds()
 	if err != nil {
-		h.recordProbeStatus(req.ProviderID, "error", latency, nil)
+		h.recordProbeStatus(req.ProviderID, protocol, baseURL, "error", latency, nil)
 		return TestResult{
 			OK:        false,
 			LatencyMs: latency,
 			Message:   err.Error(),
 		}, nil
 	}
-	h.recordProbeStatus(req.ProviderID, "ok", latency, models)
+	catalog.BaseURL, catalog.LatencyMs = baseURL, latency
+	h.recordProbeStatus(req.ProviderID, protocol, baseURL, "ok", latency, &catalog)
 	return TestResult{
 		OK:         true,
 		LatencyMs:  latency,
-		ModelCount: len(models),
-		Message:    fmt.Sprintf("连接正常，发现 %d 个可用模型", len(models)),
+		ModelCount: len(catalog.Models),
+		Message:    fmt.Sprintf("连接正常，发现 %d 个可用模型", len(catalog.Models)),
 	}, nil
 }
 
@@ -440,25 +458,29 @@ func (h *modelHubImpl) resolveProbeParams(req DiscoverRequest) (Protocol, string
 	if err := validateEndpointURL(baseURL); err != nil {
 		return "", "", "", err
 	}
+	if req.PresetID == "magpie" && apiKey == "" && isLoopbackURL(baseURL) {
+		apiKey = "magpie-aura"
+	}
 	return protocol, baseURL, apiKey, nil
 }
 
-func (h *modelHubImpl) recordProbeStatus(providerID, status string, latencyMs int64, discovered []string) {
+func (h *modelHubImpl) recordProbeStatus(providerID string, protocol Protocol, baseURL, status string, latencyMs int64, discovered *DiscoverResult) {
 	if strings.TrimSpace(providerID) == "" {
 		return
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	idx := h.findProviderIndexLocked(providerID)
-	if idx < 0 {
+	if idx < 0 || h.providers[idx].BaseURL != baseURL || h.providers[idx].Protocol != protocol {
 		return
 	}
 	h.providers[idx].LastStatus = status
 	h.providers[idx].LastLatencyMs = latencyMs
-	if len(discovered) > 0 {
-		h.providers[idx].Models = discovered
-		if h.providers[idx].DefaultModel == "" {
-			h.providers[idx].DefaultModel = discovered[0]
+	if discovered != nil {
+		h.providers[idx].Models = discovered.Models
+		h.providers[idx].InputLimits = maps.Clone(discovered.InputLimits)
+		if len(discovered.Models) > 0 && h.providers[idx].DefaultModel == "" {
+			h.providers[idx].DefaultModel = discovered.Models[0]
 		}
 	}
 	_ = h.persistLocked()
@@ -510,6 +532,9 @@ func (h *modelHubImpl) normalizeProviderLocked(cfg ProviderConfig) (ProviderConf
 	// 同地址更新时未填密钥则保留已存密钥；若更换地址则必须重新提供密钥。
 	if idx := h.findProviderIndexLocked(cfg.ID); idx >= 0 {
 		existing := h.providers[idx]
+		if cfg.InputLimits == nil && existing.Protocol == cfg.Protocol && existing.BaseURL == cfg.BaseURL {
+			cfg.InputLimits = existing.InputLimits
+		}
 		if cfg.APIKey == "" && cfg.BaseURL == existing.BaseURL {
 			cfg.APIKey = existing.APIKey
 		}
@@ -530,16 +555,20 @@ func (h *modelHubImpl) normalizeProviderLocked(cfg ProviderConfig) (ProviderConf
 
 	// 汇总默认模型列表。
 	models := dedupeStrings(cfg.Models)
-	if len(models) == 0 && hasPreset {
-		for _, m := range preset.RecommendedModels {
-			models = append(models, m.ID)
-		}
-	}
 	if cfg.DefaultModel != "" && !containsString(models, cfg.DefaultModel) {
 		models = append([]string{cfg.DefaultModel}, models...)
 	}
 	if cfg.DefaultModel == "" && len(models) > 0 {
 		cfg.DefaultModel = models[0]
+	}
+	cfg.InputLimits = maps.Clone(cfg.InputLimits)
+	for id, limit := range cfg.InputLimits {
+		if limit <= 0 {
+			return ProviderConfig{}, fmt.Errorf("模型 %s 的输入上限须为正数", id)
+		}
+		if !slices.Contains(models, id) {
+			delete(cfg.InputLimits, id)
+		}
 	}
 	cfg.Models = models
 	cfg.Enabled = true
@@ -666,6 +695,7 @@ func (h *modelHubImpl) snapshotLocked() HubSnapshot {
 		ActiveLabel:     activeLabel,
 		ActivePresetID:  activePresetID,
 		StartupLabel:    h.opt.StartupLabel,
+		StartupModelID:  h.opt.StartupModelID,
 		TotalModels:     totalModels,
 		ConfiguredCount: len(views),
 		LastRouting:     h.lastRouting,
@@ -725,6 +755,89 @@ func (h *modelHubImpl) findRouteIndexLocked(id string) int {
 
 // ==================== 协议客户端工厂与上游目录探测 ====================
 
+func (h *modelHubImpl) GetProviderForModel(target RouteTarget) (ProviderConfig, error) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	p, err := h.getProviderForModelLocked(target)
+	p.InputLimits = maps.Clone(p.InputLimits)
+	return p, err
+}
+
+func (h *modelHubImpl) getProviderForModelLocked(target RouteTarget) (ProviderConfig, error) {
+	idx := h.findProviderIndexLocked(target.ProviderID)
+	if idx < 0 {
+		return ProviderConfig{}, fmt.Errorf("供应商 %q 不存在", target.ProviderID)
+	}
+	p := h.providers[idx]
+	if !p.Enabled || target.Model == "" || (target.Model != p.DefaultModel && !slices.Contains(p.Models, target.Model)) {
+		return ProviderConfig{}, fmt.Errorf("供应商 %s 未启用模型 %q", p.Name, target.Model)
+	}
+	return p, nil
+}
+
+func (h *modelHubImpl) GetInputTokenLimit(target *RouteTarget) int {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.getInputTokenLimitLocked(target)
+}
+
+func (h *modelHubImpl) getInputTokenLimitLocked(target *RouteTarget) int {
+	if target != nil {
+		if idx := h.findProviderIndexLocked(target.ProviderID); idx >= 0 {
+			return h.providers[idx].InputLimits[target.Model]
+		}
+		return 0
+	}
+	route, ok := h.turnClient.(*failoverModelClient)
+	if !ok {
+		return 0
+	}
+	limit := 0
+	for _, candidate := range route.candidates {
+		idx := h.findProviderIndexLocked(candidate.providerID)
+		if idx < 0 {
+			continue
+		}
+		n := h.providers[idx].InputLimits[candidate.model]
+		if n > 0 && (limit == 0 || n < limit) {
+			limit = n
+		}
+	}
+	return limit
+}
+
+func (h *modelHubImpl) GetConversationModel(target *RouteTarget) (agent.ModelClient, int, error) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if target == nil {
+		return h.turnClient, h.getInputTokenLimitLocked(nil), nil
+	}
+	p, err := h.getProviderForModelLocked(*target)
+	if err != nil {
+		return nil, 0, err
+	}
+	client, err := buildProtocolClient(p, target.Model)
+	return client, p.InputLimits[target.Model], err
+}
+
+// GetClaudeEndpoint 返回此来源提供的 Anthropic Messages 地址和认证凭据。
+func (p ProviderConfig) GetClaudeEndpoint() (string, string) {
+	base := strings.TrimSuffix(strings.TrimRight(p.BaseURL, "/"), "/v1")
+	switch {
+	case p.Protocol == ProtocolAnthropic:
+		return base, p.APIKey
+	case p.PresetID == "kimi" && p.Protocol == ProtocolOpenAI && (base == "https://api.moonshot.cn" || base == "https://api.moonshot.ai"):
+		return base + "/anthropic", p.APIKey
+	case p.PresetID == "magpie" && p.Protocol == ProtocolOpenAI:
+		if p.APIKey == "" && isLoopbackURL(base) {
+			return base, "magpie-aura"
+		}
+		return base, p.APIKey
+	default:
+		return "", ""
+	}
+}
+
 func buildProtocolClient(p ProviderConfig, modelID string) (agent.ModelClient, error) {
 	switch p.Protocol {
 	case ProtocolAnthropic:
@@ -732,7 +845,11 @@ func buildProtocolClient(p ProviderConfig, modelID string) (agent.ModelClient, e
 	case ProtocolGemini:
 		return agent.NewGeminiModelClient(agent.NewGeminiModelClientOpt(p.BaseURL, p.APIKey, modelID))
 	case ProtocolOpenAI:
-		opt := agent.NewOpenAIModelClientOpt(p.BaseURL, p.APIKey, modelID)
+		key := p.APIKey
+		if p.PresetID == "magpie" && key == "" && isLoopbackURL(p.BaseURL) {
+			key = "magpie-aura"
+		}
+		opt := agent.NewOpenAIModelClientOpt(p.BaseURL, key, modelID)
 		if p.PresetID == "openrouter" {
 			opt.ExtraHeaders = map[string]string{
 				"HTTP-Referer": "https://github.com/hblovo/aura",
@@ -745,7 +862,51 @@ func buildProtocolClient(p ProviderConfig, modelID string) (agent.ModelClient, e
 	}
 }
 
-func probeUpstreamModels(ctx context.Context, timeout time.Duration, protocol Protocol, baseURL, apiKey string) ([]string, error) {
+// getLocalMagpieURL 读取用户选定的端口，并通过网关公开的身份接口确认本机服务。
+func getLocalMagpieURL(ctx context.Context, timeout time.Duration) (string, error) {
+	configDir := os.Getenv("XDG_CONFIG_HOME")
+	if configDir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		configDir = filepath.Join(home, ".config")
+	}
+	settings := struct {
+		Port int `json:"port"`
+	}{Port: 3425}
+	data, err := os.ReadFile(filepath.Join(configDir, "magpie", "settings.json"))
+	if err == nil {
+		if err := json.Unmarshal(data, &settings); err != nil {
+			return "", fmt.Errorf("无法读取 Magpie 端口: %w", err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	if settings.Port < 1 || settings.Port > 65535 {
+		return "", fmt.Errorf("Magpie 端口无效: %d", settings.Port)
+	}
+	origin := fmt.Sprintf("http://127.0.0.1:%d", settings.Port)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, origin+"/api/hello", nil)
+	if err != nil {
+		return "", err
+	}
+	client := &http.Client{Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("无法连接本机 Magpie，请确认网关已启动: %w", err)
+	}
+	defer resp.Body.Close()
+	var hello struct {
+		Name string `json:"name"`
+	}
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(resp.Body, 8192)).Decode(&hello) != nil || hello.Name != "magpie" {
+		return "", fmt.Errorf("端口 %d 未返回 Magpie 网关标识", settings.Port)
+	}
+	return origin + "/v1", nil
+}
+
+func probeUpstreamModels(ctx context.Context, timeout time.Duration, protocol Protocol, baseURL, apiKey string) (DiscoverResult, error) {
 	client := &http.Client{
 		Timeout: timeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -769,7 +930,7 @@ func probeUpstreamModels(ctx context.Context, timeout time.Duration, protocol Pr
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, err
+		return DiscoverResult{}, err
 	}
 	switch protocol {
 	case ProtocolAnthropic:
@@ -789,60 +950,70 @@ func probeUpstreamModels(ctx context.Context, timeout time.Duration, protocol Pr
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("无法连接 %s: %w", baseURL, err)
+		return DiscoverResult{}, fmt.Errorf("无法连接 %s: %w", baseURL, err)
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
 	if err != nil {
-		return nil, err
+		return DiscoverResult{}, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		preview := strings.TrimSpace(string(body))
 		if len(preview) > 180 {
 			preview = preview[:180] + "..."
 		}
-		return nil, fmt.Errorf("上游返回 HTTP %d: %s", resp.StatusCode, preview)
+		return DiscoverResult{}, fmt.Errorf("上游返回 HTTP %d: %s", resp.StatusCode, preview)
 	}
 
 	switch protocol {
 	case ProtocolGemini:
 		var parsed struct {
 			Models []struct {
-				Name string `json:"name"`
+				Name       string `json:"name"`
+				InputLimit int    `json:"inputTokenLimit"`
 			} `json:"models"`
 		}
 		if err := json.Unmarshal(body, &parsed); err != nil {
-			return nil, fmt.Errorf("解析 Gemini 模型目录失败: %w", err)
+			return DiscoverResult{}, fmt.Errorf("解析 Gemini 模型目录失败: %w", err)
 		}
+		limits := map[string]int{}
 		models := make([]string, 0, len(parsed.Models))
 		for _, m := range parsed.Models {
 			id := strings.TrimPrefix(strings.TrimSpace(m.Name), "models/")
 			if id != "" {
 				models = append(models, id)
+				if m.InputLimit > 0 {
+					limits[id] = m.InputLimit
+				}
 			}
 		}
 		sort.Strings(models)
-		return dedupeStrings(models), nil
+		return DiscoverResult{Models: dedupeStrings(models), InputLimits: limits}, nil
 
 	default:
 		var parsed struct {
 			Data []struct {
-				ID string `json:"id"`
+				ID         string `json:"id"`
+				InputLimit int    `json:"max_input_tokens"`
 			} `json:"data"`
 		}
 		if err := json.Unmarshal(body, &parsed); err != nil {
-			return nil, fmt.Errorf("解析模型目录失败: %w", err)
+			return DiscoverResult{}, fmt.Errorf("解析模型目录失败: %w", err)
 		}
+		limits := map[string]int{}
 		models := make([]string, 0, len(parsed.Data))
 		for _, m := range parsed.Data {
 			id := strings.TrimSpace(m.ID)
 			if id != "" {
 				models = append(models, id)
+				if m.InputLimit > 0 {
+					limits[id] = m.InputLimit
+				}
 			}
 		}
 		sort.Strings(models)
-		return dedupeStrings(models), nil
+		return DiscoverResult{Models: dedupeStrings(models), InputLimits: limits}, nil
 	}
 }
 
@@ -880,7 +1051,9 @@ func isLoopbackHost(host string) bool {
 }
 
 func sanitizeProvider(p ProviderConfig) ProviderView {
+	endpoint, _ := p.GetClaudeEndpoint()
 	return ProviderView{
+		InputLimits:   maps.Clone(p.InputLimits),
 		ID:            p.ID,
 		PresetID:      p.PresetID,
 		Name:          p.Name,
@@ -894,6 +1067,8 @@ func sanitizeProvider(p ProviderConfig) ProviderView {
 		LastStatus:    p.LastStatus,
 		LastLatencyMs: p.LastLatencyMs,
 		UpdatedAt:     p.UpdatedAt,
+
+		SupportsClaude: endpoint != "",
 	}
 }
 

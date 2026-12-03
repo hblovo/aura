@@ -17,10 +17,13 @@ import (
 	"time"
 
 	"github.com/hblovo/aura/pkg/defs"
+	"github.com/hblovo/aura/pkg/modelhub"
 )
 
 // CodexSessionOpt 是创建 Codex app-server 会话驱动所需的只读配置。
 type CodexSessionOpt struct {
+	ModelTarget    *modelhub.RouteTarget
+	ModelHub       modelhub.ModelHub
 	Command        string
 	Args           []string
 	Env            []string
@@ -38,20 +41,6 @@ func NewCodexSessionOpt(workspaceDir, resumeThreadID string) CodexSessionOpt {
 	}
 }
 
-type rpcEnvelope struct {
-	JSONRPC string          `json:"jsonrpc,omitempty"`
-	ID      json.RawMessage `json:"id,omitempty"`
-	Method  string          `json:"method,omitempty"`
-	Params  json.RawMessage `json:"params,omitempty"`
-	Result  json.RawMessage `json:"result,omitempty"`
-	Error   *rpcError       `json:"error,omitempty"`
-}
-
-type rpcError struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
-}
-
 type activeCodexTurn struct {
 	turnID    string
 	callbacks TurnCallbacks
@@ -63,18 +52,22 @@ type activeCodexTurn struct {
 type codexSessionImpl struct {
 	opt CodexSessionOpt
 
-	mu             sync.Mutex
-	started        bool
-	closed         bool
-	cmd            *exec.Cmd
-	stdin          io.WriteCloser
-	stderrTail     *tailBuffer
-	exitCh         chan struct{}
-	exitErr        error
-	nextReqID      atomic.Int64
-	pendingCalls   map[string]chan rpcEnvelope
-	nativeThreadID string
-	activeTurn     *activeCodexTurn
+	mu               sync.Mutex
+	started          bool
+	closed           bool
+	cmd              *exec.Cmd
+	stdin            io.WriteCloser
+	stderrTail       *tailBuffer
+	exitCh           chan struct{}
+	exitErr          error
+	nextReqID        atomic.Int64
+	pendingCalls     map[string]chan rpcEnvelope
+	threadModel      string
+	defaultEffort    string
+	supportedEfforts []string
+	effortOverridden bool
+	nativeThreadID   string
+	activeTurn       *activeCodexTurn
 }
 
 // NewCodexSession 构造 Codex app-server 外部会话实例；首次执行轮次时按需拉起子进程并完成握手。
@@ -94,6 +87,15 @@ func NewCodexSession(opt CodexSessionOpt) (ExternalSession, error) {
 
 func (c *codexSessionImpl) GetHarnessID() ID {
 	return IDCodex
+}
+
+func (c *codexSessionImpl) GetEffortChoices() []defs.EffortChoice {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.supportedEfforts) > 0 {
+		return defs.GetAdvertisedEffortChoices(c.supportedEfforts)
+	}
+	return defs.GetEffortChoices("codex", c.threadModel)
 }
 
 func (c *codexSessionImpl) GetNativeThreadID() string {
@@ -125,6 +127,13 @@ func (c *codexSessionImpl) RunTurn(ctx context.Context, prompt string, callbacks
 	threadID := c.nativeThreadID
 	c.activeTurn = turnState
 	exitCh := c.exitCh
+	effort := defs.GetModelEffort("codex", c.threadModel, callbacks.ReasoningEffort)
+	if len(c.supportedEfforts) > 0 {
+		effort = defs.GetAdvertisedEffort(callbacks.ReasoningEffort, c.supportedEfforts)
+	}
+	if callbacks.ReasoningEffort == "" && c.effortOverridden {
+		effort = c.defaultEffort
+	}
 	c.mu.Unlock()
 
 	defer func() {
@@ -135,12 +144,17 @@ func (c *codexSessionImpl) RunTurn(ctx context.Context, prompt string, callbacks
 		c.mu.Unlock()
 	}()
 
+	input := []map[string]string{{"type": "text", "text": prompt}}
+	for _, image := range callbacks.Images {
+		input = append(input, map[string]string{"type": "image", "url": image.DataURL()})
+	}
 	startParams := map[string]any{
 		"threadId": threadID,
 		"cwd":      c.opt.WorkspaceDir,
-		"input": []map[string]string{
-			{"type": "text", "text": prompt},
-		},
+		"input":    input,
+	}
+	if effort != "" {
+		startParams["effort"] = effort
 	}
 	var startRes struct {
 		Turn struct {
@@ -152,6 +166,7 @@ func (c *codexSessionImpl) RunTurn(ctx context.Context, prompt string, callbacks
 	}
 
 	c.mu.Lock()
+	c.effortOverridden = callbacks.ReasoningEffort != "" && effort != ""
 	turnState.turnID = startRes.Turn.ID
 	c.mu.Unlock()
 
@@ -238,10 +253,30 @@ func (c *codexSessionImpl) ensureStarted(ctx context.Context) error {
 		}
 	}
 
-	cmd := exec.Command(c.opt.Command, c.opt.Args...)
+	args := append([]string{}, c.opt.Args...)
+	env := append([]string{}, c.opt.Env...)
+	if target := c.opt.ModelTarget; target != nil {
+		p, err := c.opt.ModelHub.GetProviderForModel(*target)
+		if err != nil {
+			c.mu.Unlock()
+			return err
+		}
+		if p.Protocol != modelhub.ProtocolOpenAI {
+			c.mu.Unlock()
+			return errors.New("Codex 需要 Responses 接口")
+		}
+		url, _ := json.Marshal(p.BaseURL)
+		model, _ := json.Marshal(target.Model)
+		args = append(args, "-c", "model="+string(model), "-c", `model_provider="aura"`, "-c", `model_providers.aura.name="Aura"`, "-c", "model_providers.aura.base_url="+string(url), "-c", `model_providers.aura.wire_api="responses"`)
+		if p.APIKey != "" {
+			args = append(args, "-c", `model_providers.aura.env_key="AURA_CODEX_PROVIDER_KEY"`, "-c", `shell_environment_policy.exclude=["AURA_CODEX_PROVIDER_KEY"]`)
+			env = append(env, "AURA_CODEX_PROVIDER_KEY="+p.APIKey)
+		}
+	}
+	cmd := exec.Command(c.opt.Command, args...)
 	cmd.Dir = c.opt.WorkspaceDir
-	if len(c.opt.Env) > 0 {
-		cmd.Env = append(os.Environ(), c.opt.Env...)
+	if len(env) > 0 {
+		cmd.Env = append(os.Environ(), env...)
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
@@ -309,6 +344,8 @@ func (c *codexSessionImpl) ensureStarted(ctx context.Context) error {
 	}
 
 	var threadRes struct {
+		Model  string `json:"model"`
+		Effort string `json:"reasoningEffort"`
 		Thread struct {
 			ID string `json:"id"`
 		} `json:"thread"`
@@ -327,11 +364,67 @@ func (c *codexSessionImpl) ensureStarted(ctx context.Context) error {
 		_ = c.Close()
 		return fmt.Errorf("codex thread setup failed: %w", err)
 	}
-	if threadRes.Thread.ID != "" {
-		c.mu.Lock()
-		c.nativeThreadID = threadRes.Thread.ID
-		c.mu.Unlock()
+	var supported []string
+	if c.opt.ModelTarget != nil {
+		threadRes.Model = c.opt.ModelTarget.Model
+		if fallback := defs.GetKimiDefaultEffort(threadRes.Model); fallback != "" {
+			// Codex 的轮次覆盖会沿用到后续输入，保留能被该供应商接受的初始值。
+			if mapped := defs.GetModelEffort("codex", threadRes.Model, defs.ReasoningEffort(threadRes.Effort)); mapped != "" {
+				threadRes.Effort = mapped
+			} else {
+				threadRes.Effort = fallback
+			}
+		}
 	}
+	if threadRes.Model != "" && (c.opt.ModelTarget == nil || threadRes.Effort == "") {
+		var catalog struct {
+			Data []struct {
+				Model   string `json:"model"`
+				ID      string `json:"id"`
+				Default string `json:"defaultReasoningEffort"`
+				Levels  []struct {
+					Effort string `json:"reasoningEffort"`
+				} `json:"supportedReasoningEfforts"`
+			} `json:"data"`
+			NextCursor string `json:"nextCursor"`
+		}
+		params := map[string]any{"includeHidden": true}
+		for {
+			if err := c.call(ctx, "model/list", params, &catalog); err != nil {
+				_ = c.Close()
+				return fmt.Errorf("codex model/list: %w", err)
+			}
+			found := false
+			for _, m := range catalog.Data {
+				if m.Model != threadRes.Model && m.ID != threadRes.Model {
+					continue
+				}
+				found = true
+				for _, level := range m.Levels {
+					supported = append(supported, level.Effort)
+				}
+				if threadRes.Effort == "" {
+					threadRes.Effort = m.Default
+				}
+				break
+			}
+			if found || catalog.NextCursor == "" {
+				break
+			}
+			params["cursor"] = catalog.NextCursor
+			catalog.NextCursor = ""
+		}
+	}
+
+	c.mu.Lock()
+	if threadRes.Thread.ID != "" {
+		c.nativeThreadID = threadRes.Thread.ID
+	}
+	c.threadModel = threadRes.Model
+	c.defaultEffort = threadRes.Effort
+	c.supportedEfforts = supported
+	c.effortOverridden = false
+	c.mu.Unlock()
 	return nil
 }
 
@@ -529,6 +622,16 @@ func (c *codexSessionImpl) handleNotification(env rpcEnvelope) {
 	}
 
 	switch env.Method {
+	case "item/reasoning/summaryTextDelta", "item/reasoning/textDelta":
+		var p struct {
+			ItemID string `json:"itemId"`
+			Delta  string `json:"delta"`
+		}
+		if json.Unmarshal(env.Params, &p) == nil && p.Delta != "" && turn.callbacks.OnReasoningDelta != nil {
+			auraID := ensureAuraMsgID(turn, "reasoning:"+p.ItemID)
+			turn.callbacks.OnReasoningDelta(auraID, p.Delta)
+		}
+
 	case "item/agentMessage/delta":
 		var p struct {
 			ItemID string `json:"itemId"`

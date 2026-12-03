@@ -18,62 +18,60 @@ type EndpointOption struct {
 	BaseURL string `json:"base_url"`
 }
 
-// ModelOption 描述推荐模型及其速度/性价比定位，用于快速选择与自动路由编排。
-type ModelOption struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-	Tier string `json:"tier"` // flagship | fast | coding | reasoning
-}
-
 // CompanyPreset 描述星系中一家 AI 公司的预设信息与默认轨道参数。
 type CompanyPreset struct {
-	ID                string           `json:"id"`
-	Name              string           `json:"name"`
-	Company           string           `json:"company"`
-	Tagline           string           `json:"tagline"`
-	OrbitIndex        int              `json:"orbit_index"`
-	BrandColor        string           `json:"brand_color"`
-	Protocol          Protocol         `json:"protocol"`
-	DefaultBaseURL    string           `json:"default_base_url"`
-	AltEndpoints      []EndpointOption `json:"alt_endpoints,omitempty"`
-	KeyOptional       bool             `json:"key_optional,omitempty"`
-	RecommendedModels []ModelOption    `json:"recommended_models"`
-	KeyPlaceholder    string           `json:"key_placeholder"`
+	// ModelTiers 仅用于为已配置模型排列容灾顺序。
+	ModelTiers     map[string]string `json:"model_tiers,omitempty"`
+	ID             string            `json:"id"`
+	Name           string            `json:"name"`
+	Company        string            `json:"company"`
+	Tagline        string            `json:"tagline"`
+	OrbitIndex     int               `json:"orbit_index"`
+	BrandColor     string            `json:"brand_color"`
+	Protocol       Protocol          `json:"protocol"`
+	DefaultBaseURL string            `json:"default_base_url"`
+	AltEndpoints   []EndpointOption  `json:"alt_endpoints,omitempty"`
+	KeyOptional    bool              `json:"key_optional,omitempty"`
+	KeyPlaceholder string            `json:"key_placeholder"`
 }
 
 // ==================== 供应商持久化与脱敏视图 ====================
 
 // ProviderConfig 表示持久化到本地的单个模型供应商配置（含密钥，不直接对外返回）。
 type ProviderConfig struct {
-	ID            string   `json:"id"`
-	PresetID      string   `json:"preset_id"`
-	Name          string   `json:"name"`
-	Protocol      Protocol `json:"protocol"`
-	BaseURL       string   `json:"base_url"`
-	APIKey        string   `json:"api_key,omitempty"`
-	Models        []string `json:"models,omitempty"`
-	DefaultModel  string   `json:"default_model,omitempty"`
-	Enabled       bool     `json:"enabled"`
-	LastStatus    string   `json:"last_status,omitempty"`
-	LastLatencyMs int64    `json:"last_latency_ms,omitempty"`
-	UpdatedAt     int64    `json:"updated_at,omitempty"`
+	InputLimits   map[string]int `json:"input_limits,omitempty"`
+	ID            string         `json:"id"`
+	PresetID      string         `json:"preset_id"`
+	Name          string         `json:"name"`
+	Protocol      Protocol       `json:"protocol"`
+	BaseURL       string         `json:"base_url"`
+	APIKey        string         `json:"api_key,omitempty"`
+	Models        []string       `json:"models,omitempty"`
+	DefaultModel  string         `json:"default_model,omitempty"`
+	Enabled       bool           `json:"enabled"`
+	LastStatus    string         `json:"last_status,omitempty"`
+	LastLatencyMs int64          `json:"last_latency_ms,omitempty"`
+	UpdatedAt     int64          `json:"updated_at,omitempty"`
 }
 
 // ProviderView 是面向前端的安全供应商视图，绝不暴露明文 APIKey。
 type ProviderView struct {
-	ID            string   `json:"id"`
-	PresetID      string   `json:"preset_id"`
-	Name          string   `json:"name"`
-	Protocol      Protocol `json:"protocol"`
-	BaseURL       string   `json:"base_url"`
-	HasKey        bool     `json:"has_key"`
-	KeyHint       string   `json:"key_hint,omitempty"`
-	Models        []string `json:"models,omitempty"`
-	DefaultModel  string   `json:"default_model,omitempty"`
-	Enabled       bool     `json:"enabled"`
-	LastStatus    string   `json:"last_status,omitempty"`
-	LastLatencyMs int64    `json:"last_latency_ms,omitempty"`
-	UpdatedAt     int64    `json:"updated_at,omitempty"`
+	InputLimits   map[string]int `json:"input_limits,omitempty"`
+	ID            string         `json:"id"`
+	PresetID      string         `json:"preset_id"`
+	Name          string         `json:"name"`
+	Protocol      Protocol       `json:"protocol"`
+	BaseURL       string         `json:"base_url"`
+	HasKey        bool           `json:"has_key"`
+	KeyHint       string         `json:"key_hint,omitempty"`
+	Models        []string       `json:"models,omitempty"`
+	DefaultModel  string         `json:"default_model,omitempty"`
+	Enabled       bool           `json:"enabled"`
+	LastStatus    string         `json:"last_status,omitempty"`
+	LastLatencyMs int64          `json:"last_latency_ms,omitempty"`
+	UpdatedAt     int64          `json:"updated_at,omitempty"`
+
+	SupportsClaude bool `json:"supports_claude"`
 }
 
 // ==================== 容灾路由与激活选择 ====================
@@ -122,6 +120,7 @@ type LastRoutingState struct {
 
 // HubSnapshot 汇总前端星系与管理面板所需的完整模型中心状态。
 type HubSnapshot struct {
+	StartupModelID  string           `json:"startup_model_id,omitempty"`
 	Presets         []CompanyPreset  `json:"presets"`
 	Providers       []ProviderView   `json:"providers"`
 	Routes          []RouteGroup     `json:"routes"`
@@ -148,8 +147,10 @@ type DiscoverRequest struct {
 
 // DiscoverResult 返回实时探测到的模型 ID 列表与耗时。
 type DiscoverResult struct {
-	Models    []string `json:"models"`
-	LatencyMs int64    `json:"latency_ms"`
+	InputLimits map[string]int `json:"input_limits,omitempty"`
+	BaseURL     string         `json:"base_url"`
+	Models      []string       `json:"models"`
+	LatencyMs   int64          `json:"latency_ms"`
 }
 
 // TestResult 返回连通性测试的详细结果。

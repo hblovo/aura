@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/hblovo/aura/pkg/agent"
@@ -27,7 +30,7 @@ func TestModelHubProvidersDiscoveryAndFailover(t *testing.T) {
 		switch r.URL.Path {
 		case "/v1/models":
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"data":[{"id":"deepseek-chat"},{"id":"deepseek-reasoner"}]}`))
+			_, _ = w.Write([]byte(`{"data":[{"id":"deepseek-chat","max_input_tokens":2048},{"id":"deepseek-reasoner"}]}`))
 		case "/v1/chat/completions":
 			http.Error(w, `{"error":{"message":"rate limit"}}`, http.StatusTooManyRequests)
 		default:
@@ -43,7 +46,7 @@ func TestModelHubProvidersDiscoveryAndFailover(t *testing.T) {
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
 				return
 			}
-			_, _ = w.Write([]byte(`{"data":[{"id":"claude-sonnet-4-5"}]}`))
+			_, _ = w.Write([]byte(`{"data":[{"id":"claude-sonnet-4-5","max_input_tokens":8192}]}`))
 		case "/v1/messages":
 			if r.Header.Get("x-api-key") != "ant-secret-9999" {
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -125,6 +128,17 @@ func TestModelHubProvidersDiscoveryAndFailover(t *testing.T) {
 		t.Fatalf("expected ActiveModeRoute, got %+v", snap.Active)
 	}
 
+	for _, tc := range []struct {
+		target *RouteTarget
+		want   int
+	}{
+		{nil, 2048}, {&RouteTarget{ProviderID: "anthropic", Model: "claude-sonnet-4-5"}, 8192}, {&RouteTarget{ProviderID: "deepseek", Model: "deepseek-reasoner"}, 0},
+	} {
+		_, limit, err := hub.GetConversationModel(tc.target)
+		if err != nil || limit != tc.want || hub.GetInputTokenLimit(tc.target) != tc.want {
+			t.Fatalf("target %+v: got limit %d, want %d, error %v", tc.target, limit, tc.want, err)
+		}
+	}
 	// 发起真实请求：应自动从 DeepSeek 429 容灾切换到 Anthropic。
 	reply, err := hub.GetTurnModel().Complete(context.Background(), agent.ModelRequest{})
 	if err != nil {
@@ -255,5 +269,86 @@ func TestModelHubDirectStreamCompleteForwardsReasoningAndText(t *testing.T) {
 	}
 	if len(got) != 2 || got[0].Kind != defs.DeltaKindReasoning || got[1].Kind != defs.DeltaKindText {
 		t.Fatalf("unexpected deltas: %+v", got)
+	}
+}
+
+func TestDiscoverLocalMagpie(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		gatewayName string
+		catalog     []string
+	}{
+		{"plugin model", "magpie", []string{"local/example"}},
+		{"no enabled sources", "magpie", nil},
+		{"different local service", "other", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.HandleFunc("GET /api/hello", func(w http.ResponseWriter, r *http.Request) {
+				fmt.Fprintf(w, `{"name":%q}`, tc.gatewayName)
+			})
+			mux.HandleFunc("GET /v1/models", func(w http.ResponseWriter, r *http.Request) {
+				if tc.gatewayName != "magpie" || r.Header.Get("Authorization") != "Bearer magpie-aura" {
+					t.Error("unexpected catalog request")
+				}
+				var data []map[string]string
+				for _, id := range tc.catalog {
+					data = append(data, map[string]string{"id": id})
+				}
+				json.NewEncoder(w).Encode(map[string]any{"data": data})
+			})
+			srv := httptest.NewServer(mux)
+			defer srv.Close()
+			root := t.TempDir()
+			t.Setenv("XDG_CONFIG_HOME", root)
+			if err := os.Mkdir(filepath.Join(root, "magpie"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			settings := fmt.Sprintf(`{"port":%d}`, srv.Listener.Addr().(*net.TCPAddr).Port)
+			if err := os.WriteFile(filepath.Join(root, "magpie", "settings.json"), []byte(settings), 0600); err != nil {
+				t.Fatal(err)
+			}
+			hub, err := NewModelHub(NewModelHubOpt(filepath.Join(root, "hub.json"), stubModel{}, "test"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := hub.DiscoverModels(context.Background(), DiscoverRequest{PresetID: "magpie"})
+			if tc.gatewayName != "magpie" {
+				if err == nil {
+					t.Fatal("expected gateway identification error")
+				}
+				return
+			}
+			if err != nil || !slices.Equal(result.Models, tc.catalog) || result.BaseURL != srv.URL+"/v1" {
+				t.Fatalf("discover = %+v, err = %v", result, err)
+			}
+			if len(hub.GetSnapshot().Providers) != 0 {
+				t.Fatal("discovery saved a provider before selection")
+			}
+		})
+	}
+}
+
+func TestClaudeEndpoint(t *testing.T) {
+	for _, tc := range []struct {
+		name, preset                 string
+		protocol                     Protocol
+		base, key, wantBase, wantKey string
+	}{
+		{"Kimi China", "kimi", ProtocolOpenAI, "https://api.moonshot.cn/v1/", "test", "https://api.moonshot.cn/anthropic", "test"},
+		{"Kimi global", "kimi", ProtocolOpenAI, "https://api.moonshot.ai/v1", "test", "https://api.moonshot.ai/anthropic", "test"},
+		{"custom Kimi URL", "kimi", ProtocolOpenAI, "https://example.org/v1", "test", "", ""},
+		{"local Magpie", "magpie", ProtocolOpenAI, "http://127.0.0.1:3425/v1", "", "http://127.0.0.1:3425", "magpie-aura"},
+		{"remote Magpie", "magpie", ProtocolOpenAI, "https://example.org/llm/v1", "test", "https://example.org/llm", "test"},
+		{"Messages", "custom", ProtocolAnthropic, "https://example.org/messages-api/v1", "test", "https://example.org/messages-api", "test"},
+		{"OpenAI only", "custom", ProtocolOpenAI, "https://example.org/v1", "test", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := ProviderConfig{PresetID: tc.preset, Protocol: tc.protocol, BaseURL: tc.base, APIKey: tc.key}
+			base, key := p.GetClaudeEndpoint()
+			if base != tc.wantBase || key != tc.wantKey {
+				t.Fatalf("unexpected Claude endpoint %q or credential", base)
+			}
+		})
 	}
 }

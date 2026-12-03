@@ -8,48 +8,51 @@ func BuiltinPresets() []CompanyPreset {
 			ID:             "openai",
 			Name:           "OpenAI",
 			Company:        "OpenAI",
-			Tagline:        "GPT-5 / o3 / Codex 旗舰推理与代码模型",
+			Tagline:        "OpenAI API · GPT-6.2 Astra / Sol 的工具调用需要 Responses API，Aura 当前使用 Chat Completions。",
 			OrbitIndex:     1,
 			BrandColor:     "#10A37F",
 			Protocol:       ProtocolOpenAI,
 			DefaultBaseURL: "https://api.openai.com/v1",
 			KeyPlaceholder: "sk-...",
-			RecommendedModels: []ModelOption{
-				{ID: "gpt-5", Name: "GPT-5", Tier: "flagship"},
-				{ID: "gpt-4.1", Name: "GPT-4.1", Tier: "coding"},
-				{ID: "o4-mini", Name: "o4-mini", Tier: "fast"},
-				{ID: "o3", Name: "o3", Tier: "reasoning"},
+			ModelTiers: map[string]string{
+				"gpt-5":   "flagship",
+				"gpt-4.1": "coding",
+				"o4-mini": "fast",
+				"o3":      "reasoning",
 			},
 		},
 		{
 			ID:             "anthropic",
 			Name:           "Anthropic",
 			Company:        "Anthropic",
-			Tagline:        "Claude Sonnet / Opus 原生 Messages 协议直连",
+			Tagline:        "Claude Opus 5.5、Sonnet 5.5 与 Haiku 5.5 · Messages API",
 			OrbitIndex:     2,
 			BrandColor:     "#D97757",
 			Protocol:       ProtocolAnthropic,
 			DefaultBaseURL: "https://api.anthropic.com",
 			KeyPlaceholder: "sk-ant-...",
-			RecommendedModels: []ModelOption{
-				{ID: "claude-sonnet-4-5", Name: "Claude Sonnet 4.5", Tier: "coding"},
-				{ID: "claude-opus-4-1", Name: "Claude Opus 4.1", Tier: "flagship"},
-				{ID: "claude-3-5-haiku-latest", Name: "Claude 3.5 Haiku", Tier: "fast"},
+			ModelTiers: map[string]string{
+				"claude-sonnet-4-5":       "coding",
+				"claude-opus-4-1":         "flagship",
+				"claude-3-5-haiku-latest": "fast",
+				"claude-sonnet-5-5":       "coding",
+				"claude-opus-5-5":         "flagship",
+				"claude-haiku-5-5":        "fast",
 			},
 		},
 		{
 			ID:             "google",
 			Name:           "Google Gemini",
 			Company:        "Google",
-			Tagline:        "Gemini 2.5 Pro / Flash 原生协议，长上下文与高速推理",
+			Tagline:        "Gemini API · 从当前项目获取模型目录",
 			OrbitIndex:     3,
 			BrandColor:     "#4285F4",
 			Protocol:       ProtocolGemini,
 			DefaultBaseURL: "https://generativelanguage.googleapis.com/v1beta",
 			KeyPlaceholder: "AIza...",
-			RecommendedModels: []ModelOption{
-				{ID: "gemini-2.5-pro", Name: "Gemini 2.5 Pro", Tier: "flagship"},
-				{ID: "gemini-2.5-flash", Name: "Gemini 2.5 Flash", Tier: "fast"},
+			ModelTiers: map[string]string{
+				"gemini-2.5-pro":   "flagship",
+				"gemini-2.5-flash": "fast",
 			},
 		},
 		{
@@ -62,9 +65,9 @@ func BuiltinPresets() []CompanyPreset {
 			Protocol:       ProtocolOpenAI,
 			DefaultBaseURL: "https://api.deepseek.com/v1",
 			KeyPlaceholder: "sk-...",
-			RecommendedModels: []ModelOption{
-				{ID: "deepseek-chat", Name: "DeepSeek V3", Tier: "fast"},
-				{ID: "deepseek-reasoner", Name: "DeepSeek R1", Tier: "reasoning"},
+			ModelTiers: map[string]string{
+				"deepseek-chat":     "fast",
+				"deepseek-reasoner": "reasoning",
 			},
 		},
 		{
@@ -81,9 +84,9 @@ func BuiltinPresets() []CompanyPreset {
 				{Label: "国际站 (moonshot.ai)", BaseURL: "https://api.moonshot.ai/v1"},
 			},
 			KeyPlaceholder: "sk-...",
-			RecommendedModels: []ModelOption{
-				{ID: "kimi-k3.1-pro", Name: "Kimi K3.1 Pro", Tier: "flagship"},
-				{ID: "kimi-k2-0711-preview", Name: "Kimi K2", Tier: "coding"},
+			ModelTiers: map[string]string{
+				"kimi-k3.1-pro":        "flagship",
+				"kimi-k2-0711-preview": "coding",
 			},
 		},
 		{
@@ -100,10 +103,10 @@ func BuiltinPresets() []CompanyPreset {
 				{Label: "GLM Coding Plan", BaseURL: "https://open.bigmodel.cn/api/coding/paas/v4"},
 			},
 			KeyPlaceholder: "your-zhipu-key",
-			RecommendedModels: []ModelOption{
-				{ID: "glm-4.5", Name: "GLM-4.5", Tier: "coding"},
-				{ID: "glm-4.5-air", Name: "GLM-4.5 Air", Tier: "fast"},
-				{ID: "glm-4-plus", Name: "GLM-4 Plus", Tier: "flagship"},
+			ModelTiers: map[string]string{
+				"glm-4.5":     "coding",
+				"glm-4.5-air": "fast",
+				"glm-4-plus":  "flagship",
 			},
 		},
 		{
@@ -120,17 +123,17 @@ func BuiltinPresets() []CompanyPreset {
 				{Label: "新加坡国际站", BaseURL: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"},
 			},
 			KeyPlaceholder: "sk-...",
-			RecommendedModels: []ModelOption{
-				{ID: "qwen3-coder-plus", Name: "Qwen3 Coder Plus", Tier: "coding"},
-				{ID: "qwen-max", Name: "Qwen Max", Tier: "flagship"},
-				{ID: "qwen-plus", Name: "Qwen Plus", Tier: "fast"},
+			ModelTiers: map[string]string{
+				"qwen3-coder-plus": "coding",
+				"qwen-max":         "flagship",
+				"qwen-plus":        "fast",
 			},
 		},
 		{
 			ID:             "minimax",
 			Name:           "MiniMax",
 			Company:        "MiniMax",
-			Tagline:        "MiniMax-M1 超长上下文与混合注意力推理",
+			Tagline:        "MiniMax 开放平台 · 从当前账户获取模型目录",
 			OrbitIndex:     8,
 			BrandColor:     "#E11D48",
 			Protocol:       ProtocolOpenAI,
@@ -140,25 +143,25 @@ func BuiltinPresets() []CompanyPreset {
 				{Label: "海外官方", BaseURL: "https://api.minimaxi.chat/v1"},
 			},
 			KeyPlaceholder: "eyJ...",
-			RecommendedModels: []ModelOption{
-				{ID: "MiniMax-M1", Name: "MiniMax M1", Tier: "reasoning"},
-				{ID: "MiniMax-Text-01", Name: "MiniMax Text 01", Tier: "fast"},
+			ModelTiers: map[string]string{
+				"MiniMax-M1":      "reasoning",
+				"MiniMax-Text-01": "fast",
 			},
 		},
 		{
 			ID:             "xai",
 			Name:           "xAI Grok",
 			Company:        "xAI",
-			Tagline:        "Grok 3 与高速编码推理模型",
+			Tagline:        "xAI API · 从当前账户获取 Grok 模型目录",
 			OrbitIndex:     9,
 			BrandColor:     "#64748B",
 			Protocol:       ProtocolOpenAI,
 			DefaultBaseURL: "https://api.x.ai/v1",
 			KeyPlaceholder: "xai-...",
-			RecommendedModels: []ModelOption{
-				{ID: "grok-3", Name: "Grok 3", Tier: "flagship"},
-				{ID: "grok-3-mini", Name: "Grok 3 Mini", Tier: "fast"},
-				{ID: "grok-code-fast-1", Name: "Grok Code Fast", Tier: "coding"},
+			ModelTiers: map[string]string{
+				"grok-3":           "flagship",
+				"grok-3-mini":      "fast",
+				"grok-code-fast-1": "coding",
 			},
 		},
 		{
@@ -171,10 +174,10 @@ func BuiltinPresets() []CompanyPreset {
 			Protocol:       ProtocolOpenAI,
 			DefaultBaseURL: "https://api.mistral.ai/v1",
 			KeyPlaceholder: "mistral-key",
-			RecommendedModels: []ModelOption{
-				{ID: "codestral-latest", Name: "Codestral", Tier: "coding"},
-				{ID: "mistral-large-latest", Name: "Mistral Large", Tier: "flagship"},
-				{ID: "mistral-small-latest", Name: "Mistral Small", Tier: "fast"},
+			ModelTiers: map[string]string{
+				"codestral-latest":     "coding",
+				"mistral-large-latest": "flagship",
+				"mistral-small-latest": "fast",
 			},
 		},
 		{
@@ -187,11 +190,11 @@ func BuiltinPresets() []CompanyPreset {
 			Protocol:       ProtocolOpenAI,
 			DefaultBaseURL: "https://openrouter.ai/api/v1",
 			KeyPlaceholder: "sk-or-v1-...",
-			RecommendedModels: []ModelOption{
-				{ID: "anthropic/claude-sonnet-4.5", Name: "Claude Sonnet 4.5", Tier: "coding"},
-				{ID: "openai/gpt-5", Name: "GPT-5", Tier: "flagship"},
-				{ID: "google/gemini-2.5-pro", Name: "Gemini 2.5 Pro", Tier: "flagship"},
-				{ID: "deepseek/deepseek-r1", Name: "DeepSeek R1", Tier: "reasoning"},
+			ModelTiers: map[string]string{
+				"anthropic/claude-sonnet-4.5": "coding",
+				"openai/gpt-5":                "flagship",
+				"google/gemini-2.5-pro":       "flagship",
+				"deepseek/deepseek-r1":        "reasoning",
 			},
 		},
 		{
@@ -210,11 +213,22 @@ func BuiltinPresets() []CompanyPreset {
 			},
 			KeyOptional:    true,
 			KeyPlaceholder: "本机服务可留空",
-			RecommendedModels: []ModelOption{
-				{ID: "qwen2.5-coder:14b", Name: "Qwen 2.5 Coder 14B", Tier: "coding"},
-				{ID: "deepseek-r1:14b", Name: "DeepSeek R1 14B", Tier: "reasoning"},
-				{ID: "llama3.3", Name: "Llama 3.3", Tier: "fast"},
+			ModelTiers: map[string]string{
+				"qwen2.5-coder:14b": "coding",
+				"deepseek-r1:14b":   "reasoning",
+				"llama3.3":          "fast",
 			},
+		},
+		{
+			ID:             "magpie",
+			Name:           "Magpie",
+			Company:        "Magpie",
+			Tagline:        "连接本机网关，使用已在 Magpie 中启用的模型来源。",
+			BrandColor:     "#8B5CF6",
+			Protocol:       ProtocolOpenAI,
+			DefaultBaseURL: "http://127.0.0.1:3425/v1",
+			KeyOptional:    true,
+			KeyPlaceholder: "本机网关可留空",
 		},
 		{
 			ID:             "custom",
@@ -229,9 +243,8 @@ func BuiltinPresets() []CompanyPreset {
 				{Label: "本机网关 (3425)", BaseURL: "http://127.0.0.1:3425/v1"},
 				{Label: "OpenAI 兼容端点", BaseURL: "https://api.example.com/v1"},
 			},
-			KeyOptional:       true,
-			KeyPlaceholder:    "sk-...（本机网关可留空）",
-			RecommendedModels: []ModelOption{},
+			KeyOptional:    true,
+			KeyPlaceholder: "sk-...（本机网关可留空）",
 		},
 	}
 }

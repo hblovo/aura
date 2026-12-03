@@ -33,25 +33,10 @@ func ProbeAll(ctx context.Context) []Descriptor {
 		SupportsResume:   true,
 	}, []string{"codex"}, "--version"))
 
-	out = append(out, probeBinary(ctx, Descriptor{
-		ID:               IDClaudeCode,
-		Name:             "Claude Code",
-		Protocol:         "acp",
-		Command:          "claude-agent-acp",
-		SupportsSteer:    false,
-		SupportsApproval: true,
-		SupportsResume:   true,
-	}, []string{"claude-agent-acp", "claude"}, "--version"))
-
-	out = append(out, probeBinary(ctx, Descriptor{
-		ID:               IDAntigravity,
-		Name:             "Antigravity",
-		Protocol:         "acp",
-		Command:          "agy",
-		SupportsSteer:    false,
-		SupportsApproval: true,
-		SupportsResume:   true,
-	}, []string{"agy"}, "--version"))
+	out = append(out,
+		probeBinary(ctx, Descriptor{ID: IDClaudeCode, Name: "Claude Code", Protocol: "acp", Command: "claude-agent-acp", SupportsApproval: true, SupportsResume: true}, []string{"claude-agent-acp"}, "--version"),
+		Descriptor{ID: IDAntigravity, Name: "Antigravity", Protocol: "acp", Command: "agy acp", StatusReason: "Aura 尚未接入 Antigravity ACP"},
+	)
 
 	return out
 }
@@ -79,14 +64,14 @@ func probeBinary(ctx context.Context, base Descriptor, candidates []string, vers
 	cmd.Stdout = &out
 	cmd.Stderr = &out
 	if err := cmd.Run(); err != nil {
-		base.Available = true
-		base.StatusReason = "已检测到可执行文件 " + resolved
+		base.Available = false
+		base.StatusReason = "无法获取 " + base.Command + " 版本"
 		return base
 	}
 
 	firstLine := strings.TrimSpace(strings.SplitN(out.String(), "\n", 2)[0])
 	base.Available = true
 	base.Version = firstLine
-	base.StatusReason = "已就绪"
+	base.StatusReason = "已检测到 CLI，首次运行时连接引擎"
 	return base
 }
