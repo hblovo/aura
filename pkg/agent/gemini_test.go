@@ -38,6 +38,12 @@ func TestGeminiModelClientComplete(t *testing.T) {
 				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 					t.Errorf("decode request: %v", err)
 				}
+				if p := req.Contents[0].Parts; len(p) != 2 || p[1].InlineData["data"] != "YWJj" || p[1].InlineData["mimeType"] != "image/png" {
+					t.Errorf("expected inline image: %+v", p)
+				}
+				if req.GenerationConfig == nil || req.GenerationConfig.ThinkingConfig.Budget != 4096 {
+					t.Errorf("generationConfig = %+v", req.GenerationConfig)
+				}
 				if req.SystemInstruction == nil || len(req.Contents) == 0 {
 					t.Errorf("unexpected payload: %+v", req)
 				}
@@ -51,9 +57,11 @@ func TestGeminiModelClientComplete(t *testing.T) {
 				t.Fatalf("NewGeminiModelClient: %v", err)
 			}
 			resp, err := client.Complete(context.Background(), ModelRequest{
-				SystemPrompt: "You are Aura.",
+				Images: []defs.InputImage{{MediaType: "image/png", Data: "YWJj"}}, ImageItemID: "photo",
+				ReasoningEffort: defs.ReasoningEffortHigh,
+				SystemPrompt:    "You are Aura.",
 				History: []*defs.Item{
-					{Kind: defs.ItemKindMessage, Message: &defs.Message{Role: defs.RoleUser, Text: "list dir"}},
+					{ID: "photo", Kind: defs.ItemKindMessage, Message: &defs.Message{Role: defs.RoleUser, Text: "list dir"}},
 				},
 				Tools: []ToolDefinition{
 					{Name: "list_dir", Description: "list dir", Parameters: json.RawMessage(`{"type":"object"}`)},

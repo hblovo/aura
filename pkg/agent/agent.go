@@ -10,12 +10,17 @@ import (
 	"sync"
 	"time"
 
+	"github.com/hblovo/aura/pkg/attachment"
 	"github.com/hblovo/aura/pkg/defs"
+	"github.com/hblovo/aura/pkg/extension"
 	"github.com/hblovo/aura/pkg/storage"
 	"github.com/hblovo/aura/pkg/workspace"
 )
 
 const defaultMaxSteps = 16
+
+// DefaultSystemPrompt 是原生模型的默认工作区指令。
+const DefaultSystemPrompt = "You are Aura, a concise and capable coding assistant. Use tools to inspect and modify the workspace when needed."
 
 // ==================== Agent 与 Model 契约 ====================
 
@@ -46,9 +51,13 @@ type StreamingModelClient interface {
 
 // ModelRequest 是发给模型的单次请求。
 type ModelRequest struct {
-	SystemPrompt string
-	History      []*defs.Item
-	Tools        []ToolDefinition
+	ConversationID  defs.ConversationID
+	ImageItemID     defs.ItemID
+	Images          []defs.InputImage
+	SystemPrompt    string
+	ReasoningEffort defs.ReasoningEffort
+	History         []*defs.Item
+	Tools           []ToolDefinition
 }
 
 // ModelResponse 是模型单次调用返回的文本、推理过程与工具调用列表。
@@ -91,18 +100,27 @@ type AgentResult struct {
 
 // agentImpl 保存已校验配置和单次运行的草稿时间线。
 type agentImpl struct {
-	opt        AgentOpt
-	draftItems []*defs.Item
+	opt         AgentOpt
+	draftItems  []*defs.Item
+	catalog     *extension.Catalog
+	memory      workspace.MemoryFiles
+	mcpTools    map[string]mcpTool
+	mcpSessions []mcpSession
 }
 
 // AgentOpt 是创建 Agent 所需的只读配置。
 type AgentOpt struct {
-	ConversationID defs.ConversationID
-	SessionID      defs.SessionID
-	TurnID         defs.TurnID
-	SystemPrompt   string
-	MaxSteps       int
-	InitialHistory []*defs.Item
+	ContextBudgetTokens int
+	CompactOnly         bool
+	SessionStartSource  string
+	Attachments         []defs.Attachment
+	ConversationID      defs.ConversationID
+	SessionID           defs.SessionID
+	TurnID              defs.TurnID
+	SystemPrompt        string
+	ReasoningEffort     defs.ReasoningEffort
+	MaxSteps            int
+	InitialHistory      []*defs.Item
 	// DrainSteer 在每次调用模型前被调用，取出运行期间收到的补充输入并注入时间线。
 	DrainSteer func() []string
 	// ApproveTool 在高危工具调用前向宿主请求确认；返回 false 时拦截该调用。
@@ -115,13 +133,14 @@ type AgentOpt struct {
 // NewAgentOpt 构造最小必填的 Agent 配置。
 func NewAgentOpt(model ModelClient, ws workspace.Workspace, logStorage storage.LogStorage) AgentOpt {
 	return AgentOpt{
-		ConversationID: defs.ConversationID(defs.NewID("conv")),
-		SessionID:      defs.SessionID(defs.NewID("sess")),
-		SystemPrompt:   "You are Aura, a concise and capable coding assistant. Use tools to inspect and modify the workspace when needed.",
-		MaxSteps:       defaultMaxSteps,
-		Model:          model,
-		Workspace:      ws,
-		LogStorage:     logStorage,
+		ConversationID:     defs.ConversationID(defs.NewID("conv")),
+		SessionID:          defs.SessionID(defs.NewID("sess")),
+		SystemPrompt:       DefaultSystemPrompt,
+		MaxSteps:           defaultMaxSteps,
+		SessionStartSource: "startup",
+		Model:              model,
+		Workspace:          ws,
+		LogStorage:         logStorage,
 	}
 }
 
@@ -155,8 +174,29 @@ func (a *agentImpl) Run(ctx context.Context, userPrompt string, events chan<- *A
 	if events != nil {
 		defer close(events)
 	}
+	if a.opt.CompactOnly {
+		err := a.compact(ctx, events, nil)
+		return a.buildResult(0), err
+	}
 	if strings.TrimSpace(userPrompt) == "" {
 		return AgentResult{}, errors.New("user prompt is required")
+	}
+
+	extensionContext, err := a.loadExtensions(ctx)
+	if err != nil {
+		return a.buildResult(0), err
+	}
+	var sessionContext string
+	if a.opt.SessionStartSource != "" {
+		out, err := a.runHooks(ctx, hookInput{Event: "SessionStart", Source: a.opt.SessionStartSource})
+		if err != nil {
+			return a.buildResult(0), err
+		}
+		sessionContext = out.Context
+	}
+	promptContext, err := a.getPromptContext(ctx, userPrompt)
+	if err != nil {
+		return a.buildResult(0), err
 	}
 
 	userItem := &defs.Item{
@@ -164,15 +204,33 @@ func (a *agentImpl) Run(ctx context.Context, userPrompt string, events chan<- *A
 		Kind:      defs.ItemKindMessage,
 		CreatedAt: time.Now().UnixMilli(),
 		Message: &defs.Message{
-			Role: defs.RoleUser,
-			Text: userPrompt,
+			Role:         defs.RoleUser,
+			Text:         userPrompt,
+			InputContext: strings.TrimSpace(sessionContext + "\n" + promptContext),
+			Attachments:  a.opt.Attachments,
 		},
 	}
 	if err := a.recordItem(ctx, userItem, events); err != nil {
 		return AgentResult{}, err
 	}
 
-	tools := builtinToolDefinitions()
+	images, err := attachment.GetImages(a.opt.Workspace.GetRootDirectory(), a.opt.ConversationID, a.opt.Attachments)
+	if err != nil {
+		return a.buildResult(0), err
+	}
+	defer func() {
+		for _, session := range a.mcpSessions {
+			session.client.Close()
+			session.cancel()
+		}
+	}()
+	mcpDefs, err := a.connectServers(ctx, a.catalog.Servers)
+	if err != nil {
+		return a.buildResult(0), err
+	}
+	tools := append(builtinToolDefinitions(), mcpDefs...)
+	toolTokens := getToolTokens(tools)
+	stopHookActive := false
 	steps := 0
 	for steps < a.opt.MaxSteps {
 		if err := ctx.Err(); err != nil {
@@ -183,13 +241,19 @@ func (a *agentImpl) Run(ctx context.Context, userPrompt string, events chan<- *A
 				if strings.TrimSpace(steerText) == "" {
 					continue
 				}
+				steerContext, err := a.getPromptContext(ctx, steerText)
+				if err != nil {
+					return a.buildResult(steps), err
+				}
+
 				steerItem := &defs.Item{
 					ID:        defs.ItemID(defs.NewID("item")),
 					Kind:      defs.ItemKindMessage,
 					CreatedAt: time.Now().UnixMilli(),
 					Message: &defs.Message{
-						Role: defs.RoleUser,
-						Text: steerText,
+						Role:         defs.RoleUser,
+						Text:         steerText,
+						InputContext: steerContext,
 					},
 				}
 				if err := a.recordItem(ctx, steerItem, events); err != nil {
@@ -199,11 +263,27 @@ func (a *agentImpl) Run(ctx context.Context, userPrompt string, events chan<- *A
 		}
 		steps++
 
+		history := a.getExtendedHistory(userItem, extensionContext)
+		budget := getModelInputBudget(history, a.opt.SystemPrompt, a.opt.ContextBudgetTokens, len(images), toolTokens)
+		if budget.Estimated >= budget.Threshold && budget.CanCompact {
+			if err := a.compact(ctx, events, userItem); err != nil {
+				return a.buildResult(steps), err
+			}
+			history = a.getExtendedHistory(userItem, extensionContext)
+			budget = getModelInputBudget(history, a.opt.SystemPrompt, a.opt.ContextBudgetTokens, len(images), toolTokens)
+		}
+		if budget.Estimated > budget.Limit {
+			return a.buildResult(steps), errors.New("本轮输入超过上下文预算，请缩短输入或提高服务的 --context-budget")
+		}
 		msgID := defs.ItemID(defs.NewID("item"))
 		req := ModelRequest{
-			SystemPrompt: a.opt.SystemPrompt,
-			History:      a.draftItems,
-			Tools:        tools,
+			ConversationID:  a.opt.ConversationID,
+			ImageItemID:     userItem.ID,
+			Images:          images,
+			SystemPrompt:    a.opt.SystemPrompt,
+			ReasoningEffort: a.opt.ReasoningEffort,
+			History:         history,
+			Tools:           tools,
 		}
 		var (
 			resp ModelResponse
@@ -252,6 +332,21 @@ func (a *agentImpl) Run(ctx context.Context, userPrompt string, events chan<- *A
 		}
 
 		if len(resp.ToolCalls) == 0 {
+			out, err := a.runHooks(ctx, hookInput{Event: "Stop", LastMessage: resp.Text, StopHookActive: stopHookActive})
+			if err != nil {
+				return a.buildResult(steps), err
+			}
+			if out.Block != "" {
+				if stopHookActive {
+					return a.buildResult(steps), fmt.Errorf("Stop: %s", out.Block)
+				}
+				feedback := &defs.Item{ID: defs.ItemID(defs.NewID("item")), Kind: defs.ItemKindMessage, CreatedAt: time.Now().UnixMilli(), Message: &defs.Message{Role: defs.RoleUser, Text: "Stop Hook: " + out.Block, InputContext: out.Context}}
+				if err := a.recordItem(ctx, feedback, events); err != nil {
+					return a.buildResult(steps), err
+				}
+				stopHookActive = true
+				continue
+			}
 			return a.buildResult(steps), nil
 		}
 
@@ -303,13 +398,18 @@ func (a *agentImpl) recordItem(ctx context.Context, item *defs.Item, events chan
 
 // executeAndRecordTools 并发执行一批工具调用，按先完成先发布的顺序逐条落盘并推送结果（R12）。
 func (a *agentImpl) executeAndRecordTools(ctx context.Context, calls []*defs.ToolCall, events chan<- *AgentEvent) error {
-	resCh := make(chan *defs.ToolResult, len(calls))
+	type execution struct {
+		result *defs.ToolResult
+		err    error
+	}
+	resCh := make(chan execution, len(calls))
 	var wg sync.WaitGroup
 	for _, call := range calls {
 		wg.Add(1)
 		go func(tc *defs.ToolCall) {
 			defer wg.Done()
-			resCh <- a.executeSingleTool(ctx, tc)
+			result, err := a.executeWithHooks(ctx, tc)
+			resCh <- execution{result, err}
 		}(call)
 	}
 	go func() {
@@ -318,7 +418,12 @@ func (a *agentImpl) executeAndRecordTools(ctx context.Context, calls []*defs.Too
 	}()
 
 	var firstRecordErr error
-	for res := range resCh {
+	var hookErr error
+	for done := range resCh {
+		res := done.result
+		if done.err != nil && hookErr == nil {
+			hookErr = done.err
+		}
 		if firstRecordErr != nil {
 			continue
 		}
@@ -332,19 +437,30 @@ func (a *agentImpl) executeAndRecordTools(ctx context.Context, calls []*defs.Too
 			firstRecordErr = err
 		}
 	}
-	return firstRecordErr
+	return errors.Join(firstRecordErr, hookErr)
 }
 
 func (a *agentImpl) executeSingleTool(ctx context.Context, call *defs.ToolCall) *defs.ToolResult {
 	switch call.Name {
 	case "list_dir":
 		var args struct {
-			Path string `json:"path"`
+			Executor string `json:"executor"`
+			Path     string `json:"path"`
 		}
 		if len(call.Arguments) > 0 {
 			if err := json.Unmarshal(call.Arguments, &args); err != nil {
 				return toolError(call, fmt.Sprintf("invalid arguments: %v", err))
 			}
+		}
+		if args.Executor == "memory" {
+			out, err := a.memory.List(args.Path)
+			if err != nil {
+				return toolError(call, err.Error())
+			}
+			return &defs.ToolResult{CallID: call.CallID, Name: call.Name, Output: out}
+		}
+		if args.Executor != "" && args.Executor != "local" {
+			return toolError(call, "unknown executor")
 		}
 		entries, err := a.opt.Workspace.ReadDirectory(ctx, args.Path)
 		if err != nil {
@@ -362,29 +478,53 @@ func (a *agentImpl) executeSingleTool(ctx context.Context, call *defs.ToolCall) 
 
 	case "read_file":
 		var args struct {
-			Path string `json:"path"`
+			Executor string `json:"executor"`
+			Path     string `json:"path"`
 		}
 		if err := json.Unmarshal(call.Arguments, &args); err != nil {
 			return toolError(call, fmt.Sprintf("invalid arguments: %v", err))
 		}
-		content, truncated, err := a.opt.Workspace.ReadFile(ctx, args.Path, 0)
+		var content, rules string
+		var truncated bool
+		var err error
+		switch args.Executor {
+		case "memory":
+			content, truncated, err = a.memory.Read(args.Path, 64<<10)
+		case "", "local":
+			content, truncated, err = a.opt.Workspace.ReadFile(ctx, args.Path, 0)
+			if err == nil {
+				rules, err = workspace.GetFileInstructions(ctx, a.opt.Workspace, args.Path)
+			}
+		default:
+			return toolError(call, "unknown executor")
+		}
 		if err != nil {
 			return toolError(call, err.Error())
 		}
 		if truncated {
 			content += "\n...[truncated]"
 		}
-		return &defs.ToolResult{CallID: call.CallID, Name: call.Name, Output: content}
+		return &defs.ToolResult{CallID: call.CallID, Name: call.Name, Output: content + rules}
 
 	case "write_file":
 		var args struct {
-			Path    string `json:"path"`
-			Content string `json:"content"`
+			Executor string `json:"executor"`
+			Path     string `json:"path"`
+			Content  string `json:"content"`
 		}
 		if err := json.Unmarshal(call.Arguments, &args); err != nil {
 			return toolError(call, fmt.Sprintf("invalid arguments: %v", err))
 		}
-		if err := a.opt.Workspace.WriteFile(ctx, args.Path, []byte(args.Content), 0o644); err != nil {
+		var err error
+		switch args.Executor {
+		case "memory":
+			err = a.memory.Write(args.Path, args.Content)
+		case "", "local":
+			err = a.opt.Workspace.WriteFile(ctx, args.Path, []byte(args.Content), 0o644)
+		default:
+			return toolError(call, "unknown executor")
+		}
+		if err != nil {
 			return toolError(call, err.Error())
 		}
 		return &defs.ToolResult{CallID: call.CallID, Name: call.Name, Output: fmt.Sprintf("wrote %d bytes to %s", len(args.Content), args.Path)}
@@ -430,6 +570,9 @@ func (a *agentImpl) executeSingleTool(ctx context.Context, call *defs.ToolCall) 
 		}
 
 	default:
+		if tool, ok := a.mcpTools[call.Name]; ok {
+			return tool.call(ctx, call)
+		}
 		return toolError(call, fmt.Sprintf("unknown tool %q", call.Name))
 	}
 }
@@ -483,17 +626,17 @@ func builtinToolDefinitions() []ToolDefinition {
 		{
 			Name:        "list_dir",
 			Description: "List files and subdirectories inside the workspace.",
-			Parameters:  json.RawMessage(`{"type":"object","properties":{"path":{"type":"string","description":"Directory path relative to workspace root"}},"additionalProperties":false}`),
+			Parameters:  json.RawMessage(`{"type":"object","properties":{"executor":{"type":"string","enum":["local","memory"],"description":"Default local. For durable memory use user/ or project/ paths; MEMORY.md is loaded each turn."},"path":{"type":"string","description":"Directory path relative to workspace root"}},"additionalProperties":false}`),
 		},
 		{
 			Name:        "read_file",
 			Description: "Read UTF-8 text content from a file in the workspace.",
-			Parameters:  json.RawMessage(`{"type":"object","properties":{"path":{"type":"string","description":"File path relative to workspace root"}},"required":["path"],"additionalProperties":false}`),
+			Parameters:  json.RawMessage(`{"type":"object","properties":{"executor":{"type":"string","enum":["local","memory"],"description":"Default local. For durable memory use user/ or project/ paths; MEMORY.md is loaded each turn."},"path":{"type":"string","description":"File path relative to workspace root"}},"required":["path"],"additionalProperties":false}`),
 		},
 		{
 			Name:        "write_file",
 			Description: "Write complete content to a file inside the workspace root.",
-			Parameters:  json.RawMessage(`{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}`),
+			Parameters:  json.RawMessage(`{"type":"object","properties":{"executor":{"type":"string","enum":["local","memory"],"description":"Default local. For durable memory use user/ or project/ paths; MEMORY.md is loaded each turn."},"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":false}`),
 		},
 		{
 			Name:        "bash",

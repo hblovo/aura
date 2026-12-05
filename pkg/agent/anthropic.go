@@ -68,11 +68,12 @@ func NewAnthropicModelClient(opt AnthropicModelClientOpt) (ModelClient, error) {
 }
 
 type anthropicRequest struct {
-	Model     string             `json:"model"`
-	MaxTokens int                `json:"max_tokens"`
-	System    string             `json:"system,omitempty"`
-	Messages  []anthropicMessage `json:"messages"`
-	Tools     []anthropicTool    `json:"tools,omitempty"`
+	OutputConfig map[string]string  `json:"output_config,omitempty"`
+	Model        string             `json:"model"`
+	MaxTokens    int                `json:"max_tokens"`
+	System       string             `json:"system,omitempty"`
+	Messages     []anthropicMessage `json:"messages"`
+	Tools        []anthropicTool    `json:"tools,omitempty"`
 }
 
 type anthropicMessage struct {
@@ -81,14 +82,15 @@ type anthropicMessage struct {
 }
 
 type anthropicContentBlock struct {
-	Type      string          `json:"type"`
-	Text      string          `json:"text,omitempty"`
-	ID        string          `json:"id,omitempty"`
-	Name      string          `json:"name,omitempty"`
-	Input     json.RawMessage `json:"input,omitempty"`
-	ToolUseID string          `json:"tool_use_id,omitempty"`
-	Content   string          `json:"content,omitempty"`
-	IsError   bool            `json:"is_error,omitempty"`
+	Source    map[string]string `json:"source,omitempty"`
+	Type      string            `json:"type"`
+	Text      string            `json:"text,omitempty"`
+	ID        string            `json:"id,omitempty"`
+	Name      string            `json:"name,omitempty"`
+	Input     json.RawMessage   `json:"input,omitempty"`
+	ToolUseID string            `json:"tool_use_id,omitempty"`
+	Content   string            `json:"content,omitempty"`
+	IsError   bool              `json:"is_error,omitempty"`
 }
 
 type anthropicTool struct {
@@ -123,8 +125,11 @@ func (c *anthropicModelClientImpl) Complete(ctx context.Context, request ModelRe
 		Model:     c.opt.Model,
 		MaxTokens: c.opt.MaxTokens,
 		System:    strings.TrimSpace(request.SystemPrompt),
-		Messages:  buildAnthropicMessages(request.History),
+		Messages:  buildAnthropicMessages(request),
 		Tools:     tools,
+	}
+	if effort := defs.GetModelEffort("anthropic", c.opt.Model, request.ReasoningEffort); effort != "" {
+		payload.OutputConfig = map[string]string{"effort": effort}
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -195,7 +200,7 @@ func (c *anthropicModelClientImpl) Complete(ctx context.Context, request ModelRe
 	return out, nil
 }
 
-func buildAnthropicMessages(history []*defs.Item) []anthropicMessage {
+func buildAnthropicMessages(req ModelRequest) []anthropicMessage {
 	var messages []anthropicMessage
 	appendBlock := func(role string, block anthropicContentBlock) {
 		if len(messages) > 0 && messages[len(messages)-1].Role == role {
@@ -208,20 +213,25 @@ func buildAnthropicMessages(history []*defs.Item) []anthropicMessage {
 		})
 	}
 
-	for _, item := range history {
+	for _, item := range req.History {
 		switch item.Kind {
 		case defs.ItemKindMessage:
 			if item.Message == nil {
 				continue
 			}
-			if item.Message.Role == defs.RoleAssistant && strings.TrimSpace(item.Message.Text) == "" {
+			if item.Message.Role == defs.RoleAssistant && strings.TrimSpace(item.Message.Text) == "" && len(item.Message.Attachments) == 0 {
 				continue
 			}
 			role := "user"
 			if item.Message.Role == defs.RoleAssistant {
 				role = "assistant"
 			}
-			appendBlock(role, anthropicContentBlock{Type: "text", Text: item.Message.Text})
+			appendBlock(role, anthropicContentBlock{Type: "text", Text: item.Message.GetModelText(req.ConversationID)})
+			if item.ID == req.ImageItemID {
+				for _, img := range req.Images {
+					appendBlock(role, anthropicContentBlock{Type: "image", Source: map[string]string{"type": "base64", "media_type": img.MediaType, "data": img.Data}})
+				}
+			}
 		case defs.ItemKindToolCall:
 			if item.ToolCall == nil {
 				continue

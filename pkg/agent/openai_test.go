@@ -69,6 +69,12 @@ func TestOpenAIStreamComplete(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var payload struct {
+					Effort string `json:"reasoning_effort"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || payload.Effort != "max" {
+					t.Errorf("Kimi stream effort = %q, err = %v", payload.Effort, err)
+				}
 				w.Header().Set("Content-Type", "text/event-stream")
 				flusher, _ := w.(http.Flusher)
 				for _, line := range tc.sseLines {
@@ -81,7 +87,7 @@ func TestOpenAIStreamComplete(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			client, err := NewOpenAIModelClient(NewOpenAIModelClientOpt(srv.URL, "test-key", "gpt-test"))
+			client, err := NewOpenAIModelClient(NewOpenAIModelClientOpt(srv.URL, "test-key", "kimi-k3.1-pro"))
 			if err != nil {
 				t.Fatalf("NewOpenAIModelClient: %v", err)
 			}
@@ -89,7 +95,8 @@ func TestOpenAIStreamComplete(t *testing.T) {
 
 			var textDeltas, reasonDeltas []string
 			resp, err := streamer.StreamComplete(context.Background(), ModelRequest{
-				SystemPrompt: "test",
+				SystemPrompt:    "test",
+				ReasoningEffort: defs.ReasoningEffortXHigh,
 			}, func(delta StreamDelta) {
 				if delta.Kind == defs.DeltaKindReasoning {
 					reasonDeltas = append(reasonDeltas, delta.Text)

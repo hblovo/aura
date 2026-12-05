@@ -76,7 +76,7 @@ type openAIMessage struct {
 	ReasoningContent string           `json:"reasoning_content,omitempty"`
 	Reasoning        string           `json:"reasoning,omitempty"`
 	Role             string           `json:"role"`
-	Content          string           `json:"content,omitempty"`
+	Content          any              `json:"content,omitempty"`
 	ToolCallID       string           `json:"tool_call_id,omitempty"`
 	ToolCalls        []openAIToolCall `json:"tool_calls,omitempty"`
 }
@@ -103,7 +103,12 @@ type openAIToolCall struct {
 
 type openAIChatResponse struct {
 	Choices []struct {
-		Message openAIMessage `json:"message"`
+		Message struct {
+			Content          string           `json:"content"`
+			Reasoning        string           `json:"reasoning"`
+			ReasoningContent string           `json:"reasoning_content"`
+			ToolCalls        []openAIToolCall `json:"tool_calls"`
+		} `json:"message"`
 	} `json:"choices"`
 	Error *struct {
 		Message string `json:"message"`
@@ -111,7 +116,7 @@ type openAIChatResponse struct {
 }
 
 func (c *openAIModelClientImpl) Complete(ctx context.Context, request ModelRequest) (ModelResponse, error) {
-	messages := buildOpenAIMessages(request.SystemPrompt, request.History)
+	messages := buildOpenAIMessages(request)
 	tools := make([]openAIToolSpec, 0, len(request.Tools))
 	for _, t := range request.Tools {
 		tools = append(tools, openAIToolSpec{
@@ -129,9 +134,7 @@ func (c *openAIModelClientImpl) Complete(ctx context.Context, request ModelReque
 		Messages: messages,
 		Tools:    tools,
 	}
-	if c.opt.Model == "kimi-k3.1-pro" {
-		payload.ReasoningEffort = "low"
-	}
+	payload.ReasoningEffort = defs.GetModelEffort("openai", c.opt.Model, request.ReasoningEffort)
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return ModelResponse{}, err
@@ -218,7 +221,7 @@ type openAIStreamChunk struct {
 }
 
 func (c *openAIModelClientImpl) StreamComplete(ctx context.Context, request ModelRequest, onDelta func(delta StreamDelta)) (ModelResponse, error) {
-	messages := buildOpenAIMessages(request.SystemPrompt, request.History)
+	messages := buildOpenAIMessages(request)
 	tools := make([]openAIToolSpec, 0, len(request.Tools))
 	for _, t := range request.Tools {
 		tools = append(tools, openAIToolSpec{
@@ -237,9 +240,7 @@ func (c *openAIModelClientImpl) StreamComplete(ctx context.Context, request Mode
 		Messages: messages,
 		Tools:    tools,
 	}
-	if c.opt.Model == "kimi-k3.1-pro" {
-		payload.ReasoningEffort = "low"
-	}
+	payload.ReasoningEffort = defs.GetModelEffort("openai", c.opt.Model, request.ReasoningEffort)
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return ModelResponse{}, err
@@ -407,21 +408,29 @@ func pickReasoning(primary, fallback string) string {
 	return fallback
 }
 
-func buildOpenAIMessages(systemPrompt string, history []*defs.Item) []openAIMessage {
+func buildOpenAIMessages(req ModelRequest) []openAIMessage {
 	var messages []openAIMessage
-	if strings.TrimSpace(systemPrompt) != "" {
-		messages = append(messages, openAIMessage{Role: "system", Content: systemPrompt})
+	if strings.TrimSpace(req.SystemPrompt) != "" {
+		messages = append(messages, openAIMessage{Role: "system", Content: req.SystemPrompt})
 	}
-	for _, item := range history {
+	for _, item := range req.History {
 		switch item.Kind {
 		case defs.ItemKindMessage:
 			if item.Message != nil {
-				if item.Message.Role == defs.RoleAssistant && strings.TrimSpace(item.Message.Text) == "" {
+				if item.Message.Role == defs.RoleAssistant && strings.TrimSpace(item.Message.Text) == "" && len(item.Message.Attachments) == 0 {
 					continue
+				}
+				var content any = item.Message.GetModelText(req.ConversationID)
+				if item.ID == req.ImageItemID && len(req.Images) > 0 {
+					parts := []map[string]any{{"type": "text", "text": content}}
+					for _, img := range req.Images {
+						parts = append(parts, map[string]any{"type": "image_url", "image_url": map[string]string{"url": img.DataURL()}})
+					}
+					content = parts
 				}
 				messages = append(messages, openAIMessage{
 					Role:    string(item.Message.Role),
-					Content: item.Message.Text,
+					Content: content,
 				})
 			}
 		case defs.ItemKindToolCall:

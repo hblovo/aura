@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -60,9 +61,17 @@ func NewGeminiModelClient(opt GeminiModelClientOpt) (ModelClient, error) {
 }
 
 type geminiRequest struct {
-	SystemInstruction *geminiContent  `json:"systemInstruction,omitempty"`
-	Contents          []geminiContent `json:"contents"`
-	Tools             []geminiToolSet `json:"tools,omitempty"`
+	GenerationConfig  *geminiGenerationConfig `json:"generationConfig,omitempty"`
+	SystemInstruction *geminiContent          `json:"systemInstruction,omitempty"`
+	Contents          []geminiContent         `json:"contents"`
+	Tools             []geminiToolSet         `json:"tools,omitempty"`
+}
+
+type geminiGenerationConfig struct {
+	ThinkingConfig struct {
+		Level  string `json:"thinkingLevel,omitempty"`
+		Budget int    `json:"thinkingBudget,omitempty"`
+	} `json:"thinkingConfig"`
 }
 
 type geminiContent struct {
@@ -71,6 +80,7 @@ type geminiContent struct {
 }
 
 type geminiPart struct {
+	InlineData       map[string]string       `json:"inlineData,omitempty"`
 	Text             string                  `json:"text,omitempty"`
 	FunctionCall     *geminiFunctionCall     `json:"functionCall,omitempty"`
 	FunctionResponse *geminiFunctionResponse `json:"functionResponse,omitempty"`
@@ -107,7 +117,15 @@ type geminiResponse struct {
 
 func (c *geminiModelClientImpl) Complete(ctx context.Context, request ModelRequest) (ModelResponse, error) {
 	payload := geminiRequest{
-		Contents: buildGeminiContents(request.History),
+		Contents: buildGeminiContents(request),
+	}
+	if effort := defs.GetModelEffort("gemini", c.opt.Model, request.ReasoningEffort); effort != "" {
+		payload.GenerationConfig = &geminiGenerationConfig{}
+		if budget, err := strconv.Atoi(effort); err == nil {
+			payload.GenerationConfig.ThinkingConfig.Budget = budget
+		} else {
+			payload.GenerationConfig.ThinkingConfig.Level = strings.ToUpper(effort)
+		}
 	}
 	if strings.TrimSpace(request.SystemPrompt) != "" {
 		payload.SystemInstruction = &geminiContent{
@@ -189,7 +207,7 @@ func (c *geminiModelClientImpl) Complete(ctx context.Context, request ModelReque
 	return out, nil
 }
 
-func buildGeminiContents(history []*defs.Item) []geminiContent {
+func buildGeminiContents(req ModelRequest) []geminiContent {
 	var contents []geminiContent
 	appendPart := func(role string, part geminiPart) {
 		if len(contents) > 0 && contents[len(contents)-1].Role == role {
@@ -202,20 +220,25 @@ func buildGeminiContents(history []*defs.Item) []geminiContent {
 		})
 	}
 
-	for _, item := range history {
+	for _, item := range req.History {
 		switch item.Kind {
 		case defs.ItemKindMessage:
 			if item.Message == nil {
 				continue
 			}
-			if item.Message.Role == defs.RoleAssistant && strings.TrimSpace(item.Message.Text) == "" {
+			if item.Message.Role == defs.RoleAssistant && strings.TrimSpace(item.Message.Text) == "" && len(item.Message.Attachments) == 0 {
 				continue
 			}
 			role := "user"
 			if item.Message.Role == defs.RoleAssistant {
 				role = "model"
 			}
-			appendPart(role, geminiPart{Text: item.Message.Text})
+			appendPart(role, geminiPart{Text: item.Message.GetModelText(req.ConversationID)})
+			if item.ID == req.ImageItemID {
+				for _, img := range req.Images {
+					appendPart(role, geminiPart{InlineData: map[string]string{"mimeType": img.MediaType, "data": img.Data}})
+				}
+			}
 		case defs.ItemKindToolCall:
 			if item.ToolCall == nil {
 				continue

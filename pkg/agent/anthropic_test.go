@@ -41,7 +41,13 @@ func TestAnthropicModelClientComplete(t *testing.T) {
 				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 					t.Errorf("decode request: %v", err)
 				}
-				if req.Model != "claude-sonnet-4-5" || len(req.Messages) == 0 {
+				if b := req.Messages[0].Content; len(b) != 2 || b[1].Source["data"] != "YWJj" || b[1].Source["media_type"] != "image/png" {
+					t.Errorf("expected image block: %+v", b)
+				}
+				if req.OutputConfig["effort"] != "max" {
+					t.Errorf("effort = %q", req.OutputConfig["effort"])
+				}
+				if req.Model != "claude-sonnet-4-6" || len(req.Messages) == 0 {
 					t.Errorf("unexpected payload: %+v", req)
 				}
 				w.Header().Set("Content-Type", "application/json")
@@ -49,14 +55,16 @@ func TestAnthropicModelClientComplete(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			client, err := NewAnthropicModelClient(NewAnthropicModelClientOpt(srv.URL, "ant-key", "claude-sonnet-4-5"))
+			client, err := NewAnthropicModelClient(NewAnthropicModelClientOpt(srv.URL, "ant-key", "claude-sonnet-4-6"))
 			if err != nil {
 				t.Fatalf("NewAnthropicModelClient: %v", err)
 			}
 			resp, err := client.Complete(context.Background(), ModelRequest{
-				SystemPrompt: "You are Aura.",
+				Images: []defs.InputImage{{MediaType: "image/png", Data: "YWJj"}}, ImageItemID: "photo",
+				ReasoningEffort: defs.ReasoningEffortMax,
+				SystemPrompt:    "You are Aura.",
 				History: []*defs.Item{
-					{Kind: defs.ItemKindMessage, Message: &defs.Message{Role: defs.RoleUser, Text: "read go.mod"}},
+					{ID: "photo", Kind: defs.ItemKindMessage, Message: &defs.Message{Role: defs.RoleUser, Text: "read go.mod"}},
 				},
 				Tools: []ToolDefinition{
 					{Name: "read_file", Description: "read file", Parameters: json.RawMessage(`{"type":"object"}`)},
