@@ -74,7 +74,7 @@ func TestRuntimeLifecycle(t *testing.T) {
 	}
 	defer sub.Unsubscribe()
 
-	if err := rt.SubmitInput(context.Background(), conv.ID, "hello runtime", session.InputModeNormal); err != nil {
+	if err := rt.SubmitInput(context.Background(), conv.ID, "hello runtime", session.InputModeNormal, ""); err != nil {
 		t.Fatalf("SubmitInput: %v", err)
 	}
 
@@ -124,7 +124,7 @@ func TestRuntimeRestoreAndApproval(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
-	if err := rt1.SubmitInput(context.Background(), conv.ID, "delete temp", session.InputModeNormal); err != nil {
+	if err := rt1.SubmitInput(context.Background(), conv.ID, "delete temp", session.InputModeNormal, ""); err != nil {
 		t.Fatalf("SubmitInput: %v", err)
 	}
 
@@ -226,7 +226,7 @@ func TestRuntimeConcurrentListAndFirstSubmit(t *testing.T) {
 		errCh <- nil
 	}()
 	go func() {
-		errCh <- rt.SubmitInput(context.Background(), conv.ID, "first title message", session.InputModeNormal)
+		errCh <- rt.SubmitInput(context.Background(), conv.ID, "first title message", session.InputModeNormal, "")
 	}()
 
 	for range 2 {
@@ -298,7 +298,7 @@ func TestRuntimeExternalHarnessAndThreadPersist(t *testing.T) {
 	done1 := make(chan error, 1)
 	go func() { done1 <- rt1.Run(ctx1) }()
 
-	conv, err := rt1.CreateConversationWithHarness(context.Background(), "Codex Job", harness.IDCodex)
+	conv, err := rt1.CreateConversationWithHarness(context.Background(), "Codex Job", harness.IDCodex, nil)
 	if err != nil {
 		t.Fatalf("CreateConversationWithHarness: %v", err)
 	}
@@ -306,7 +306,7 @@ func TestRuntimeExternalHarnessAndThreadPersist(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
-	if err := rt1.SubmitInput(context.Background(), conv.ID, "inspect repo", session.InputModeNormal); err != nil {
+	if err := rt1.SubmitInput(context.Background(), conv.ID, "inspect repo", session.InputModeNormal, ""); err != nil {
 		t.Fatalf("SubmitInput: %v", err)
 	}
 
@@ -514,6 +514,108 @@ func TestRuntimeRestoreFailureReclaimsStartedSessions(t *testing.T) {
 			}
 			if _, err := rt.CreateConversation(parentCtx, "after fail"); err == nil || !strings.Contains(err.Error(), tc.wantErrPart) {
 				t.Fatalf("CreateConversation err = %v, want startup error %q", err, tc.wantErrPart)
+			}
+		})
+	}
+}
+
+// TestConversationExecutionSwitch 验证运行中拒绝换引擎，新线程接收当前历史，随后按原线程续聊。
+func TestConversationExecutionSwitch(t *testing.T) {
+	for _, engine := range []harness.ID{harness.IDCodex, harness.IDClaudeCode} {
+		t.Run(string(engine), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			ws, err := workspace.NewLocalWorkspace(workspace.NewLocalWorkspaceOpt(t.TempDir()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			store, err := file.NewFileLogStorage(file.NewFileLogStorageOpt(t.TempDir()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			opt := NewRuntimeOpt(&riskyModel{}, ws, store)
+			opt.HarnessFactories[engine] = func(_, resume string) (harness.ExternalSession, error) {
+				return &fakeExternalHarness{threadID: resume}, nil
+			}
+			start := func() (Runtime, func()) {
+				rt, err := NewRuntime(opt)
+				if err != nil {
+					t.Fatal(err)
+				}
+				life, stop := context.WithCancel(ctx)
+				done := make(chan struct{})
+				go func() { defer close(done); _ = rt.Run(life) }()
+				return rt, func() { stop(); <-done }
+			}
+			rt, stop := start()
+			defer func() { stop() }()
+			c, err := rt.CreateConversation(ctx, "切换验收")
+			if err != nil {
+				t.Fatal(err)
+			}
+			sub, err := rt.Subscribe(ctx, c.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { sub.Unsubscribe() }()
+			wait := func(kind session.EventType) session.SessionEvent {
+				for {
+					select {
+					case e, ok := <-sub.Events:
+						if !ok {
+							t.Fatal("subscription closed")
+						}
+						if e.Type == kind {
+							return e
+						}
+					case <-ctx.Done():
+						t.Fatal(ctx.Err())
+					}
+				}
+			}
+			send := func(text string) {
+				if err := rt.SubmitInput(ctx, c.ID, text, session.InputModeNormal, ""); err != nil {
+					t.Fatal(err)
+				}
+			}
+			send("留给下一轮的标记")
+			ask := wait(session.EventApprovalRequested)
+			if err := rt.SetConversationExecution(ctx, c.ID, engine, nil); err == nil {
+				t.Fatal("accepted switch during approval")
+			}
+			if err := rt.ResolveApproval(ctx, c.ID, ask.Approval.ID, false); err != nil {
+				t.Fatal(err)
+			}
+			wait(session.EventTurnFinished)
+			if err := rt.SetConversationExecution(ctx, c.ID, engine, nil); err != nil {
+				t.Fatal(err)
+			}
+			wait(session.EventExecutionChanged)
+			sub.Unsubscribe()
+			stop()
+			rt, stop = start()
+			sub, err = rt.Subscribe(ctx, c.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, text := range []string{"继续历史", "再次继续"} {
+				send(text)
+				wait(session.EventTurnFinished)
+				snap, err := rt.GetSnapshot(ctx, c.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				reply := snap.Items[len(snap.Items)-1].Message.Text
+				if snap.SessionID != c.RootSessionID || len(snap.Turns) != 2+i || !strings.Contains(reply, text) || strings.Contains(reply, "留给下一轮的标记") != (i == 0) {
+					t.Fatalf("unexpected turn %d: %s", i, reply)
+				}
+			}
+			if err := rt.SetConversationExecution(ctx, c.ID, harness.IDBuiltin, nil); err != nil {
+				t.Fatal(err)
+			}
+			list, err := rt.ListConversations(ctx)
+			if err != nil || len(list) != 1 || list[0].ID != c.ID || list[0].NativeThreadID != "" || list[0].HarnessID != harness.IDBuiltin {
+				t.Fatalf("after switch back: %+v, %v", list, err)
 			}
 		})
 	}

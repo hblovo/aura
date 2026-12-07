@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"net"
@@ -15,6 +16,7 @@ import (
 	"github.com/hblovo/aura/internal/server"
 	"github.com/hblovo/aura/pkg/agent"
 	"github.com/hblovo/aura/pkg/defs"
+	"github.com/hblovo/aura/pkg/extension"
 	"github.com/hblovo/aura/pkg/modelhub"
 	"github.com/hblovo/aura/pkg/runtime"
 	"github.com/hblovo/aura/pkg/storage/file"
@@ -29,6 +31,25 @@ func main() {
 	}
 
 	switch os.Args[1] {
+	case "plugin":
+		if len(os.Args) != 4 || os.Args[2] != "install" {
+			fmt.Fprintln(os.Stderr, "usage: aura plugin install <directory|https-git-url>")
+			os.Exit(1)
+		}
+		dir, err := extension.GetDirectory()
+		if err == nil {
+			var name string
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			name, err = extension.InstallPlugin(ctx, dir, os.Args[3])
+			stop()
+			if err == nil {
+				fmt.Println("Installed plugin", name)
+			}
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 	case "serve":
 		if err := runServe(os.Args[2:]); err != nil {
 			fmt.Fprintf(os.Stderr, "aura serve failed: %v\n", err)
@@ -57,7 +78,8 @@ func main() {
 
 func printUsage() {
 	fmt.Println("Aura — One Agent. Any Device. Anywhere.")
-	fmt.Println("  aura serve [--addr 127.0.0.1:8790] [--token <secret>]   Start runtime server with embedded mobile PWA")
+	fmt.Println("  aura serve [--addr 127.0.0.1:8790] [--token <secret> | --no-local-auth]   Start runtime server with embedded mobile PWA")
+	fmt.Println("  aura plugin install <directory|https-git-url>              Install a native agent plugin")
 	fmt.Println("  aura demo                                               Run a zero-key end-to-end tool loop demo")
 	fmt.Println("  aura run \"<prompt>\"                                     Run once against an OpenAI-compatible API")
 }
@@ -66,10 +88,15 @@ func runServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	addr := fs.String("addr", "127.0.0.1:8790", "listen address")
 	tokenFlag := fs.String("token", "", "access token (auto-generated and saved in .aura/token if empty)")
+	contextBudget := fs.Int("context-budget", agent.DefaultContextBudget, "estimated input token budget for the native agent")
+	localNoAuth := fs.Bool("no-local-auth", false, "allow same-origin access on a loopback IP without a token")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
+	if *contextBudget < 1024 {
+		return errors.New("--context-budget must be at least 1024 tokens")
+	}
 	cwd, err := os.Getwd()
 	if err != nil {
 		return err
@@ -84,12 +111,18 @@ func runServe(args []string) error {
 		return err
 	}
 
-	token, err := loadOrCreateToken(filepath.Join(cwd, ".aura", "token"), *tokenFlag)
-	if err != nil {
-		return err
+	var token string
+	if *localNoAuth && *tokenFlag != "" {
+		return errors.New("--token and --no-local-auth are mutually exclusive")
+	}
+	if !*localNoAuth {
+		token, err = loadOrCreateToken(filepath.Join(cwd, ".aura", "token"), *tokenFlag)
+		if err != nil {
+			return err
+		}
 	}
 
-	model, modeDesc, err := buildModelClient()
+	model, startupID, err := buildModelClient()
 	if err != nil {
 		return err
 	}
@@ -98,20 +131,30 @@ func runServe(args []string) error {
 	if err != nil {
 		return err
 	}
-	hub, err := modelhub.NewModelHub(modelhub.NewModelHubOpt(
+	modeDesc := "demo mode (set AURA_API_KEY to use a live model)"
+	if startupID != "" {
+		modeDesc = "model=" + startupID
+	}
+	hubOpt := modelhub.NewModelHubOpt(
 		filepath.Join(configDir, "Aura", "model_hub.json"),
 		model,
 		modeDesc,
-	))
+	)
+	hubOpt.StartupModelID = startupID
+	hub, err := modelhub.NewModelHub(hubOpt)
 	if err != nil {
 		return err
 	}
 	modeDesc = hub.GetSnapshot().ActiveLabel
-	rt, err := runtime.NewRuntime(runtime.NewRuntimeOpt(hub, ws, store))
+	rtOpt := runtime.NewRuntimeOpt(hub, ws, store)
+	rtOpt.ContextBudgetTokens = *contextBudget
+	rtOpt.ModelHub = hub
+	rt, err := runtime.NewRuntime(rtOpt)
 	if err != nil {
 		return err
 	}
 	srvOpt := server.NewServerOpt(*addr, token, rt)
+	srvOpt.LocalNoAuth = *localNoAuth
 	srvOpt.Workspace = ws
 	srvOpt.ModelHub = hub
 	srv, err := server.NewServer(srvOpt)
@@ -130,7 +173,10 @@ func runServe(args []string) error {
 	srvDone := make(chan error, 1)
 	go func() { srvDone <- srv.Run(runCtx) }()
 
-	localURL := fmt.Sprintf("http://%s/#token=%s", *addr, token)
+	localURL := fmt.Sprintf("http://%s/", *addr)
+	if !*localNoAuth {
+		localURL += "#token=" + token
+	}
 	fmt.Printf("Aura Runtime listening on http://%s (%s)\n", *addr, modeDesc)
 	fmt.Printf("Open PWA: %s\n", localURL)
 	if lanURL := buildLANURL(*addr, token); lanURL != "" {
@@ -216,7 +262,7 @@ func buildLANURL(addr, token string) string {
 func buildModelClient() (agent.ModelClient, string, error) {
 	apiKey := os.Getenv("AURA_API_KEY")
 	if strings.TrimSpace(apiKey) == "" {
-		return &interactiveDemoModel{}, "demo mode (set AURA_API_KEY to use a live model)", nil
+		return &interactiveDemoModel{}, "", nil
 	}
 	baseURL := os.Getenv("AURA_BASE_URL")
 	modelName := os.Getenv("AURA_MODEL")
@@ -227,7 +273,7 @@ func buildModelClient() (agent.ModelClient, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	return client, "model=" + modelName, nil
+	return client, modelName, nil
 }
 
 func runDemo(ctx context.Context) error {
@@ -355,6 +401,13 @@ func (m *demoModel) Complete(_ context.Context, req agent.ModelRequest) (agent.M
 type interactiveDemoModel struct{}
 
 func (m *interactiveDemoModel) Complete(_ context.Context, req agent.ModelRequest) (agent.ModelResponse, error) {
+	if len(req.Tools) == 0 && len(req.History) == 1 && req.History[0].Message != nil {
+		excerpt := []rune(req.History[0].Message.Text)
+		if len(excerpt) > 160 {
+			excerpt = excerpt[:160]
+		}
+		return agent.ModelResponse{Text: "Demo 历史摘录：" + string(excerpt)}, nil
+	}
 	if len(req.History) > 0 && req.History[len(req.History)-1].Kind == defs.ItemKindMessage {
 		return agent.ModelResponse{
 			ToolCalls: []*defs.ToolCall{

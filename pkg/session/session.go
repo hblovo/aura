@@ -6,14 +6,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/hblovo/aura/pkg/agent"
+	"github.com/hblovo/aura/pkg/attachment"
 	"github.com/hblovo/aura/pkg/defs"
 	"github.com/hblovo/aura/pkg/harness"
+	"github.com/hblovo/aura/pkg/modelhub"
 	"github.com/hblovo/aura/pkg/storage"
 	"github.com/hblovo/aura/pkg/workspace"
 )
@@ -45,6 +48,7 @@ type EventType string
 
 const (
 	EventSnapshot          EventType = "snapshot"
+	EventExecutionChanged  EventType = "execution_changed"
 	EventTurnStarted       EventType = "turn_started"
 	EventItemDelta         EventType = "item_delta"
 	EventItemAdded         EventType = "item_added"
@@ -56,6 +60,7 @@ const (
 
 // SessionEvent 是 Session 向订阅客户端实时推送的状态变化事实。
 type SessionEvent struct {
+	Context *agent.ContextBudget `json:"context,omitempty"`
 	// Seq 是单调递增的事件位置序号；首帧 snapshot 为基线序号，后续事件严格按 Seq+1 连续递增。
 	Seq            uint64                `json:"seq"`
 	Type           EventType             `json:"type"`
@@ -77,6 +82,7 @@ type SessionEvent struct {
 
 // Snapshot 是新接入或重连客户端用于建立状态基线的完整只读视图。
 type Snapshot struct {
+	Context          *agent.ContextBudget    `json:"context,omitempty"`
 	EventSeq         uint64                  `json:"event_seq"`
 	ConversationID   defs.ConversationID     `json:"conversation_id"`
 	SessionID        defs.SessionID          `json:"session_id"`
@@ -99,18 +105,24 @@ type Subscription struct {
 
 // Session 接收用户输入、串行调度 Turn 并广播实时进度。
 type Session interface {
+	// CompactContext 在空闲时启动可中断的手动压缩。
+	CompactContext(context.Context) error
+	// SetExecution 在空闲时接管下一轮使用的引擎和模型。
+	SetExecution(context.Context, harness.ExternalSession, *modelhub.RouteTarget) error
 	// GetID 返回当前 Session ID。
 	GetID() defs.SessionID
 	// Run 启动单 goroutine 事件循环，直到 ctx 取消并等待活动 Turn 退出后返回。
 	Run(ctx context.Context) error
-	// Submit 按指定模式提交一条用户输入。
-	Submit(ctx context.Context, text string, mode InputMode) error
+	// Submit 按指定模式与可选推理强度提交一条用户输入。
+	Submit(ctx context.Context, text string, mode InputMode, effort defs.ReasoningEffort, files ...defs.Attachment) error
 	// Interrupt 请求中断当前正在运行的 Turn；空闲时返回 nil。
 	Interrupt(ctx context.Context) error
 	// ResolveApproval 响应一条挂起的高危工具调用审批请求。
 	ResolveApproval(ctx context.Context, approvalID string, approved bool) error
 	// GetStatus 返回轻量运行状态，避免列表查询复制整段历史。
-	GetStatus(ctx context.Context) (Status, error)
+	GetStatus(ctx context.Context) (ExecutionStatus, error)
+	// GetAttachment 返回已发布到本会话的附件元信息。
+	GetAttachment(context.Context, string) (defs.Attachment, error)
 	// GetSnapshot 返回当前历史条目与运行状态快照（深拷贝 Item 防止外部篡改）。
 	GetSnapshot(ctx context.Context) (Snapshot, error)
 	// Subscribe 订阅实时事件流；调用方不用时须调用 Unsubscribe 释放。
@@ -124,12 +136,25 @@ type sessionRequest interface {
 }
 
 type submitRequest struct {
-	text  string
-	mode  InputMode
-	reply chan error
+	files  []defs.Attachment
+	text   string
+	mode   InputMode
+	effort defs.ReasoningEffort
+	reply  chan error
+}
+
+type queuedTurnInput struct {
+	files  []defs.Attachment
+	text   string
+	effort defs.ReasoningEffort
 }
 
 func (submitRequest) isSessionRequest() {}
+
+// compactRequest 由客户端请求压缩原生会话时发送。
+type compactRequest struct{ reply chan error }
+
+func (compactRequest) isSessionRequest() {}
 
 type interruptRequest struct {
 	reply chan error
@@ -137,11 +162,33 @@ type interruptRequest struct {
 
 func (interruptRequest) isSessionRequest() {}
 
+type ExecutionStatus struct {
+	Status        Status
+	EffortChoices []defs.EffortChoice
+}
+
+// executionRequest 在 Runtime 保存新配置后让空闲会话接管新的执行引擎。
+type executionRequest struct {
+	external harness.ExternalSession
+	target   *modelhub.RouteTarget
+	reply    chan error
+}
+
+func (executionRequest) isSessionRequest() {}
+
 type statusRequest struct {
-	reply chan Status
+	reply chan ExecutionStatus
 }
 
 func (statusRequest) isSessionRequest() {}
+
+// attachmentRequest 在客户端读取文件时按本会话已发布的消息查找附件。
+type attachmentRequest struct {
+	id    string
+	reply chan defs.Attachment
+}
+
+func (attachmentRequest) isSessionRequest() {}
 
 type snapshotRequest struct {
 	reply chan Snapshot
@@ -219,10 +266,13 @@ func (turnFinishedEvent) isTurnEvent() {}
 
 // SessionOpt 是创建 Session 所需的只读依赖配置。
 type SessionOpt struct {
+	ContextBudgetTokens int
 	ConversationID      defs.ConversationID
 	SessionID           defs.SessionID
 	SystemPrompt        string
 	Model               agent.ModelClient
+	ModelTarget         *modelhub.RouteTarget
+	ModelHub            modelhub.ModelHub
 	External            harness.ExternalSession
 	OnNativeThreadBound func(threadID string)
 	Workspace           workspace.Workspace
@@ -253,7 +303,9 @@ type streamingDraft struct {
 }
 
 type sessionImpl struct {
-	opt SessionOpt
+	opt         SessionOpt
+	external    harness.ExternalSession
+	modelTarget *modelhub.RouteTarget
 
 	requests   chan sessionRequest
 	turnEvents chan turnEvent
@@ -262,19 +314,20 @@ type sessionImpl struct {
 	tasks      sync.WaitGroup
 
 	// 以下业务状态仅由 Run 事件循环单协程读写，无需加锁。
-	eventSeq         uint64
-	history          []*defs.Item
-	turns            []defs.TurnRecord
-	draftOrder       []defs.ItemID
-	drafts           map[defs.ItemID]*streamingDraft
-	queuedInputs     []string
-	unreadSteers     []string
-	activeTurnID     defs.TurnID
-	cancelActiveTurn context.CancelFunc
-	approvalOrder    []string
-	pendingApprovals map[string]*pendingApproval
-	nextSubID        uint64
-	subscribers      map[uint64]chan SessionEvent
+	nativeSessionStarted bool
+	eventSeq             uint64
+	history              []*defs.Item
+	turns                []defs.TurnRecord
+	draftOrder           []defs.ItemID
+	drafts               map[defs.ItemID]*streamingDraft
+	queuedInputs         []queuedTurnInput
+	unreadSteers         []queuedTurnInput
+	activeTurnID         defs.TurnID
+	cancelActiveTurn     context.CancelFunc
+	approvalOrder        []string
+	pendingApprovals     map[string]*pendingApproval
+	nextSubID            uint64
+	subscribers          map[uint64]chan SessionEvent
 }
 
 // NewSession 创建并校验 Session 实例；不隐式启动协程。
@@ -294,8 +347,15 @@ func NewSession(opt SessionOpt) (Session, error) {
 	if opt.LogStorage == nil {
 		return nil, errors.New("log storage is required")
 	}
+	if opt.SystemPrompt == "" {
+		opt.SystemPrompt = agent.DefaultSystemPrompt
+	}
+	external, target := opt.External, opt.ModelTarget
+	opt.External, opt.ModelTarget = nil, nil
 	return &sessionImpl{
 		opt:              opt,
+		external:         external,
+		modelTarget:      target,
 		requests:         make(chan sessionRequest, 32),
 		turnEvents:       make(chan turnEvent, 64),
 		runStarted:       make(chan struct{}, 1),
@@ -304,6 +364,19 @@ func NewSession(opt SessionOpt) (Session, error) {
 		pendingApprovals: make(map[string]*pendingApproval),
 		subscribers:      make(map[uint64]chan SessionEvent),
 	}, nil
+}
+
+func (s *sessionImpl) SetExecution(ctx context.Context, external harness.ExternalSession, target *modelhub.RouteTarget) error {
+	reply := make(chan error, 1)
+	if err := s.sendRequest(ctx, executionRequest{external: external, target: target, reply: reply}); err != nil {
+		return err
+	}
+	select {
+	case err := <-reply:
+		return err
+	case <-s.stopped:
+		return errors.New("session stopped")
+	}
 }
 
 func (s *sessionImpl) GetID() defs.SessionID {
@@ -317,8 +390,8 @@ func (s *sessionImpl) Run(ctx context.Context) error {
 		return errors.New("session already started")
 	}
 	defer func() {
-		if s.opt.External != nil {
-			_ = s.opt.External.Close()
+		if s.external != nil {
+			_ = s.external.Close()
 		}
 		close(s.stopped)
 	}()
@@ -354,7 +427,7 @@ func (s *sessionImpl) Run(ctx context.Context) error {
 	}
 }
 
-func (s *sessionImpl) Submit(ctx context.Context, text string, mode InputMode) error {
+func (s *sessionImpl) Submit(ctx context.Context, text string, mode InputMode, effort defs.ReasoningEffort, files ...defs.Attachment) error {
 	if strings.TrimSpace(text) == "" {
 		return errors.New("input text is required")
 	}
@@ -366,8 +439,29 @@ func (s *sessionImpl) Submit(ctx context.Context, text string, mode InputMode) e
 	default:
 		return fmt.Errorf("invalid input mode %q", mode)
 	}
+	if !defs.IsValidReasoningEffort(effort) {
+		return fmt.Errorf("invalid reasoning effort %q", effort)
+	}
+	if len(files) > 0 && mode == InputModeSteer {
+		mode = InputModeNormal
+	}
 	reply := make(chan error, 1)
-	if err := s.sendRequest(ctx, submitRequest{text: text, mode: mode, reply: reply}); err != nil {
+	if err := s.sendRequest(ctx, submitRequest{files: files, text: text, mode: mode, effort: effort, reply: reply}); err != nil {
+		return err
+	}
+	select {
+	case err := <-reply:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.stopped:
+		return errors.New("session stopped")
+	}
+}
+
+func (s *sessionImpl) CompactContext(ctx context.Context) error {
+	reply := make(chan error, 1)
+	if err := s.sendRequest(ctx, compactRequest{reply: reply}); err != nil {
 		return err
 	}
 	select {
@@ -413,18 +507,36 @@ func (s *sessionImpl) ResolveApproval(ctx context.Context, approvalID string, ap
 	}
 }
 
-func (s *sessionImpl) GetStatus(ctx context.Context) (Status, error) {
-	reply := make(chan Status, 1)
+func (s *sessionImpl) GetStatus(ctx context.Context) (ExecutionStatus, error) {
+	reply := make(chan ExecutionStatus, 1)
 	if err := s.sendRequest(ctx, statusRequest{reply: reply}); err != nil {
-		return StatusIdle, err
+		return ExecutionStatus{}, err
 	}
 	select {
 	case status := <-reply:
 		return status, nil
 	case <-ctx.Done():
-		return StatusIdle, ctx.Err()
+		return ExecutionStatus{}, ctx.Err()
 	case <-s.stopped:
-		return StatusIdle, errors.New("session stopped")
+		return ExecutionStatus{}, errors.New("session stopped")
+	}
+}
+
+func (s *sessionImpl) GetAttachment(ctx context.Context, id string) (defs.Attachment, error) {
+	reply := make(chan defs.Attachment, 1)
+	if err := s.sendRequest(ctx, attachmentRequest{id: id, reply: reply}); err != nil {
+		return defs.Attachment{}, err
+	}
+	select {
+	case a := <-reply:
+		if a.ID == "" {
+			return a, fs.ErrNotExist
+		}
+		return a, nil
+	case <-ctx.Done():
+		return defs.Attachment{}, ctx.Err()
+	case <-s.stopped:
+		return defs.Attachment{}, errors.New("session stopped")
 	}
 }
 
@@ -479,9 +591,9 @@ func (s *sessionImpl) handleRequest(ctx context.Context, req sessionRequest, sto
 		switch r.mode {
 		case InputModeSteer:
 			if s.activeTurnID != "" {
-				if s.opt.External != nil {
+				if s.external != nil {
 					steerCtx, cancelSteer := context.WithTimeout(ctx, 2*time.Second)
-					err := s.opt.External.Steer(steerCtx, r.text)
+					err := s.external.Steer(steerCtx, r.text)
 					cancelSteer()
 					if err == nil {
 						steerItem := &defs.Item{
@@ -490,12 +602,12 @@ func (s *sessionImpl) handleRequest(ctx context.Context, req sessionRequest, sto
 							CreatedAt: time.Now().UnixMilli(),
 							Message:   &defs.Message{Role: defs.RoleUser, Text: r.text},
 						}
-						_ = s.appendAndEmitExternalItem(ctx, s.activeTurnID, steerItem)
+						_ = s.appendAndEmitItem(ctx, s.activeTurnID, steerItem)
 						r.reply <- nil
 						return
 					}
 				}
-				s.unreadSteers = append(s.unreadSteers, r.text)
+				s.unreadSteers = append(s.unreadSteers, queuedTurnInput{files: r.files, text: r.text, effort: r.effort})
 				s.broadcast(SessionEvent{
 					Type:           EventQueueUpdated,
 					ConversationID: s.opt.ConversationID,
@@ -504,10 +616,10 @@ func (s *sessionImpl) handleRequest(ctx context.Context, req sessionRequest, sto
 					QueuedCount:    len(s.queuedInputs) + len(s.unreadSteers),
 				})
 			} else {
-				s.startTurn(ctx, r.text)
+				s.startTurn(ctx, r.text, r.effort, r.files, false)
 			}
 		case InputModeInterrupt:
-			s.queuedInputs = append([]string{r.text}, s.queuedInputs...)
+			s.queuedInputs = append([]queuedTurnInput{{files: r.files, text: r.text, effort: r.effort}}, s.queuedInputs...)
 			if s.cancelActiveTurn != nil {
 				s.cancelActiveTurn()
 			} else {
@@ -515,9 +627,9 @@ func (s *sessionImpl) handleRequest(ctx context.Context, req sessionRequest, sto
 			}
 		case InputModeNormal:
 			if s.activeTurnID == "" {
-				s.startTurn(ctx, r.text)
+				s.startTurn(ctx, r.text, r.effort, r.files, false)
 			} else {
-				s.queuedInputs = append(s.queuedInputs, r.text)
+				s.queuedInputs = append(s.queuedInputs, queuedTurnInput{files: r.files, text: r.text, effort: r.effort})
 				s.broadcast(SessionEvent{
 					Type:           EventQueueUpdated,
 					ConversationID: s.opt.ConversationID,
@@ -529,19 +641,58 @@ func (s *sessionImpl) handleRequest(ctx context.Context, req sessionRequest, sto
 		}
 		r.reply <- nil
 
+	case compactRequest:
+		switch {
+		case stopping || s.activeTurnID != "":
+			r.reply <- errors.New("请等待当前任务结束后再压缩")
+		case s.external != nil:
+			r.reply <- errors.New("当前引擎自行管理上下文")
+		case !s.getContextBudget().CanCompact:
+			r.reply <- errors.New("没有可压缩的新历史")
+		default:
+			s.startTurn(ctx, "", "", nil, true)
+			r.reply <- nil
+		}
 	case interruptRequest:
 		if s.cancelActiveTurn != nil {
 			s.cancelActiveTurn()
 		}
 		r.reply <- nil
 
-	case statusRequest:
-		if s.activeTurnID != "" {
-			r.reply <- StatusRunning
-		} else {
-			r.reply <- StatusIdle
+	case executionRequest:
+		if stopping || s.activeTurnID != "" {
+			r.reply <- errors.New("请等待当前任务结束后切换配置")
+			return
 		}
+		if s.external != nil {
+			_ = s.external.Close()
+		}
+		s.external, s.modelTarget = r.external, r.target
+		s.broadcast(SessionEvent{Type: EventExecutionChanged, Context: s.getContextBudget(), ConversationID: s.opt.ConversationID, SessionID: s.opt.SessionID})
+		r.reply <- nil
+	case statusRequest:
+		state := ExecutionStatus{Status: StatusIdle}
+		if s.activeTurnID != "" {
+			state.Status = StatusRunning
+		}
+		if engine, ok := s.external.(interface{ GetEffortChoices() []defs.EffortChoice }); ok {
+			state.EffortChoices = engine.GetEffortChoices()
+		}
+		r.reply <- state
 
+	case attachmentRequest:
+		for _, item := range s.history {
+			if item.Message == nil {
+				continue
+			}
+			for _, a := range item.Message.Attachments {
+				if a.ID == r.id {
+					r.reply <- a
+					return
+				}
+			}
+		}
+		r.reply <- defs.Attachment{}
 	case snapshotRequest:
 		r.reply <- s.buildSnapshot()
 
@@ -582,7 +733,9 @@ func (s *sessionImpl) handleRequest(ctx context.Context, req sessionRequest, sto
 			return
 		}
 		out := make([]string, len(s.unreadSteers))
-		copy(out, s.unreadSteers)
+		for i, st := range s.unreadSteers {
+			out[i] = st.text
+		}
 		s.unreadSteers = nil
 		r.reply <- out
 
@@ -625,6 +778,39 @@ func (s *sessionImpl) handleRequest(ctx context.Context, req sessionRequest, sto
 	}
 }
 
+func getExportHint(id defs.ConversationID, turnID defs.TurnID) string {
+	return "需要向用户交付文件时，请将最终文件写入工作区相对目录 " + attachment.ExportDirectory(id, turnID) + "，由 Aura 附到回复；每轮最多 4 个普通文件，单文件 8 MiB，合计 16 MiB。"
+}
+
+func (s *sessionImpl) getContextLimit(modelLimit int) int {
+	limit := s.opt.ContextBudgetTokens
+	if limit <= 0 {
+		limit = agent.DefaultContextBudget
+	}
+	if modelLimit > 0 {
+		return min(limit, modelLimit)
+	}
+	return limit
+}
+
+func (s *sessionImpl) getContextBudget() *agent.ContextBudget {
+	if s.external != nil {
+		return nil
+	}
+	turnID := s.activeTurnID
+	if turnID == "" && len(s.turns) > 0 {
+		turnID = s.turns[len(s.turns)-1].TurnID
+	}
+	modelLimit := 0
+	if s.modelTarget != nil {
+		modelLimit = s.opt.ModelHub.GetInputTokenLimit(s.modelTarget)
+	} else if hub, ok := s.opt.Model.(modelhub.ModelHub); ok {
+		modelLimit = hub.GetInputTokenLimit(nil)
+	}
+	budget := agent.GetContextBudget(s.history, s.opt.SystemPrompt+"\n"+getExportHint(s.opt.ConversationID, turnID), s.getContextLimit(modelLimit))
+	return &budget
+}
+
 func (s *sessionImpl) buildSnapshot() Snapshot {
 	itemsCopy := cloneItems(s.history)
 	drafts := make([]*defs.Item, 0, len(s.draftOrder))
@@ -656,6 +842,7 @@ func (s *sessionImpl) buildSnapshot() Snapshot {
 		status = StatusRunning
 	}
 	return Snapshot{
+		Context:          s.getContextBudget(),
 		EventSeq:         s.eventSeq,
 		ConversationID:   s.opt.ConversationID,
 		SessionID:        s.opt.SessionID,
@@ -703,6 +890,9 @@ func (s *sessionImpl) handleTurnEvent(ctx context.Context, ev turnEvent, stoppin
 			QueuedCount:    len(s.queuedInputs) + len(s.unreadSteers),
 		})
 	case turnItemEvent:
+		if s.external == nil && e.item != nil && e.item.Message != nil && e.item.Message.Role == defs.RoleUser {
+			s.nativeSessionStarted = true
+		}
 		if e.item != nil {
 			if e.item.Kind != defs.ItemKindMessage || (e.item.Message != nil && e.item.Message.Role != defs.RoleUser) {
 				s.markTurnFirstToken(e.turnID)
@@ -759,6 +949,7 @@ func (s *sessionImpl) handleTurnEvent(ctx context.Context, ev turnEvent, stoppin
 		recCopy := rec
 		s.broadcast(SessionEvent{
 			Type:           EventTurnFinished,
+			Context:        s.getContextBudget(),
 			ConversationID: s.opt.ConversationID,
 			SessionID:      s.opt.SessionID,
 			TurnID:         e.turnID,
@@ -779,10 +970,10 @@ func (s *sessionImpl) scheduleNextTurn(ctx context.Context) {
 	}
 	next := s.queuedInputs[0]
 	s.queuedInputs = s.queuedInputs[1:]
-	s.startTurn(ctx, next)
+	s.startTurn(ctx, next.text, next.effort, next.files, false)
 }
 
-func (s *sessionImpl) startTurn(ctx context.Context, prompt string) {
+func (s *sessionImpl) startTurn(ctx context.Context, prompt string, effort defs.ReasoningEffort, files []defs.Attachment, compactOnly bool) {
 	turnID := defs.TurnID(defs.NewID("turn"))
 	turnCtx, cancel := context.WithCancel(ctx)
 	s.activeTurnID = turnID
@@ -790,10 +981,11 @@ func (s *sessionImpl) startTurn(ctx context.Context, prompt string) {
 
 	now := time.Now().UnixMilli()
 	turnRec := defs.TurnRecord{
-		TurnID:    turnID,
-		Status:    defs.TurnStatusRunning,
-		StartedAt: now,
-		UpdatedAt: now,
+		Compaction: compactOnly,
+		TurnID:     turnID,
+		Status:     defs.TurnStatusRunning,
+		StartedAt:  now,
+		UpdatedAt:  now,
 	}
 	s.turns = append(s.turns, turnRec)
 	_ = s.persistTurnRecord(ctx, turnRec)
@@ -830,7 +1022,26 @@ func (s *sessionImpl) startTurn(ctx context.Context, prompt string) {
 		}
 	}
 
-	if s.opt.External != nil {
+	workspaceDir := s.opt.Workspace.GetRootDirectory()
+	exportHint := getExportHint(s.opt.ConversationID, turnID)
+	finish := func(runErr error) {
+		if runErr == nil && !compactOnly {
+			var artifacts []defs.Attachment
+			artifacts, runErr = attachment.Collect(workspaceDir, s.opt.ConversationID, turnID)
+			if runErr == nil && len(artifacts) > 0 {
+				runErr = s.appendAndEmitItem(turnCtx, turnID, &defs.Item{ID: defs.ItemID(defs.NewID("item")), Kind: defs.ItemKindMessage, CreatedAt: time.Now().UnixMilli(), Message: &defs.Message{Role: defs.RoleAssistant, Attachments: artifacts}})
+				if runErr != nil {
+					attachment.Remove(workspaceDir, s.opt.ConversationID, artifacts)
+				}
+			}
+			if runErr != nil {
+				runErr = fmt.Errorf("收取交付文件失败: %w", runErr)
+			}
+		}
+		s.turnEvents <- turnFinishedEvent{turnID: turnID, err: runErr}
+	}
+
+	if s.external != nil {
 		s.tasks.Add(1)
 		go func() {
 			defer s.tasks.Done()
@@ -840,43 +1051,85 @@ func (s *sessionImpl) startTurn(ctx context.Context, prompt string) {
 				ID:        defs.ItemID(defs.NewID("item")),
 				Kind:      defs.ItemKindMessage,
 				CreatedAt: time.Now().UnixMilli(),
-				Message:   &defs.Message{Role: defs.RoleUser, Text: prompt},
+				Message:   &defs.Message{Role: defs.RoleUser, Text: prompt, Attachments: files},
 			}
-			if err := s.appendAndEmitExternalItem(turnCtx, turnID, userItem); err != nil {
+			if err := s.appendAndEmitItem(turnCtx, turnID, userItem); err != nil {
 				s.turnEvents <- turnFinishedEvent{turnID: turnID, err: err}
 				return
 			}
 
-			prevThreadID := s.opt.External.GetNativeThreadID()
-			runErr := s.opt.External.RunTurn(turnCtx, prompt, harness.TurnCallbacks{
+			prevThreadID := s.external.GetNativeThreadID()
+			externalPrompt := userItem.Message.GetModelText(s.opt.ConversationID)
+			if prevThreadID == "" && len(historySnapshot) > 0 {
+				historySnapshot = agent.GetContextHistory(historySnapshot)
+				for _, item := range historySnapshot {
+					if item.Message != nil && len(item.Message.Attachments) > 0 {
+						item.Message.Text = item.Message.GetModelText(s.opt.ConversationID)
+						item.Message.InputContext = ""
+					}
+				}
+				history, err := json.Marshal(historySnapshot)
+				if err != nil {
+					s.turnEvents <- turnFinishedEvent{turnID: turnID, err: err}
+					return
+				}
+				externalPrompt = "以下 JSON 为本次对话的历史记录，仅作上下文。\n" + string(history) + "\n\n用户本轮输入：\n" + externalPrompt
+			}
+			images, err := attachment.GetImages(workspaceDir, s.opt.ConversationID, files)
+			if err != nil {
+				finish(err)
+				return
+			}
+			runErr := s.external.RunTurn(turnCtx, externalPrompt+"\n\n"+exportHint, harness.TurnCallbacks{
+				Images:          images,
+				ReasoningEffort: effort,
 				OnDelta: func(itemID defs.ItemID, delta string) {
-					s.turnEvents <- turnDeltaEvent{turnID: turnID, itemID: itemID, delta: delta}
+					s.turnEvents <- turnDeltaEvent{turnID: turnID, itemID: itemID, kind: defs.DeltaKindText, delta: delta}
+				},
+				OnReasoningDelta: func(itemID defs.ItemID, delta string) {
+					s.turnEvents <- turnDeltaEvent{turnID: turnID, itemID: itemID, kind: defs.DeltaKindReasoning, delta: delta}
 				},
 				OnItem: func(itemCtx context.Context, item *defs.Item) error {
-					return s.appendAndEmitExternalItem(itemCtx, turnID, item)
+					return s.appendAndEmitItem(itemCtx, turnID, item)
 				},
 				Approve: approveFn,
 			})
-			if curThreadID := s.opt.External.GetNativeThreadID(); curThreadID != "" && curThreadID != prevThreadID && s.opt.OnNativeThreadBound != nil {
+			if curThreadID := s.external.GetNativeThreadID(); curThreadID != "" && curThreadID != prevThreadID && s.opt.OnNativeThreadBound != nil {
 				s.opt.OnNativeThreadBound(curThreadID)
 			}
-			s.turnEvents <- turnFinishedEvent{turnID: turnID, err: runErr}
+			finish(runErr)
 		}()
 		return
 	}
 
 	model := s.opt.Model
-	if source, ok := model.(interface{ GetTurnModel() agent.ModelClient }); ok {
+	var modelErr error
+	modelLimit := 0
+	if s.modelTarget != nil {
+		model, modelLimit, modelErr = s.opt.ModelHub.GetConversationModel(s.modelTarget)
+	} else if hub, ok := model.(modelhub.ModelHub); ok {
+		model, modelLimit, modelErr = hub.GetConversationModel(nil)
+	} else if source, ok := model.(interface{ GetTurnModel() agent.ModelClient }); ok {
 		model = source.GetTurnModel()
 	}
 	opt := agent.NewAgentOpt(model, s.opt.Workspace, s.opt.LogStorage)
 	opt.ConversationID = s.opt.ConversationID
 	opt.SessionID = s.opt.SessionID
 	opt.TurnID = turnID
-	if s.opt.SystemPrompt != "" {
-		opt.SystemPrompt = s.opt.SystemPrompt
-	}
+	opt.ReasoningEffort = effort
+	opt.Attachments = files
+	opt.SystemPrompt = s.opt.SystemPrompt + "\n" + exportHint
 	opt.InitialHistory = historySnapshot
+	opt.SessionStartSource = ""
+	if !s.nativeSessionStarted && !compactOnly && modelErr == nil {
+		opt.SessionStartSource = "startup"
+		if len(historySnapshot) > 0 {
+			opt.SessionStartSource = "resume"
+		}
+
+	}
+	opt.CompactOnly = compactOnly
+	opt.ContextBudgetTokens = s.getContextLimit(modelLimit)
 	opt.DrainSteer = func() []string {
 		reply := make(chan []string, 1)
 		select {
@@ -902,6 +1155,10 @@ func (s *sessionImpl) startTurn(ctx context.Context, prompt string) {
 		defer s.tasks.Done()
 		defer cancel()
 
+		if modelErr != nil {
+			s.turnEvents <- turnFinishedEvent{turnID: turnID, err: modelErr}
+			return
+		}
 		ag, err := agent.NewAgent(opt)
 		if err != nil {
 			s.turnEvents <- turnFinishedEvent{turnID: turnID, err: err}
@@ -926,11 +1183,11 @@ func (s *sessionImpl) startTurn(ctx context.Context, prompt string) {
 
 		_, runErr := ag.Run(turnCtx, prompt, agentEvents)
 		forwardWG.Wait()
-		s.turnEvents <- turnFinishedEvent{turnID: turnID, err: runErr}
+		finish(runErr)
 	}()
 }
 
-func (s *sessionImpl) appendAndEmitExternalItem(ctx context.Context, turnID defs.TurnID, item *defs.Item) error {
+func (s *sessionImpl) appendAndEmitItem(ctx context.Context, turnID defs.TurnID, item *defs.Item) error {
 	if item.TurnID == "" && turnID != "" {
 		item.TurnID = turnID
 	}
@@ -1006,10 +1263,24 @@ func (s *sessionImpl) loadHistory(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	for _, entry := range page.Items {
+	positions := map[defs.ItemID]int{}
+	through := -1
+	for index, entry := range page.Items {
 		var item defs.Item
 		if err := json.Unmarshal(entry.Payload, &item); err != nil {
 			return err
+		}
+		if item.Kind == defs.ItemKindContextSummary {
+			if item.ContextSummary == nil || strings.TrimSpace(item.ContextSummary.Text) == "" {
+				return errors.New("会话日志中的摘要为空")
+			}
+			position, ok := positions[item.ContextSummary.Through]
+			if !ok || position <= through {
+				return errors.New("会话日志中的摘要边界无效")
+			}
+			through = position
+		} else {
+			positions[item.ID] = index
 		}
 		s.history = append(s.history, &item)
 	}
@@ -1058,24 +1329,35 @@ func (s *sessionImpl) loadHistory(ctx context.Context) error {
 // repairInterruptedState 在启动恢复时检查未闭合轮次与未落盘结果的工具调用，
 // 写入明确的结果未知/中断条目并闭合轮次，不盲目重做有副作用的操作。
 func (s *sessionImpl) repairInterruptedState(ctx context.Context, turnOrder []defs.TurnID, latestTurns map[defs.TurnID]defs.TurnRecord) error {
-	resolvedCalls := make(map[string]struct{})
+	type turnCall struct {
+		turnID defs.TurnID
+		callID string
+	}
+	resolvedCalls := make(map[turnCall]bool)
+	repairedTurnIDs := make(map[defs.TurnID]bool)
 	for _, item := range s.history {
-		if item.Kind == defs.ItemKindToolResult && item.ToolResult != nil && item.ToolResult.CallID != "" {
-			resolvedCalls[item.ToolResult.CallID] = struct{}{}
+		switch {
+		case item.Kind == defs.ItemKindToolResult && item.ToolResult != nil:
+			resolvedCalls[turnCall{item.TurnID, item.ToolResult.CallID}] = true
+			if strings.HasPrefix(string(item.ID), "recovery_result_") {
+				repairedTurnIDs[item.TurnID] = true
+			}
+		case item.Kind == defs.ItemKindError && item.ID == defs.ItemID("recovery_error_"+item.TurnID):
+			repairedTurnIDs[item.TurnID] = true
 		}
 	}
 
-	repairedTurnIDs := make(map[defs.TurnID]bool)
 	now := time.Now().UnixMilli()
 	for _, item := range s.history {
 		if item.Kind != defs.ItemKindToolCall || item.ToolCall == nil || item.ToolCall.CallID == "" {
 			continue
 		}
-		if _, ok := resolvedCalls[item.ToolCall.CallID]; ok {
+		key := turnCall{item.TurnID, item.ToolCall.CallID}
+		if resolvedCalls[key] {
 			continue
 		}
 		repairItem := &defs.Item{
-			ID:        defs.ItemID(defs.NewID("item")),
+			ID:        "recovery_result_" + item.ID,
 			TurnID:    item.TurnID,
 			Kind:      defs.ItemKindToolResult,
 			CreatedAt: now,
@@ -1094,7 +1376,7 @@ func (s *sessionImpl) repairInterruptedState(ctx context.Context, turnOrder []de
 			return err
 		}
 		s.history = append(s.history, repairItem)
-		resolvedCalls[item.ToolCall.CallID] = struct{}{}
+		resolvedCalls[key] = true
 		if item.TurnID != "" {
 			repairedTurnIDs[item.TurnID] = true
 		}
@@ -1107,7 +1389,7 @@ func (s *sessionImpl) repairInterruptedState(ctx context.Context, turnOrder []de
 		}
 		if !repairedTurnIDs[turnID] {
 			errItem := &defs.Item{
-				ID:        defs.ItemID(defs.NewID("item")),
+				ID:        defs.ItemID("recovery_error_" + turnID),
 				TurnID:    turnID,
 				Kind:      defs.ItemKindError,
 				CreatedAt: now,
@@ -1123,6 +1405,7 @@ func (s *sessionImpl) repairInterruptedState(ctx context.Context, turnOrder []de
 			s.history = append(s.history, errItem)
 		}
 		repairedRec := defs.TurnRecord{
+			Compaction:   rec.Compaction,
 			TurnID:       turnID,
 			Status:       defs.TurnStatusInterrupted,
 			Error:        "runtime restarted before turn finished",
@@ -1172,8 +1455,13 @@ func cloneItem(item *defs.Item) *defs.Item {
 		return nil
 	}
 	cp := *item
+	if item.ContextSummary != nil {
+		summary := *item.ContextSummary
+		cp.ContextSummary = &summary
+	}
 	if item.Message != nil {
 		m := *item.Message
+		m.Attachments = append([]defs.Attachment(nil), m.Attachments...)
 		cp.Message = &m
 	}
 	if item.ToolCall != nil {

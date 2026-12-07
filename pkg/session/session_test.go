@@ -91,12 +91,12 @@ func TestSessionSteerAndQueue(t *testing.T) {
 	}
 	defer sub.Unsubscribe()
 
-	if err := sess.Submit(context.Background(), "start task", InputModeNormal); err != nil {
+	if err := sess.Submit(context.Background(), "start task", InputModeNormal, ""); err != nil {
 		t.Fatalf("Submit normal: %v", err)
 	}
 
 	<-model.firstStepCh
-	if err := sess.Submit(context.Background(), "please change direction", InputModeSteer); err != nil {
+	if err := sess.Submit(context.Background(), "please change direction", InputModeSteer, ""); err != nil {
 		t.Fatalf("Submit steer: %v", err)
 	}
 	close(model.releaseCh)
@@ -185,15 +185,15 @@ func TestSessionLastMomentSteerRollover(t *testing.T) {
 	}
 	defer sub.Unsubscribe()
 
-	if err := sess.Submit(context.Background(), "bad mode check", InputMode("unknown")); err == nil {
+	if err := sess.Submit(context.Background(), "bad mode check", InputMode("unknown"), ""); err == nil {
 		t.Fatalf("expected invalid input mode error")
 	}
 
-	if err := sess.Submit(context.Background(), "initial task", InputModeNormal); err != nil {
+	if err := sess.Submit(context.Background(), "initial task", InputModeNormal, ""); err != nil {
 		t.Fatalf("Submit normal: %v", err)
 	}
 	<-model.startedCh
-	if err := sess.Submit(context.Background(), "last moment steer", InputModeSteer); err != nil {
+	if err := sess.Submit(context.Background(), "last moment steer", InputModeSteer, ""); err != nil {
 		t.Fatalf("Submit steer: %v", err)
 	}
 	close(model.releaseCh)
@@ -376,7 +376,7 @@ func TestSlowSubscriptionRecoversQueuedInputs(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer slow.Unsubscribe()
-			if err := sess.Submit(ctx, "start", InputModeNormal); err != nil {
+			if err := sess.Submit(ctx, "start", InputModeNormal, ""); err != nil {
 				t.Fatal(err)
 			}
 			select {
@@ -385,7 +385,7 @@ func TestSlowSubscriptionRecoversQueuedInputs(t *testing.T) {
 				t.Fatal(ctx.Err())
 			}
 			for range 200 {
-				if err := sess.Submit(ctx, "follow up", tc.mode); err != nil {
+				if err := sess.Submit(ctx, "follow up", tc.mode, ""); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -408,7 +408,7 @@ func TestSlowSubscriptionRecoversQueuedInputs(t *testing.T) {
 			if fresh.Snapshot.QueuedCount != 200 || fresh.Snapshot.Status != StatusRunning {
 				t.Fatalf("reconnected queue = %d, status = %s", fresh.Snapshot.QueuedCount, fresh.Snapshot.Status)
 			}
-			if err := sess.Submit(ctx, "next", tc.mode); err != nil {
+			if err := sess.Submit(ctx, "next", tc.mode, ""); err != nil {
 				t.Fatal(err)
 			}
 			select {
@@ -436,6 +436,19 @@ func (m *staticReplyModel) Complete(_ context.Context, req agent.ModelRequest) (
 	return agent.ModelResponse{Text: m.reply}, nil
 }
 
+// unavailableTurnLog 模拟恢复条目已写入、轮次终态暂时无法落盘。
+type unavailableTurnLog struct {
+	storage.LogStorage
+	streamID storage.StreamID
+}
+
+func (s unavailableTurnLog) Append(ctx context.Context, path storage.StreamPath, streamID storage.StreamID, payloads ...json.RawMessage) ([]storage.LogEntryInfo, error) {
+	if streamID == s.streamID {
+		return nil, os.ErrPermission
+	}
+	return s.LogStorage.Append(ctx, path, streamID, payloads...)
+}
+
 func TestSessionRestartRepairsInterruptedTurnAndUnresolvedToolCall(t *testing.T) {
 	const (
 		convID = defs.ConversationID("conv_recover")
@@ -450,8 +463,16 @@ func TestSessionRestartRepairsInterruptedTurnAndUnresolvedToolCall(t *testing.T)
 		verifyRepaired func(t *testing.T, items []*defs.Item)
 	}{
 		{
-			name: "unresolved tool call gets explicit unknown-outcome tool result",
+			name: "unresolved tool call gets its own result when turns reuse a call id",
 			seedItems: []*defs.Item{
+				{
+					ID: "item_old_call", TurnID: "turn_old", Kind: defs.ItemKindToolCall,
+					ToolCall: &defs.ToolCall{CallID: "call_crash_1", Name: "list_dir", Arguments: json.RawMessage(`{}`)},
+				},
+				{
+					ID: "item_old_result", TurnID: "turn_old", Kind: defs.ItemKindToolResult,
+					ToolResult: &defs.ToolResult{CallID: "call_crash_1", Name: "list_dir", Output: "ok"},
+				},
 				{
 					ID:        "item_u1",
 					TurnID:    turnID,
@@ -467,7 +488,7 @@ func TestSessionRestartRepairsInterruptedTurnAndUnresolvedToolCall(t *testing.T)
 					ToolCall:  &defs.ToolCall{CallID: "call_crash_1", Name: "bash", Arguments: json.RawMessage(`{"command":"rm -rf tmp"}`)},
 				},
 			},
-			wantTotalItems: 3,
+			wantTotalItems: 5,
 			verifyRepaired: func(t *testing.T, items []*defs.Item) {
 				t.Helper()
 				last := items[len(items)-1]
@@ -544,6 +565,16 @@ func TestSessionRestartRepairsInterruptedTurnAndUnresolvedToolCall(t *testing.T)
 				}
 			}
 
+			// 模拟恢复中途再次退出，下一次启动应复用已写入的修复条目。
+			blocked := unavailableTurnLog{LogStorage: store, streamID: storage.StreamID(string(sessID) + "_turns")}
+			sess, err := NewSession(NewSessionOpt(convID, sessID, &staticReplyModel{}, ws, blocked))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := sess.Run(ctx); !errors.Is(err, os.ErrPermission) {
+				t.Fatalf("repair with unavailable turn log: got %v", err)
+			}
+
 			// 首次重启恢复。
 			runAndSnapshot := func(model agent.ModelClient, followUp bool) Snapshot {
 				runCtx, runCancel := context.WithCancel(ctx)
@@ -573,7 +604,7 @@ func TestSessionRestartRepairsInterruptedTurnAndUnresolvedToolCall(t *testing.T)
 				}
 				defer sub.Unsubscribe()
 
-				if err := sess.Submit(ctx, "continue after crash", InputModeNormal); err != nil {
+				if err := sess.Submit(ctx, "continue after crash", InputModeNormal, ""); err != nil {
 					t.Fatalf("Submit: %v", err)
 				}
 				for {
@@ -600,6 +631,9 @@ func TestSessionRestartRepairsInterruptedTurnAndUnresolvedToolCall(t *testing.T)
 				t.Fatalf("first restart items = %d, want %d", len(firstSnap.Items), tc.wantTotalItems)
 			}
 			tc.verifyRepaired(t, firstSnap.Items)
+			if len(firstSnap.Turns) != 1 || firstSnap.Turns[0].Status != defs.TurnStatusInterrupted {
+				t.Fatalf("recovered turns = %+v", firstSnap.Turns)
+			}
 
 			// 二次重启必须幂等，不得重复写入修复条目。
 			secondSnap := runAndSnapshot(&staticReplyModel{reply: "ok"}, false)

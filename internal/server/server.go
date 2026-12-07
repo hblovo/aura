@@ -2,6 +2,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"embed"
@@ -9,11 +10,16 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"mime"
+	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"strings"
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/hblovo/aura/pkg/attachment"
 	"github.com/hblovo/aura/pkg/defs"
 	"github.com/hblovo/aura/pkg/harness"
 	"github.com/hblovo/aura/pkg/modelhub"
@@ -35,11 +41,12 @@ type Server interface {
 
 // ServerOpt 是服务端启动所需的只读配置。
 type ServerOpt struct {
-	Addr      string
-	Token     string
-	Runtime   runtime.Runtime
-	Workspace workspace.Workspace
-	ModelHub  modelhub.ModelHub
+	Addr        string
+	LocalNoAuth bool
+	Token       string
+	Runtime     runtime.Runtime
+	Workspace   workspace.Workspace
+	ModelHub    modelhub.ModelHub
 }
 
 // NewServerOpt 构造服务端配置。
@@ -64,7 +71,13 @@ func NewServer(opt ServerOpt) (Server, error) {
 	if strings.TrimSpace(opt.Addr) == "" {
 		opt.Addr = "127.0.0.1:8790"
 	}
-	if strings.TrimSpace(opt.Token) == "" {
+	if opt.LocalNoAuth {
+		host, _, err := net.SplitHostPort(opt.Addr)
+		ip, parseErr := netip.ParseAddr(host)
+		if err != nil || parseErr != nil || !ip.Unmap().IsLoopback() {
+			return nil, errors.New("local access without a token requires a loopback IP listener")
+		}
+	} else if strings.TrimSpace(opt.Token) == "" {
 		return nil, errors.New("access token is required")
 	}
 
@@ -114,12 +127,21 @@ func (s *serverImpl) buildRouter() http.Handler {
 		mux.HandleFunc("POST /api/v1/models/discover", s.withAuth(s.handleDiscoverModels))
 		mux.HandleFunc("POST /api/v1/models/test", s.withAuth(s.handleTestProvider))
 	}
+	mux.HandleFunc("GET /api/v1/models/efforts", s.withAuth(func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		writeJSON(w, http.StatusOK, defs.GetEffortChoices(query.Get("protocol"), query.Get("model")))
+	}))
 	mux.HandleFunc("GET /api/v1/health", s.handleHealth)
 	mux.HandleFunc("GET /api/v1/harnesses", s.withAuth(s.handleListHarnesses))
 	mux.HandleFunc("GET /api/v1/conversations", s.withAuth(s.handleListConversations))
 	mux.HandleFunc("POST /api/v1/conversations", s.withAuth(s.handleCreateConversation))
 	mux.HandleFunc("GET /api/v1/conversations/{id}", s.withAuth(s.handleGetConversation))
+	mux.HandleFunc("PUT /api/v1/conversations/{id}/execution", s.withAuth(s.handleSetConversationExecution))
+	mux.HandleFunc("PATCH /api/v1/conversations/{id}", s.withAuth(s.handleUpdateConversation))
+	mux.HandleFunc("POST /api/v1/conversations/{id}/compact", s.withAuth(s.handleCompactContext))
+	mux.HandleFunc("POST /api/v1/conversations/{id}/branches", s.withAuth(s.handleForkConversation))
 	mux.HandleFunc("DELETE /api/v1/conversations/{id}", s.withAuth(s.handleDeleteConversation))
+	mux.HandleFunc("GET /api/v1/conversations/{id}/attachments/{file}", s.withAuth(s.handleAttachment))
 	mux.HandleFunc("POST /api/v1/conversations/{id}/messages", s.withAuth(s.handleSubmitMessage))
 	mux.HandleFunc("POST /api/v1/conversations/{id}/interrupt", s.withAuth(s.handleInterrupt))
 	mux.HandleFunc("POST /api/v1/conversations/{id}/approvals/{approval_id}", s.withAuth(s.handleResolveApproval))
@@ -147,6 +169,19 @@ func (s *serverImpl) withAuth(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func (s *serverImpl) isAuthorized(r *http.Request) bool {
+	if s.opt.LocalNoAuth {
+		host := (&url.URL{Host: r.Host}).Hostname()
+		ip, _ := netip.ParseAddr(host)
+		if !isLoopbackRequest(r) || !(host == "localhost" || ip.Unmap().IsLoopback()) ||
+			r.Header.Get("Sec-Fetch-Site") == "cross-site" || r.Header.Get("Forwarded") != "" ||
+			r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("X-Forwarded-Host") != "" {
+			return false
+		}
+		if origin := r.Header.Get("Origin"); origin != "" {
+			return origin == "http://"+r.Host
+		}
+		return true
+	}
 	auth := r.Header.Get("Authorization")
 	candidate := ""
 	if strings.HasPrefix(auth, "Bearer ") {
@@ -176,19 +211,36 @@ func (s *serverImpl) handleListConversations(w http.ResponseWriter, r *http.Requ
 
 func (s *serverImpl) handleCreateConversation(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Title     string     `json:"title"`
-		HarnessID harness.ID `json:"harness_id"`
+		Title       string                `json:"title"`
+		HarnessID   harness.ID            `json:"harness_id"`
+		ModelTarget *modelhub.RouteTarget `json:"model_target"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 		return
 	}
-	conv, err := s.opt.Runtime.CreateConversationWithHarness(r.Context(), body.Title, body.HarnessID)
+	conv, err := s.opt.Runtime.CreateConversationWithHarness(r.Context(), body.Title, body.HarnessID, body.ModelTarget)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusCreated, conv)
+}
+
+func (s *serverImpl) handleSetConversationExecution(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		HarnessID   harness.ID            `json:"harness_id"`
+		ModelTarget *modelhub.RouteTarget `json:"model_target"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&body); err != nil || body.HarnessID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请选择执行引擎"})
+		return
+	}
+	if err := s.opt.Runtime.SetConversationExecution(r.Context(), defs.ConversationID(r.PathValue("id")), body.HarnessID, body.ModelTarget); err != nil {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *serverImpl) handleGetConversation(w http.ResponseWriter, r *http.Request) {
@@ -204,18 +256,72 @@ func (s *serverImpl) handleGetConversation(w http.ResponseWriter, r *http.Reques
 func (s *serverImpl) handleSubmitMessage(w http.ResponseWriter, r *http.Request) {
 	id := defs.ConversationID(r.PathValue("id"))
 	var body struct {
-		Text string            `json:"text"`
-		Mode session.InputMode `json:"mode"`
+		Text            string               `json:"text"`
+		Mode            session.InputMode    `json:"mode"`
+		ReasoningEffort defs.ReasoningEffort `json:"reasoning_effort"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+	var files []attachment.Upload
+	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
+		r.Body = http.MaxBytesReader(w, r.Body, attachment.MaxTotalBytes+(1<<20))
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "无法读取附件，单条消息合计最多 16 MiB"})
+			return
+		}
+		defer r.MultipartForm.RemoveAll()
+		body.Text = r.PostFormValue("text")
+		body.Mode = session.InputMode(r.PostFormValue("mode"))
+		body.ReasoningEffort = defs.ReasoningEffort(r.PostFormValue("reasoning_effort"))
+		headers := r.MultipartForm.File["files"]
+		if len(headers) == 0 || len(headers) > attachment.MaxFiles {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "每条消息可附 1 至 4 个文件"})
+			return
+		}
+		for _, header := range headers {
+			if header.Size > attachment.MaxFileBytes {
+				writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "单文件最多 8 MiB"})
+				return
+			}
+			f, err := header.Open()
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "无法读取附件"})
+				return
+			}
+			data, err := io.ReadAll(f)
+			f.Close()
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "附件读取失败"})
+				return
+			}
+			files = append(files, attachment.Upload{Name: header.Filename, Data: data})
+		}
+	} else if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 		return
 	}
-	if err := s.opt.Runtime.SubmitInput(r.Context(), id, body.Text, body.Mode); err != nil {
+	if err := s.opt.Runtime.SubmitInput(r.Context(), id, body.Text, body.Mode, body.ReasoningEffort, files...); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusAccepted, map[string]bool{"ok": true})
+}
+
+// handleAttachment 只提供本会话已发布到消息中的文件快照。
+func (s *serverImpl) handleAttachment(w http.ResponseWriter, r *http.Request) {
+	a, data, err := s.opt.Runtime.GetAttachment(r.Context(), defs.ConversationID(r.PathValue("id")), r.PathValue("file"))
+	if err != nil {
+		if a.ID == "" {
+			http.NotFound(w, r)
+		} else {
+			writeJSON(w, http.StatusGone, map[string]string{"error": "附件缺失或内容已改变"})
+		}
+		return
+	}
+	w.Header().Set("Content-Type", a.MediaType)
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": a.Name}))
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "sandbox")
+	http.ServeContent(w, r, a.Name, time.Time{}, bytes.NewReader(data))
 }
 
 func (s *serverImpl) handleInterrupt(w http.ResponseWriter, r *http.Request) {
@@ -225,6 +331,58 @@ func (s *serverImpl) handleInterrupt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *serverImpl) handleUpdateConversation(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Title  *string `json:"title"`
+		Pinned *bool   `json:"pinned"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&body); err != nil || body.Title == nil && body.Pinned == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "缺少有效会话修改"})
+		return
+	}
+	if err := s.opt.Runtime.UpdateConversation(r.Context(), defs.ConversationID(r.PathValue("id")), body.Title, body.Pinned); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *serverImpl) handleCompactContext(w http.ResponseWriter, r *http.Request) {
+	if err := s.opt.Runtime.CompactContext(r.Context(), defs.ConversationID(r.PathValue("id"))); err != nil {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]bool{"accepted": true})
+}
+
+func (s *serverImpl) handleForkConversation(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Through defs.TurnID `json:"through_turn_id"`
+		Before  defs.TurnID `json:"before_turn_id"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "无效的分支起点"})
+		return
+	}
+	if body.Before != "" && body.Through != "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请选择一个分支边界"})
+		return
+	}
+	var branch runtime.ConversationSummary
+	var err error
+	id := defs.ConversationID(r.PathValue("id"))
+	if body.Before != "" {
+		branch, err = s.opt.Runtime.RewindConversation(r.Context(), id, body.Before)
+	} else {
+		branch, err = s.opt.Runtime.ForkConversation(r.Context(), id, body.Through)
+	}
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusCreated, branch)
 }
 
 func (s *serverImpl) handleDeleteConversation(w http.ResponseWriter, r *http.Request) {

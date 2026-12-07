@@ -75,6 +75,18 @@ func TestServerHTTPAndWebSocket(t *testing.T) {
 		t.Fatalf("unauth status = %d, want 401", unauthResp.StatusCode)
 	}
 
+	for _, tc := range []struct{ method, path string }{{"GET", "/api/v1/conversations/test/attachments/file_test"}, {"POST", "/api/v1/conversations/test/messages"}} {
+		req, _ := http.NewRequest(tc.method, ts.URL+tc.path, nil)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("%s %s = %d", tc.method, tc.path, resp.StatusCode)
+		}
+	}
+
 	// 2. 创建对话并连接 WebSocket 接收实时事件。
 	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/conversations", bytes.NewReader([]byte(`{"title":"Mobile Test"}`)))
 	req.Header.Set("Authorization", "Bearer secret-token")
@@ -700,4 +712,57 @@ func TestDualWebSocketSyncAndRecovery(t *testing.T) {
 			t.Fatalf("final assistant item mismatch: %+v", desktopView.items)
 		}
 	})
+}
+
+// TestLocalNoAuth 验证仅本机同源调用可省略令牌，并拒绝将此模式绑定到外部接口。
+func TestLocalNoAuth(t *testing.T) {
+	ws, err := workspace.NewLocalWorkspace(workspace.NewLocalWorkspaceOpt(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := file.NewFileLogStorage(file.NewFileLogStorageOpt(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, err := runtime.NewRuntime(runtime.NewRuntimeOpt(stubModel{}, ws, store))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- rt.Run(ctx) }()
+	defer func() { cancel(); <-done }()
+	opt := NewServerOpt("0.0.0.0:8790", "", rt)
+	opt.LocalNoAuth = true
+	if _, err := NewServer(opt); err == nil {
+		t.Fatal("unrestricted listener accepted")
+	}
+	opt.Addr = "127.0.0.1:8790"
+	srv, err := NewServer(opt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, host, remote, origin, forwarded string
+		want                                  int
+	}{
+		{"local", "127.0.0.1:8790", "127.0.0.1:3444", "", "", 200},
+		{"same origin", "localhost:8790", "[::1]:3444", "http://localhost:8790", "", 200},
+		{"nonlocal peer", "localhost:8790", "192.0.2.1:3444", "", "", 401},
+		{"foreign hostname", "elsewhere.test", "127.0.0.1:3444", "", "", 401},
+		{"foreign origin", "127.0.0.1:8790", "127.0.0.1:3444", "http://elsewhere.test", "", 401},
+		{"forwarded", "127.0.0.1:8790", "127.0.0.1:3444", "", "192.0.2.1", 401},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest("GET", "http://"+tc.host+"/api/v1/conversations", nil)
+			req.RemoteAddr = tc.remote
+			req.Header.Set("Origin", tc.origin)
+			req.Header.Set("X-Forwarded-For", tc.forwarded)
+			w := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(w, req)
+			if w.Code != tc.want {
+				t.Fatalf("got %d want %d", w.Code, tc.want)
+			}
+		})
+	}
 }
