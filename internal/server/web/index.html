@@ -67,12 +67,19 @@
         <div id="approvals"></div>
         <div class="dock">
           <form id="composer" class="compose">
-            <div class="context"><span data-icon="mac"></span>工作区<span class="context-divider"></span><span data-icon="folder"></span>Aura</div>
+            <div class="context"><span data-icon="mac"></span>工作区<span class="context-divider"></span><span data-icon="folder"></span>Aura
+              <span id="contextUsage" hidden></span>
+              <button type="button" id="compactContext" hidden>压缩上下文</button>
+            </div>
             <div class="input-surface">
+              <div id="attachmentDraft" aria-live="polite"></div>
               <textarea id="promptInput" aria-label="消息" placeholder="发消息…" rows="2"></textarea>
               <div class="composebar">
+                <input id="attachmentPicker" type="file" multiple hidden>
+                <button type="button" class="quiet" id="attachBtn" aria-label="添加附件" title="添加附件"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
                 <button class="quiet" id="ideas" type="button" popovertarget="examples"><span data-icon="prompt"></span>常用提问</button>
                 <button type="button" class="compose-model-btn" id="composeModelBtn" title="切换模型或容灾路由"><span>模型星系</span></button>
+                <button type="button" id="effortTrigger" class="compose-effort" popovertarget="effortPopover" title="选择思考强度" disabled>默认</button>
                 <select id="mode" aria-label="运行中消息处理方式" hidden><option value="steer">补充本轮</option><option value="normal">排队发送</option><option value="interrupt">中断并发送</option></select>
                 <span class="compose-spacer"></span>
                 <button type="button" class="quiet" id="stopBtn" hidden><span data-icon="stop"></span>停止</button>
@@ -80,6 +87,15 @@
               </div>
             </div>
           </form>
+          <section popover id="effortPopover" aria-label="思考强度设置">
+            <div class="effort-heading">
+              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m13 2-9 12h7l-1 8 10-13h-8z"/></svg>
+              <strong id="effortLabel">默认</strong>
+              <button type="button" id="effortReset" aria-label="恢复模型默认强度" title="恢复模型默认强度"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 10a8 8 0 1 1 1.6 7M4 4v6h6"/></svg></button>
+            </div>
+            <button type="button" id="effortModel" title="选择引擎和模型"></button>
+            <div class="effort-track"><div id="effortTicks" aria-hidden="true"></div><input type="range" id="effortRange" aria-label="思考强度" min="0" step="1"></div>
+          </section>
           <div id="examples" popover aria-label="常用提问">
             <button data-prompt="梳理项目结构">梳理项目结构</button>
             <button data-prompt="解读 go.mod">解读 go.mod</button>
@@ -97,23 +113,34 @@
           <button type="button" class="icon-button" id="tabChat" data-icon="close" aria-label="关闭检视面板" title="关闭"></button>
         </div>
         <div id="runsPane" class="runs-pane" hidden>
-          <div class="run-meta-card">
-            <div class="run-meta-row"><span>连接与状态</span><strong id="runStateBadge">空闲</strong></div>
-            <div class="run-meta-row"><span>当前阶段</span><span id="runPhaseText">等待输入</span></div>
-            <div class="run-meta-row"><span>会话目录</span><code id="runLogPath" class="run-path">—</code></div>
-            <div class="run-meta-actions">
-              <button type="button" class="btn" id="copyLogPathBtn">复制 JSONL 路径</button>
-              <button type="button" class="btn" id="copyTailCmdBtn">复制 tail 命令</button>
-            </div>
+          <div class="trajectory-head">
+            <button type="button" class="trajectory-back" id="runBack" hidden></button>
+            <h2 id="runHeading" tabindex="-1">轮次回看</h2>
           </div>
-          <div class="run-section">
-            <div class="run-section-title">轮次记录 (Turns)</div>
+          <div id="runOverview">
             <div id="runTurnsList" class="run-turns-list"></div>
+            <details id="runDiagnostics">
+              <summary>实时诊断与会话日志</summary>
+              <div class="run-meta-card">
+                <div class="run-meta-row"><span>连接与状态</span><strong id="runStateBadge">空闲</strong></div>
+                <div class="run-meta-row"><span>当前阶段</span><span id="runPhaseText">等待输入</span></div>
+                <div class="run-meta-row"><span>会话目录</span><code id="runLogPath" class="run-path">—</code></div>
+                <div class="run-meta-actions">
+                  <button type="button" class="btn" id="copyLogPathBtn">复制 JSONL 路径</button>
+                  <button type="button" class="btn" id="copyTailCmdBtn">复制 tail 命令</button>
+                </div>
+              </div>
+              <h3 class="run-section-title">本次连接最近 40 项事件</h3>
+              <div id="runEventList" class="run-event-list"></div>
+            </details>
           </div>
-          <div class="run-section">
-            <div class="run-section-title">实时事件流</div>
-            <div id="runEventList" class="run-event-list"></div>
-          </div>
+          <section id="runTurn" hidden>
+            <p id="runTurnMetrics" class="run-turn-metrics"></p>
+            <p id="runTurnError" class="run-turn-err" hidden></p>
+            <p class="run-track-key">时间轴上的点表示记录时刻，线段连接工具调用与结果。</p>
+            <div id="runStepList" class="run-step-list"></div>
+          </section>
+          <section id="runStep" hidden></section>
         </div>
         <div id="diffPane" class="diff-pane" hidden>
           <div id="gitListView" class="git-list-view">
@@ -168,6 +195,8 @@
     </div>
   </div>
 
+<div id="conversationMenu" popover="manual" role="menu" aria-label="会话操作"></div>
+<dialog id="conversationAction" aria-labelledby="conversationActionTitle"></dialog>
 <dialog id="dialog" aria-label="搜索对话">
   <form method="dialog" class="dialogtop"><span data-icon="search"></span><input id="filter" placeholder="搜索对话…" aria-label="搜索对话"><button title="关闭">Esc</button></form>
   <div id="matches"></div>
@@ -182,6 +211,7 @@
       </div>
       <div class="hub-tabs" role="tablist" aria-label="模型中心视图">
         <button type="button" class="hub-tab is-active" data-tab="galaxy" role="tab">星系视图</button>
+        <button type="button" class="hub-tab" data-tab="engines" role="tab">执行引擎</button>
         <button type="button" class="hub-tab" data-tab="providers" role="tab">模型来源</button>
         <button type="button" class="hub-tab" data-tab="routing" role="tab">容灾路由</button>
       </div>
@@ -197,12 +227,17 @@
           <div class="hub-inspector" id="hubInspector"></div>
         </div>
       </section>
+      <section class="hub-pane" id="hubPaneEngines" hidden></section>
       <section class="hub-pane" id="hubPaneProviders" hidden></section>
       <section class="hub-pane" id="hubPaneRouting" hidden></section>
     </div>
   </div>
 </dialog>
 <script src="markdown.js"></script>
+<script src="trajectory.js"></script>
+<script src="conversation-menu.js"></script>
+<dialog id="attachmentPreview" aria-labelledby="attachmentTitle"><header><strong id="attachmentTitle"></strong><button type="button" id="closeAttachment" aria-label="关闭附件预览">关闭</button></header><div id="attachmentBody"></div></dialog>
+<script src="attachments.js"></script>
 <script src="runtime.js"></script>
 <script src="logos.js"></script>
 <script src="galaxy.js"></script>

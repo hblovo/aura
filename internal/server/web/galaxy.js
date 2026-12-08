@@ -323,6 +323,7 @@
   let selectedPresetID = "openai";
   let editingProviderID = "";
   let draftModels = [];
+  let draftInputLimits = {};
   let routeDraftTargets = [];
   let homeGalaxy = null;
   let modalGalaxy = null;
@@ -346,6 +347,29 @@
     return "aura";
   }
 
+  function updateComposerModel() {
+    if (!hubState) return;
+    const button = $("composeModelBtn");
+    if (conversationModelTarget || conversationHarnessID !== "builtin") {
+      const name = ({ builtin: "Aura", codex: "Codex", "claude-code": "Claude Code" })[conversationHarnessID] || conversationHarnessID;
+      const p = providerById(conversationModelTarget?.provider_id);
+      button.innerHTML = window.renderCompanyLogo(engineLogo[conversationHarnessID],14) + "<span>" + escapeHTML(name) + "</span>";
+      if (conversationModelTarget) button.innerHTML += " · " + window.renderCompanyLogo(p?.preset_id,14) + "<span>" + escapeHTML(conversationModelTarget.model) + "</span>";
+      updateEffortModel(p?.protocol || conversationHarnessID, conversationModelTarget?.model || "",
+        conversationModelTarget?.model || name + " 默认模型", conversationModelTarget ? null : conversationEffortChoices);
+      button.title = "选择执行引擎和模型";
+      return;
+    }
+    const route = hubState.routes?.find(r => r.id === hubState.active?.route_id);
+    const primary = hubState.active?.mode === "route" ? route?.targets?.find(t => providerById(t.provider_id)?.enabled) : hubState.active;
+    const source = providerById(primary?.provider_id);
+    const startup = hubState.active?.mode === "startup";
+    const model = startup ? hubState.startup_model_id : primary?.model || source?.default_model;
+    updateEffortModel(startup ? "openai" : source?.protocol || "", model || "", model || hubState.active_label || "默认模型");
+    button.title = "选择执行引擎和模型";
+    button.innerHTML = `${window.renderCompanyLogo(getActiveLogoId(), 14)}<span>${escapeHTML(hubState.active_label || "默认模型")}</span>`;
+  }
+
   function updateToolbarAndComposer() {
     if (!hubState) return;
     const logoId = getActiveLogoId();
@@ -354,6 +378,7 @@
 
     const topBtn = $("openSettings");
     if (topBtn) {
+      topBtn.title = "内置 Agent 模型设置";
       topBtn.classList.toggle("is-demo", isDemo);
       topBtn.innerHTML = `
         <span class="pill-dot"></span>
@@ -361,13 +386,7 @@
         <span class="pill-label">${escapeHTML(label)}</span>
       `;
     }
-    const composeBtn = $("composeModelBtn");
-    if (composeBtn) {
-      composeBtn.innerHTML = `
-        ${window.renderCompanyLogo(logoId, 14)}
-        <span>${escapeHTML(label)}</span>
-      `;
-    }
+    updateComposerModel();
     const badge = $("hubSummaryBadge");
     if (badge) {
       badge.textContent = `已接入 ${hubState.configured_count || 0} 家 · ${hubState.total_models || 0} 个模型`;
@@ -406,7 +425,9 @@
     }
   }
 
-  function openModelHub(focusPresetId, tab = "galaxy") {
+  let executionConversationID = "";
+  function openModelHub(focusPresetId, tab = "galaxy", conversationID = activeConvId) {
+    executionConversationID = conversationID;
     if (focusPresetId) {
       selectedPresetID = focusPresetId;
       const saved = providerByPreset(focusPresetId);
@@ -442,8 +463,11 @@
     activeTab = tab;
     document.querySelectorAll(".hub-tab").forEach(btn => {
       btn.classList.toggle("is-active", btn.dataset.tab === tab);
+      btn.setAttribute("aria-selected", String(btn.dataset.tab === tab));
     });
     $("hubPaneGalaxy").hidden = tab !== "galaxy";
+    $("hubPaneEngines").hidden = tab !== "engines";
+    if (tab === "engines") renderEnginesPane();
     $("hubPaneProviders").hidden = tab !== "providers";
     $("hubPaneRouting").hidden = tab !== "routing";
     renderHubViews();
@@ -456,10 +480,8 @@
     selectedPresetID = presetId;
     const saved = explicitProviderId ? providerById(explicitProviderId) : providerByPreset(presetId);
     editingProviderID = saved ? saved.id : presetId;
-    const preset = presetById(presetId);
-    draftModels = saved?.models?.length
-      ? [...saved.models]
-      : (preset?.recommended_models || []).map(m => m.id);
+    draftModels = [...(saved?.models || [])];
+    draftInputLimits = saved?.input_limits || {};
     if (modalGalaxy && hubState) {
       modalGalaxy.update(hubState, selectedPresetID);
     }
@@ -502,12 +524,12 @@
     const box = $("hubInspector");
     if (!box || !hubState) return;
     const preset = presetById(selectedPresetID) || presetById("custom");
-    const saved = providerById(editingProviderID) || providerByPreset(selectedPresetID);
+    const saved = providerById(editingProviderID);
     const canEdit = Boolean(hubState.can_manage_secrets);
 
     const protocol = saved?.protocol || preset.protocol || "openai";
     const baseURL = saved?.base_url || preset.default_base_url || "";
-    const defaultModel = saved?.default_model || draftModels[0] || preset.recommended_models?.[0]?.id || "";
+    const defaultModel = saved?.default_model || draftModels[0] || "";
     const providerName = saved?.name || preset.name;
     const keyHint = saved?.has_key ? `已保存 (${saved.key_hint}) · 同地址留空沿用` : (preset.key_placeholder || "sk-...");
 
@@ -516,18 +538,6 @@
           ${preset.alt_endpoints.map(ep => `
             <button type="button" class="mini-chip ${ep.BaseURL === baseURL || ep.base_url === baseURL ? "is-active" : ""}" data-ep="${escapeHTML(ep.base_url)}">${escapeHTML(ep.label)}</button>
           `).join("")}
-        </div>`
-      : "";
-
-    const recMap = new Map((preset.recommended_models || []).map(m => [m.id, m]));
-    const visibleModels = Array.from(new Set([...(draftModels || []), ...(preset.recommended_models || []).map(m => m.id)])).slice(0, 14);
-    const modelChipsHTML = visibleModels.length > 0
-      ? `<div class="hub-model-chips">
-          ${visibleModels.map(id => {
-            const meta = recMap.get(id);
-            const tierLabel = meta?.tier ? `<span class="tier-dot">${escapeHTML(meta.tier)}</span>` : "";
-            return `<button type="button" class="mini-chip ${id === defaultModel ? "is-active" : ""}" data-pick-model="${escapeHTML(id)}">${escapeHTML(id)}${tierLabel}</button>`;
-          }).join("")}
         </div>`
       : "";
 
@@ -585,12 +595,12 @@
         </label>
         <input id="inspModel" list="hubModelDatalist" value="${escapeHTML(defaultModel)}" placeholder="输入或从下方选择模型 ID" />
         <datalist id="hubModelDatalist">
-          ${draftModels.map(m => `<option value="${escapeHTML(m)}"></option>`).join("")}
         </datalist>
-        ${modelChipsHTML}
+        <div class="hub-model-chips" id="catalogChips"></div>
       </div>
 
       <div class="hub-actions-row">
+        ${canEdit && preset.id === "magpie" ? `<button type="button" class="hub-btn" id="inspFindMagpie">查找本机 Magpie</button>` : ""}
         ${canEdit ? `<button type="button" class="hub-btn" id="inspDiscoverBtn">拉取模型目录</button>` : ""}
         ${canEdit ? `<button type="button" class="hub-btn" id="inspTestBtn">测试连通</button>` : ""}
         ${canEdit ? `<button type="button" class="hub-btn primary" id="inspSaveActivateBtn">${isActiveProvider ? "更新当前模型" : "保存并设为当前"}</button>` : ""}
@@ -602,25 +612,48 @@
       <div class="hub-feedback ${feedback?.kind || ""}" id="inspFeedback">
         ${escapeHTML(feedback?.text || (saved
           ? (isActiveProvider ? "当前正在使用此供应商，修改后将于下一轮对话生效。" : "已保存到 Aura 模型池，可一键切换或加入容灾路由。")
-          : "填入密钥后点击「保存并设为当前」，即可把这家公司点亮到星系中。"))}
+          : "拉取当前接口的模型目录，或输入模型 ID，然后保存。"))}
       </div>
     `;
 
     box.querySelectorAll("[data-ep]").forEach(btn => {
       btn.onclick = () => {
         const input = $("inspBaseURL");
-        if (input) input.value = btn.dataset.ep;
+        if (input && input.value !== btn.dataset.ep) {
+          input.value = btn.dataset.ep;
+          input.dispatchEvent(new Event("input"));
+        }
         box.querySelectorAll("[data-ep]").forEach(b => b.classList.toggle("is-active", b === btn));
       };
     });
 
-    box.querySelectorAll("[data-pick-model]").forEach(btn => {
-      btn.onclick = () => {
-        const input = $("inspModel");
-        if (input) input.value = btn.dataset.pickModel;
-        box.querySelectorAll("[data-pick-model]").forEach(b => b.classList.toggle("is-active", b === btn));
-      };
-    });
+    function renderCatalog() {
+      const chips = $("catalogChips");
+      const field = $("inspModel");
+      $("hubModelDatalist").replaceChildren(...draftModels.map(id => new Option(id, id)));
+      chips.replaceChildren();
+      for (const id of draftModels.slice(0, 14)) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "mini-chip";
+        btn.classList.toggle("is-active", field.value === id);
+        btn.textContent = id;
+        btn.onclick = () => {
+          field.value = id;
+          renderCatalog();
+        };
+        chips.appendChild(btn);
+      }
+    }
+    renderCatalog();
+    const resetCatalog = () => {
+      draftModels = [];
+      draftInputLimits = {};
+      $("inspModel").value = "";
+      renderCatalog();
+    };
+    $("inspBaseURL").oninput = resetCatalog;
+    if ($("inspProtocol")) $("inspProtocol").onchange = resetCatalog;
 
     const readDraft = () => ({
       id: editingProviderID || preset.id,
@@ -630,42 +663,58 @@
       base_url: ($("inspBaseURL")?.value || "").trim(),
       api_key: ($("inspAPIKey")?.value || "").trim(),
       default_model: ($("inspModel")?.value || "").trim(),
+      input_limits: draftInputLimits,
       models: Array.from(new Set([($("inspModel")?.value || "").trim(), ...draftModels].filter(Boolean)))
     });
 
+    const inspectorFeedback = $("inspFeedback");
     const setFeedback = (kind, text) => {
-      const el = $("inspFeedback");
-      if (!el) return;
-      el.className = "hub-feedback " + kind;
-      el.textContent = text;
+      if (!inspectorFeedback.isConnected) return;
+      inspectorFeedback.className = "hub-feedback " + kind;
+      inspectorFeedback.textContent = text;
     };
 
     const discoverBtn = $("inspDiscoverBtn");
     if (discoverBtn) {
-      discoverBtn.onclick = async () => {
+      const findMagpie = $("inspFindMagpie");
+      const discover = async (localMagpie) => {
         const d = readDraft();
         discoverBtn.disabled = true;
+        if (findMagpie) findMagpie.disabled = true;
         setFeedback("", "正在探测模型目录…");
         try {
           const res = await api("/api/v1/models/discover", {
             method: "POST",
             body: JSON.stringify({
-              provider_id: saved ? saved.id : "",
+              provider_id: !localMagpie && saved?.base_url === d.base_url && saved.protocol === d.protocol && !d.api_key ? saved.id : "",
               preset_id: d.preset_id,
               protocol: d.protocol,
-              base_url: d.base_url,
-              api_key: d.api_key
+              base_url: localMagpie ? "" : d.base_url,
+              api_key: localMagpie ? "" : d.api_key
             })
           });
+          if (!discoverBtn.isConnected || $("inspBaseURL").value.trim() !== d.base_url ||
+              ($("inspProtocol")?.value || protocol) !== d.protocol || $("inspAPIKey").value.trim() !== d.api_key) return;
+          if (localMagpie && res.base_url !== d.base_url) {
+            $("inspBaseURL").value = res.base_url;
+            $("inspAPIKey").value = "";
+            $("inspModel").value = "";
+          }
           draftModels = res.models || [];
-          renderInspector({ kind: "ok", text: `已发现 ${draftModels.length} 个模型（耗时 ${res.latency_ms}ms），点击上方芯片选择即可。` });
-          if (saved) await refreshHub();
+          draftInputLimits = res.input_limits || {};
+          renderCatalog();
+          setFeedback("ok", draftModels.length
+            ? `接口返回 ${draftModels.length} 个模型。请选择支持工具调用的模型。`
+            : "网关已连接，目录为空。请在模型来源中启用模型后重新拉取。");
         } catch (err) {
           setFeedback("err", extractErr(err));
         } finally {
           discoverBtn.disabled = false;
+          if (findMagpie) findMagpie.disabled = false;
         }
       };
+      discoverBtn.onclick = () => discover(false);
+      if (findMagpie) findMagpie.onclick = () => discover(true);
     }
 
     const testBtn = $("inspTestBtn");
@@ -678,7 +727,7 @@
           const res = await api("/api/v1/models/test", {
             method: "POST",
             body: JSON.stringify({
-              provider_id: saved ? saved.id : "",
+              provider_id: saved?.base_url === d.base_url && saved.protocol === d.protocol && !d.api_key ? saved.id : "",
               preset_id: d.preset_id,
               protocol: d.protocol,
               base_url: d.base_url,
@@ -686,7 +735,7 @@
             })
           });
           setFeedback(res.ok ? "ok" : "err", res.ok ? `✓ ${res.message}（${res.latency_ms}ms）` : `✖ ${res.message}`);
-          if (saved) await refreshHub();
+
         } catch (err) {
           setFeedback("err", extractErr(err));
         } finally {
@@ -697,6 +746,7 @@
 
     const saveProvider = async (activate) => {
       const d = readDraft();
+      if (!d.default_model) { setFeedback("err", "请选择或输入模型 ID"); return; }
       try {
         const res = await api(`/api/v1/models/providers/${encodeURIComponent(d.id)}`, {
           method: "PUT",
@@ -716,7 +766,7 @@
           });
         }
         renderHubViews();
-        setFeedback("ok", activate ? `已点亮 ${res.provider.name} 星轨并设为当前激活模型！` : `已保存 ${res.provider.name} 到 Aura 模型池。`);
+        renderInspector({ kind: "ok", text: activate ? `已切换到 ${d.default_model}` : `已保存 ${res.provider.name}` });
       } catch (err) {
         setFeedback("err", extractErr(err));
       }
@@ -740,7 +790,7 @@
             })
           });
           renderHubViews();
-          setFeedback("ok", `已切换到 ${saved.name}。`);
+          renderInspector({ kind: "ok", text: `已切换到 ${saved.name}。` });
         } catch (err) {
           setFeedback("err", extractErr(err));
         }
@@ -753,6 +803,8 @@
         try {
           hubState = await api(`/api/v1/models/providers/${encodeURIComponent(saved.id)}`, { method: "DELETE" });
           editingProviderID = preset.id;
+          draftModels = [];
+          draftInputLimits = {};
           renderHubViews();
         } catch (err) {
           setFeedback("err", extractErr(err));
@@ -762,6 +814,135 @@
   }
 
   // ==================== Tab 2: 模型来源列表（快速上手 + 供应商池） ====================
+  const engineLogo = { builtin: "aura", codex: "openai", "claude-code": "anthropic", antigravity: "google" };
+  let pairObserver;
+  async function renderEnginesPane() {
+    pairObserver?.disconnect();
+    const pane = $("hubPaneEngines");
+    const content = document.createElement("div");
+    content.className = "pair-content";
+    pane.replaceChildren(content);
+    const conversationID = executionConversationID;
+    const savedEngine = conversationID ? conversationHarnessID : "builtin";
+    const savedTarget = conversationID ? conversationModelTarget : null;
+    content.innerHTML = `<h3>${conversationID ? "当前对话配置" : "新建对话"}</h3>
+      <div class="pair-board">
+        <section><h4>执行引擎</h4><div class="pair-engines"></div></section>
+        <section><h4>模型来源</h4><div class="pair-sources"></div></section>
+        <svg class="pair-wire" aria-hidden="true"><defs>
+          <linearGradient id="pairSpectrum" gradientUnits="userSpaceOnUse"><stop stop-color="#7c8fff"/><stop offset=".52" stop-color="#ac85ec"/><stop offset="1" stop-color="#52bba5"/></linearGradient>
+        </defs><path class="wire-orbit"/><path class="wire-glow"/><path class="wire-line"/><path class="wire-star"/></svg>
+      </div><div class="pair-footer"><label hidden>模型<select aria-label="会话模型"></select></label>
+      <button type="button" class="hub-btn primary" disabled>${conversationID ? "应用到当前对话" : "创建对话"}</button></div><p role="status" class="pair-status"></p>`;
+    const board = content.querySelector(".pair-board");
+    const engines = content.querySelector(".pair-engines");
+    const sources = content.querySelector(".pair-sources");
+    const select = content.querySelector("select");
+    const submit = content.querySelector(".pair-footer button");
+    const status = content.querySelector('[role="status"]');
+    status.textContent = "正在检测引擎…";
+    try {
+      const { harnesses } = await api("/api/v1/harnesses");
+      if (!content.isConnected) return;
+      let engine = harnesses.find(e => e.id === savedEngine);
+      let provider = providerById(savedTarget?.provider_id);
+      function drawWire() {
+        const a = engines.querySelector('[aria-pressed="true"]')?.getBoundingClientRect();
+        const b = sources.querySelector('[aria-pressed="true"]')?.getBoundingClientRect();
+        if (!a || !b || !board.offsetWidth) return;
+        const bounds = board.getBoundingClientRect();
+        const x = a.right - bounds.left - 2, y = a.top + a.height / 2 - bounds.top;
+        const u = b.left - bounds.left + 2, v = b.top + b.height / 2 - bounds.top;
+        const mid = (x + u) / 2, cy = (y + v) / 2;
+        const gradient = board.querySelector("linearGradient");
+        gradient.setAttribute("x1", x);
+        gradient.setAttribute("x2", u);
+        const arc = Math.min(19, (u - x) * .32);
+        const path = `M${x} ${y} C${mid} ${y-arc},${mid} ${v+arc},${u} ${v}`;
+        board.querySelector(".wire-orbit").setAttribute("d", `M${x} ${y} C${mid} ${y+arc},${mid} ${v-arc},${u} ${v}`);
+        board.querySelector(".wire-glow").setAttribute("d", path);
+        board.querySelector(".wire-line").setAttribute("d", path);
+        board.querySelector(".wire-star").setAttribute("d", `M${mid} ${cy-5}q1 4 5 5q-4 1 -5 5q-1 -4 -5 -5q4 -1 5 -5Z`);
+      }
+      function choice(list, logo, name, hint, action) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "pair-choice";
+        btn.innerHTML = window.renderCompanyLogo(logo, 24) + "<span><strong></strong><small></small></span>";
+        btn.querySelector("strong").textContent = name;
+        btn.querySelector("small").textContent = hint;
+        list.append(btn);
+        btn.onclick = () => action(btn);
+        return btn;
+      }
+      function mark(list, selected) {
+        for (const btn of list.children) btn.setAttribute("aria-pressed", String(btn === selected));
+      }
+      function selectSource(p, btn) {
+        provider = p;
+        mark(sources, btn);
+        select.replaceChildren();
+        if (p) {
+          for (const id of new Set([p.default_model, ...(p.models || [])].filter(Boolean))) select.add(new Option(id, id));
+        }
+        select.parentElement.hidden = !p;
+        submit.disabled = !engine.available || (!!p && !select.value);
+        drawWire();
+      }
+      function selectEngine(e, btn) {
+        const previous = provider?.id;
+        const previousModel = select.value || savedTarget?.model;
+        engine = e;
+        mark(engines, btn);
+        sources.replaceChildren();
+        const native = e.id === "builtin";
+        const fallback = choice(sources, native ? getActiveLogoId() : engineLogo[e.id],
+          native ? "跟随模型星系" : "引擎默认", native ? hubState.active_label : e.name + " 配置", b => selectSource(null, b));
+        let keep = null;
+        for (const p of hubState.providers || []) {
+          if (!p.enabled || !(native || (e.id === "codex" && p.protocol === "openai") || (e.id === "claude-code" && p.supports_claude))) continue;
+          const b = choice(sources, p.preset_id, p.name, e.id === "codex" ? "需要 Responses 接口" : p.default_model, b => selectSource(p,b));
+          if (p.id === previous) keep = { p, b };
+        }
+        selectSource(keep?.p || null, keep?.b || fallback);
+        if (keep && [...select.options].some(o => o.value === previousModel)) select.value = previousModel;
+        submit.disabled = !e.available || (!!provider && !select.value);
+        submit.setAttribute("aria-label", conversationID ? "应用到当前对话" : "使用 " + e.name + " 新建对话");
+        status.textContent = "";
+      }
+      for (const e of harnesses) {
+        const b = choice(engines, engineLogo[e.id], e.name, e.available ? ({ builtin: "内置 Agent", codex: "App Server", "claude-code": "Agent SDK · ACP" }[e.id] || e.protocol) : "暂不可用", b => selectEngine(e,b));
+        b.disabled = !e.available;
+        b.title = e.status_reason;
+        if (e === engine) selectEngine(e,b);
+        else b.setAttribute("aria-pressed","false");
+      }
+      pairObserver = new ResizeObserver(drawWire);
+      pairObserver.observe(board);
+      pairObserver.observe(sources);
+      submit.onclick = async () => {
+        submit.disabled = true;
+        board.inert = select.disabled = true;
+        try {
+          const target = provider ? { provider_id: provider.id, model: select.value } : null;
+          if (conversationID) {
+            await api("/api/v1/conversations/" + encodeURIComponent(conversationID) + "/execution", {
+              method: "PUT", body: JSON.stringify({ harness_id: engine.id, model_target: target })
+            });
+            await loadConversations();
+          } else {
+            await createConversation(engine.id, target);
+          }
+          $("modelHubDialog").close();
+        } catch (err) {
+          status.textContent = extractErr(err);
+        } finally {
+          board.inert = select.disabled = submit.disabled = false;
+        }
+      };
+    } catch (err) { status.textContent = extractErr(err); }
+  }
+
   function renderProvidersPane() {
     const pane = $("hubPaneProviders");
     if (!pane || !hubState) return;
@@ -784,6 +965,7 @@
               <strong>添加模型来源</strong>
               <p>${step1Done ? `已接入 ${providers.length} 家供应商，共 ${hubState.total_models} 个模型可用` : "在星系视图或下方点击任意 AI 公司，填入密钥即可秒级接入"}</p>
             </div>
+            ${hubState.can_manage_secrets ? `<button type="button" class="hub-btn" data-quick-preset="magpie">连接 Magpie</button>` : ""}
             <button type="button" class="hub-btn" id="qsGotoGalaxy">从星系接入</button>
           </div>
           <div class="qs-step">
@@ -869,6 +1051,7 @@
         selectedPresetID = "custom";
         editingProviderID = "custom-" + Date.now().toString(36).slice(-4);
         draftModels = [];
+        draftInputLimits = {};
         switchHubTab("galaxy");
       };
     }
@@ -905,14 +1088,12 @@
     const providers = hubState?.providers || [];
     if (providers.length === 0) return;
 
-    // 根据预设 tier 自动将便宜/快速模型排在前面，旗舰/强推理模型作为兜底
+    // 本地模型与经济型供应商优先，同一优先级沿用配置顺序。
     const scored = [];
     providers.forEach(p => {
-      const preset = presetById(p.preset_id);
-      const recMap = new Map((preset?.recommended_models || []).map(m => [m.id, m.tier]));
       const model = p.default_model || (p.models || [])[0];
       if (!model) return;
-      const tier = recMap.get(model) || "";
+      const tier = presetById(p.preset_id)?.model_tiers?.[model];
       let score = 20;
       if (p.preset_id === "ollama" || p.preset_id === "deepseek" || tier === "fast") score = 10;
       else if (tier === "coding") score = 25;
@@ -928,7 +1109,7 @@
       body: JSON.stringify({
         id: "budget-first",
         name: "便宜优先 · 自动容灾",
-        description: "优先调用高性价比/本地模型；遇到限流或报错时自动切到旗舰模型兜底",
+        description: "优先使用本地和经济型模型，再尝试其他候选模型",
         strategy: "budget_first",
         targets
       })
@@ -1127,10 +1308,11 @@
       });
     }
 
+    $("new").onclick = () => openModelHub("", "engines", "");
     const openBtn = $("openSettings");
     if (openBtn) openBtn.onclick = () => openModelHub("", "galaxy");
     const composeBtn = $("composeModelBtn");
-    if (composeBtn) composeBtn.onclick = () => openModelHub("", "galaxy");
+    if (composeBtn) composeBtn.onclick = () => openModelHub("", "engines");
     const homeCta = $("homeGalaxyCta");
     if (homeCta) homeCta.onclick = () => openModelHub("", "galaxy");
     const closeBtn = $("closeModelHub");
@@ -1152,6 +1334,7 @@
     refreshHub();
   }
 
+  window.auraUpdateComposerModel = updateComposerModel;
   window.auraRefreshModelHub = refreshHub;
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", initModelHubUI);

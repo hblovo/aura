@@ -11,6 +11,7 @@ const icons = {
   appearance:'<circle cx="12" cy="12" r="8.2"/><path fill="currentColor" stroke="none" d="M12 4a8 8 0 0 1 0 16z"/>',
   prompt:'<rect x="3" y="4.5" width="18" height="15" rx="3"/><path d="m6.5 9 3 3-3 3m6 0H17"/>',
   stop:'<rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none"/>',
+  copy:'<rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h3"/>',
   activity:'<polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>'
 };
 
@@ -31,6 +32,9 @@ if (location.hash.startsWith("#token=")) {
 
 let token = localStorage.getItem("aura_token") || "";
 let activeConvId = "";
+let conversationModelTarget = null;
+let conversationEffortChoices = [];
+let conversationHarnessID = "builtin";
 let activeSessionId = "";
 let convListReqSeq = 0;
 let lastReviewHash = "";
@@ -46,17 +50,21 @@ let inspectorWidth = Number(localStorage.getItem("aura_inspector_width")) || 0;
 let ws = null;
 let reconnectTimer = null;
 let currentStatus = "idle";
+let contextBudget;
+let pendingCompaction = "";
+const conversationDrafts = new Map();
 let currentQueued = 0;
 let activePhase = "等待输入";
 let activeTurnStartedAt = 0;
-let activeTurns = [];
 let runTrace = [];
 let activityTimer = null;
 let inspectorTab = "";
+let reviewedChatTurnID = "";
 const pendingApprovals = new Map();
 
 const $ = (id) => document.getElementById(id);
 const authOverlay = $("authOverlay");
+const trajectory = new RunTrajectory();
 
 function headers() {
   return { "Content-Type": "application/json", "Authorization": "Bearer " + token };
@@ -119,38 +127,9 @@ function pushTrace(kind, label, coalesceKey = "", deltaChars = 0) {
     });
     if (runTrace.length > 40) runTrace.length = 40;
   }
-  if (inspectorTab === "runs") renderRunInspector();
-}
-
-function upsertTurnRecord(rec) {
-  if (!rec || !rec.turn_id) return;
-  const idx = activeTurns.findIndex((t) => t.turn_id === rec.turn_id);
-  if (idx >= 0) {
-    const prev = activeTurns[idx];
-    activeTurns[idx] = {
-      ...prev,
-      ...rec,
-      started_at: rec.started_at || prev.started_at,
-      first_token_at: rec.first_token_at || prev.first_token_at,
-    };
-  } else {
-    activeTurns.push({ ...rec });
-  }
-}
-
-function findLastRunningTurn() {
-  for (let i = activeTurns.length - 1; i >= 0; i--) {
-    if (activeTurns[i].status === "running") return activeTurns[i];
-  }
-  return null;
-}
-
-function markActiveTurnFirstToken(turnId) {
-  const target = turnId
-    ? activeTurns.find((t) => t.turn_id === turnId)
-    : findLastRunningTurn();
-  if (target && !target.first_token_at) {
-    target.first_token_at = Date.now();
+  if (inspectorTab === "runs") {
+    renderRunInspector();
+    renderRunDiagnostics();
   }
 }
 
@@ -183,8 +162,37 @@ function setPhase(phase) {
   updateActivityTick();
 }
 
+function renderContextBudget() {
+  const usage = $("contextUsage");
+  const button = $("compactContext");
+  usage.hidden = contextBudget === undefined;
+  button.hidden = !contextBudget;
+  if (usage.hidden) return;
+  if (!contextBudget) { usage.textContent = "引擎管理上下文"; usage.title = ""; return; }
+  const format = n => n.toLocaleString("en-US");
+  usage.textContent = "约 " + format(contextBudget.estimated) + " / " + format(contextBudget.limit) + " token";
+  usage.title = "估算输入 token · 达到 " + format(contextBudget.threshold) + " 时自动压缩";
+  button.disabled = !contextBudget.can_compact || currentStatus !== "idle" || pendingCompaction === activeConvId;
+  button.title = "整理历史供后续推理使用，保留聊天原文";
+}
+
+$("compactContext").onclick = async () => {
+  const id = activeConvId;
+  pendingCompaction = id;
+  renderContextBudget();
+  try {
+    await api("/api/v1/conversations/" + encodeURIComponent(id) + "/compact", {method:"POST"});
+  } catch (err) {
+    if (activeConvId === id) alert("无法启动压缩：" + err.message);
+  } finally {
+    if (pendingCompaction === id) pendingCompaction = "";
+    renderContextBudget();
+  }
+};
+
 function setStatus(status, queued = 0) {
   currentStatus = status || "idle";
+  renderContextBudget();
   currentQueued = queued || 0;
   const pill = $("statusPill");
   const label = currentStatus === "running" ? "运行中" : currentStatus === "idle" ? "空闲" : currentStatus;
@@ -217,50 +225,11 @@ function renderRunInspector() {
   $("copyLogPathBtn").disabled = !logPath;
   $("copyTailCmdBtn").disabled = !logPath;
 
-  const turnsEl = $("runTurnsList");
-  turnsEl.replaceChildren();
-  if (activeTurns.length === 0) {
-    const empty = document.createElement("div");
-    empty.className = "run-empty";
-    empty.textContent = "暂无轮次记录，发送一条消息后可实时查看首字延迟与耗时。";
-    turnsEl.appendChild(empty);
-  } else {
-    const ordered = [...activeTurns].reverse();
-    ordered.forEach((t, idx) => {
-      const card = document.createElement("div");
-      card.className = "run-turn-card";
+  trajectory.render();
+}
 
-      const top = document.createElement("div");
-      top.className = "run-turn-top";
-      const idSpan = document.createElement("span");
-      idSpan.className = "run-turn-id";
-      idSpan.textContent = `#${activeTurns.length - idx} · ${String(t.turn_id).slice(0, 14)}`;
-      const statusBadge = document.createElement("span");
-      statusBadge.className = `run-badge ${t.status || ""}`;
-      statusBadge.textContent = turnStatusLabel(t.status);
-      top.append(idSpan, statusBadge);
-
-      const started = t.started_at || t.updated_at;
-      const ended = t.status === "running" ? Date.now() : t.updated_at;
-      const totalMs = started && ended ? Math.max(0, ended - started) : -1;
-      const ttftMs = started && t.first_token_at ? Math.max(0, t.first_token_at - started) : -1;
-
-      const metrics = document.createElement("div");
-      metrics.className = "run-turn-metrics";
-      const ttftLabel = ttftMs >= 0 ? formatDuration(ttftMs) : (t.status === "running" ? "等待首字…" : "—");
-      metrics.textContent = `开始 ${formatClock(started)} · 首字 ${ttftLabel} · 总计 ${formatDuration(totalMs)}`;
-
-      card.append(top, metrics);
-      if (t.error) {
-        const errDiv = document.createElement("div");
-        errDiv.className = "run-turn-err";
-        errDiv.textContent = t.error;
-        card.appendChild(errDiv);
-      }
-      turnsEl.appendChild(card);
-    });
-  }
-
+function renderRunDiagnostics() {
+  if (!$("runDiagnostics").open) return;
   const eventsEl = $("runEventList");
   eventsEl.replaceChildren();
   if (runTrace.length === 0) {
@@ -406,9 +375,115 @@ function ensureThinkingBlock(div, openByDefault, live) {
   return details;
 }
 
-function renderDelta(itemId, delta, deltaKind = "text") {
+function getChatTurn(turnID) {
+  if (!turnID) return $("timeline");
+  const id = "chat-turn-" + turnID;
+  let group = $(id);
+  if (!group) {
+    group = document.createElement("div");
+    group.id = id;
+    group.className = "chat-turn";
+    $("timeline").append(group);
+  }
+  return group;
+}
+
+function renderTurnActions(turn) {
+  if (!turn.turn_id || turn.status === "running") return;
+  const group = getChatTurn(turn.turn_id);
+  if (group.querySelector(".turn-actions")) return;
+  const actions = document.createElement("div");
+  actions.className = "turn-actions";
+  actions.setAttribute("role", "group");
+  actions.setAttribute("aria-label", "本轮操作");
+  const feedback = document.createElement("span");
+  feedback.setAttribute("role", "status");
+
+  function action(label, markup, onClick) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.title = label;
+    button.setAttribute("aria-label", label);
+    button.innerHTML = markup;
+    button.onclick = onClick;
+    actions.append(button);
+    return button;
+  }
+
+  const steps = trajectory.turns.get(turn.turn_id).steps;
+  const replies = Array.from(steps.values(), ({item}) => item.message?.role === "assistant" && item.message.text).filter(Boolean);
+  if (replies.length) {
+    action("复制本轮回复", icon("copy"), async () => {
+      feedback.textContent = "";
+      try {
+        await navigator.clipboard.writeText(replies.join("\n\n"));
+        feedback.textContent = "已复制";
+      } catch {
+        feedback.textContent = "复制失败，请检查剪贴板权限";
+      }
+    });
+  }
+  const fork = action("从此处分支", conversationIcon("fork") + "<span>从此处分支</span>", async () => {
+    fork.disabled = true;
+    feedback.textContent = "正在创建分支…";
+    try {
+      await openConversationBranch(activeConvId, turn.turn_id);
+    } catch (err) {
+      feedback.textContent = err.message;
+    } finally {
+      fork.disabled = false;
+    }
+  });
+
+  const opening = Array.from(steps.values()).find(({item}) => item.message?.role === "user")?.item.message;
+  if (opening) {
+    const rewind = action("回退并编辑本轮", icon("edit") + "<span>回退编辑</span>", async () => {
+      rewind.disabled = true;
+      try {
+        await openConversationBranch(activeConvId, turn.turn_id, null, opening);
+      } catch (err) {
+        feedback.textContent = err.message;
+      } finally {
+        rewind.disabled = false;
+      }
+    });
+    rewind.title = "在新会话中编辑本轮提问，保留原会话";
+  }
+  if (turn.error && !Array.from(steps.values()).some(({item}) => item.error)) {
+    const error = document.createElement("div");
+    error.className = "msg error";
+    error.textContent = turn.error;
+    group.append(error);
+  }
+
+  const runs = action("查看本轮运行记录", icon("activity"), () => {
+    trajectory.showTurn(turn.turn_id);
+    reviewedChatTurnID = turn.turn_id;
+  });
+  runs.className = "turn-record";
+  if (turn.updated_at) {
+    const time = document.createElement("time");
+    time.dateTime = new Date(turn.updated_at).toISOString();
+    time.textContent = formatClock(turn.updated_at).slice(0, 5);
+    runs.append(time);
+    const details = [turnStatusLabel(turn.status) + " " + runTimestamp(turn.updated_at)];
+    if (turn.started_at && turn.updated_at >= turn.started_at) {
+      const duration = formatDuration(turn.updated_at - turn.started_at);
+      const elapsed = document.createElement("span");
+      elapsed.className = "turn-duration";
+      elapsed.textContent = duration;
+      runs.append(elapsed);
+      details.push("耗时 " + duration);
+    }
+    runs.title += " · " + details.join(" · ");
+    runs.setAttribute("aria-description", details.join("，"));
+  }
+  actions.append(feedback);
+  group.append(actions);
+}
+
+function renderDelta(timeline, itemId, delta, deltaKind) {
   if (!itemId || !delta) return;
-  const timeline = $("timeline");
   let div = timeline.querySelector(`[data-item-id="${CSS.escape(itemId)}"]`);
   if (!div) {
     div = document.createElement("div");
@@ -437,11 +512,10 @@ function renderDelta(itemId, delta, deltaKind = "text") {
     appendMarkdownDelta(body, delta);
     setPhase("正在生成回复…");
   }
-  $("conversation").scrollTop = $("conversation").scrollHeight;
 }
 
 function renderItem(item) {
-  const timeline = $("timeline");
+  const timeline = getChatTurn(item.turn_id);
   const existing = item.id ? timeline.querySelector(`[data-item-id="${CSS.escape(item.id)}"]`) : null;
   if (item.kind === "message" && item.message) {
     let div = existing;
@@ -467,8 +541,19 @@ function renderItem(item) {
       const { body } = ensureAssistantParts(div);
       renderMarkdownInto(body, item.message.text || "", true);
     }
+    renderAttachments(div,activeConvId,item.message.attachments);
   } else if (existing) {
     return;
+  } else if (item.kind === "context_summary" && item.context_summary) {
+    const details = document.createElement("details");
+    details.className = "tool context-summary";
+    details.dataset.itemId = item.id;
+    const label = document.createElement("summary");
+    label.textContent = "上下文摘要";
+    const text = document.createElement("p");
+    text.textContent = item.context_summary.text;
+    details.append(label, text);
+    timeline.append(details);
   } else if (item.kind === "tool_call" && item.tool_call) {
     const details = document.createElement("details");
     details.className = "tool";
@@ -499,24 +584,26 @@ function renderItem(item) {
     div.textContent = "Error: " + item.error.message;
     timeline.insertBefore(div, timeline.querySelector("[data-draft]"));
   }
-  $("conversation").scrollTop = $("conversation").scrollHeight;
 }
 
 function applySnapshot(snap) {
+  contextBudget = snap.context || null;
   activeSessionId = snap.session_id || "";
-  activeTurns = Array.isArray(snap.turns) ? snap.turns.map((t) => ({ ...t })) : [];
+  const turns = snap.turns || [];
   runTrace = [];
   $("timeline").replaceChildren();
   (snap.items || []).forEach(renderItem);
+  trajectory.replace(turns, snap.items || []);
+  turns.forEach(renderTurnActions);
   let draftHasReasoning = false;
   let draftHasText = false;
   for (const item of snap.draft_items || []) {
     if (item?.id && item?.message?.reasoning) {
-      renderDelta(item.id, item.message.reasoning, "reasoning");
+      renderDelta(getChatTurn(snap.active_turn_id), item.id, item.message.reasoning, "reasoning");
       draftHasReasoning = true;
     }
     if (item?.id && item?.message?.text) {
-      renderDelta(item.id, item.message.text, "text");
+      renderDelta(getChatTurn(snap.active_turn_id), item.id, item.message.text, "text");
       draftHasText = true;
     }
   }
@@ -524,7 +611,8 @@ function applySnapshot(snap) {
   (snap.pending_approvals || []).forEach((a) => pendingApprovals.set(a.id, a));
   renderApprovals();
 
-  const runningTurn = findLastRunningTurn();
+  $("conversation").scrollTop = $("conversation").scrollHeight;
+  const runningTurn = turns.find(t => t.turn_id === snap.active_turn_id);
   activeTurnStartedAt = runningTurn ? (runningTurn.started_at || runningTurn.updated_at || Date.now()) : 0;
   if (snap.status === "running") {
     if (pendingApprovals.size > 0) activePhase = "等待审批高危操作…";
@@ -535,7 +623,7 @@ function applySnapshot(snap) {
     activePhase = "等待输入";
   }
   setStatus(snap.status || "idle", snap.queued_count || 0);
-  pushTrace("snapshot", `已同步快照 (${(snap.items || []).length} 条记录, ${activeTurns.length} 轮)`);
+  pushTrace("snapshot", `已同步快照 (${(snap.items || []).length} 条记录, ${turns.length} 轮)`);
 }
 
 function teardownWS() {
@@ -558,9 +646,16 @@ function scheduleReconnect(convId, delayMs = 1200) {
   setStatus("重新连接中…");
   pendingApprovals.clear();
   renderApprovals();
-  reconnectTimer = setTimeout(() => {
+  reconnectTimer = setTimeout(async () => {
     reconnectTimer = null;
-    if (activeConvId === convId) connectWS(convId);
+    if (activeConvId !== convId) return;
+    const rows = await loadConversations().catch(() => null);
+    if (activeConvId !== convId || ws) return;
+    if (rows && !rows.some(c => c.id === convId)) {
+      await selectConversation(rows[0]?.id || "");
+      return;
+    }
+    connectWS(convId);
   }, delayMs);
 }
 
@@ -599,18 +694,23 @@ function connectWS(convId) {
       return;
     }
     lastEventSeq = data.seq;
+    if (data.type === "execution_changed" || data.type === "turn_finished") {
+      contextBudget = data.context || null;
+      renderContextBudget();
+    }
+    if (data.type === "execution_changed") loadConversations();
     if (data.type === "turn_started") {
-      if (data.turn) upsertTurnRecord(data.turn);
+      if (data.turn) trajectory.recordTurn(data.turn);
       activeTurnStartedAt = data.turn?.started_at || Date.now();
-      activePhase = "正在等待模型响应…";
+      activePhase = data.turn?.compaction ? "正在压缩上下文…" : "正在等待模型响应…";
       pushTrace("turn_started", `开始轮次 ${String(data.turn_id || "").slice(0, 14)}`);
       loadConversations();
     }
     if (data.status) setStatus(data.status, data.queued_count || 0);
     if (data.type === "item_delta") {
       const kind = data.delta_kind || "text";
-      markActiveTurnFirstToken(data.turn_id);
-      renderDelta(data.item_id, data.delta, kind);
+      renderDelta(getChatTurn(data.turn_id), data.item_id, data.delta, kind);
+      $("conversation").scrollTop = $("conversation").scrollHeight;
       pushTrace(
         "item_delta",
         kind === "reasoning" ? "思考增量" : "文本增量",
@@ -619,10 +719,9 @@ function connectWS(convId) {
       );
     }
     if (data.type === "item_added" && data.item) {
-      if (data.item.kind !== "message" || data.item.message?.role !== "user") {
-        markActiveTurnFirstToken(data.turn_id);
-      }
+      trajectory.recordItem(data.item);
       renderItem(data.item);
+      $("conversation").scrollTop = $("conversation").scrollHeight;
       if (data.item.kind === "tool_call" && data.item.tool_call) {
         pushTrace("tool_call", `调用工具 ${data.item.tool_call.name}`);
       } else if (data.item.kind === "tool_result" && data.item.tool_result) {
@@ -630,6 +729,9 @@ function connectWS(convId) {
       } else if (data.item.kind === "message" && data.item.message) {
         const who = data.item.message.role === "user" ? "用户消息" : "助手落盘";
         pushTrace("item_added", `${who} (${(data.item.message.text || "").length} 字)`);
+        if (data.item.message.role === "assistant" && currentStatus === "running") {
+          setPhase("回复已生成，等待引擎收尾…");
+        }
       } else if (data.item.kind === "error" && data.item.error) {
         pushTrace("error", `错误: ${data.item.error.message}`);
       }
@@ -647,8 +749,12 @@ function connectWS(convId) {
       pushTrace("approval", `审批结果: ${data.approved ? "允许" : "拒绝"}`);
     }
     if (data.type === "turn_finished") {
-      if (data.turn) upsertTurnRecord(data.turn);
+      if (data.turn) {
+        trajectory.recordTurn(data.turn);
+        renderTurnActions(data.turn);
+      }
       for (const draft of $("timeline").querySelectorAll("[data-draft]")) draft.remove();
+      $("conversation").scrollTop = $("conversation").scrollHeight;
       pendingApprovals.clear();
       renderApprovals();
       const statusText = turnStatusLabel(data.turn?.status || (data.error ? "failed" : "completed"));
@@ -664,16 +770,35 @@ function connectWS(convId) {
 }
 
 async function selectConversation(convId) {
+  reviewedChatTurnID = "";
+  if (activeConvId !== convId) {
+    trajectory.reset();
+    contextBudget = undefined;
+    if (activeConvId) {
+      const input = $("promptInput");
+      if (input.value) conversationDrafts.set(activeConvId, input.value);
+      else conversationDrafts.delete(activeConvId);
+      input.value = conversationDrafts.get(convId) || "";
+    }
+  }
   activeConvId = convId;
+  renderAttachmentDraft();
   activeSessionId = "";
-  activeTurns = [];
   runTrace = [];
   if (narrow.matches) setRail(false);
   $("timeline").replaceChildren();
   pendingApprovals.clear();
   renderApprovals();
   setStatus("连接中…");
-  connectWS(convId);
+  if (convId) connectWS(convId);
+  else {
+    teardownWS();
+    $("crumb").textContent = "新对话";
+    conversationModelTarget = null;
+    conversationHarnessID = "builtin";
+    window.auraUpdateComposerModel?.();
+    setStatus("idle");
+  }
   await loadConversations();
 }
 
@@ -682,20 +807,15 @@ async function loadConversations() {
   const data = await api("/api/v1/conversations");
   if (reqSeq !== convListReqSeq) return data.conversations || [];
   const list = $("history");
-  list.innerHTML = "";
-  (data.conversations || []).forEach((c) => {
-    const el = document.createElement("button");
-    el.className = "hist";
-    if (c.id === activeConvId) el.setAttribute("aria-current", "page");
-    const span = document.createElement("span");
-    span.style.cssText = "overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
-    span.textContent = c.title;
-    const dot = document.createElement("span");
-    dot.className = "dot" + (c.status === "running" ? " running" : "");
-    el.append(span, dot);
-    if (c.id === activeConvId) $("crumb").textContent = c.title;
-    el.onclick = () => selectConversation(c.id);
-    list.appendChild(el);
+  renderConversationRows(list, data.conversations || []);
+  (data.conversations || []).forEach(c => {
+    if (c.id === activeConvId) {
+      $("crumb").textContent = c.title;
+      conversationModelTarget = c.model_target || null;
+      conversationEffortChoices = c.effort_choices || [];
+      conversationHarnessID = c.harness_id || "builtin";
+      window.auraUpdateComposerModel?.();
+    }
   });
   return data.conversations || [];
 }
@@ -1380,6 +1500,8 @@ initInspectorResize();
 
 function switchTab(tab) {
   closeGitActionMenu();
+  const returnTo = reviewedChatTurnID;
+  reviewedChatTurnID = "";
   inspectorTab = tab === "diff" || tab === "runs" ? tab : "";
   const open = inspectorTab !== "";
   $("diffView").hidden = !open;
@@ -1391,6 +1513,7 @@ function switchTab(tab) {
   $("inspectorTabDiff").setAttribute("aria-selected", String(inspectorTab === "diff"));
   if (inspectorTab === "diff") loadGitDiff();
   if (inspectorTab === "runs") renderRunInspector();
+  if (!open && returnTo) $("chat-turn-" + returnTo)?.querySelector(".turn-record")?.focus();
 }
 
 async function copyTextWithFeedback(btn, text) {
@@ -1405,38 +1528,154 @@ async function copyTextWithFeedback(btn, text) {
   setTimeout(() => { btn.textContent = orig; }, 1400);
 }
 
-async function createConversation() {
-  const conv = await api("/api/v1/conversations", { method: "POST", body: JSON.stringify({}) });
+async function createConversation(harnessID = "builtin", modelTarget = null) {
+  const conv = await api("/api/v1/conversations", { method: "POST", body: JSON.stringify({ harness_id: harnessID, model_target: modelTarget }) });
   await selectConversation(conv.id);
   switchTab("chat");
+  return conv.id;
 }
+
+const effortTrigger = $("effortTrigger");
+const effortPopover = $("effortPopover");
+const effortRange = $("effortRange");
+let effortChoices = [];
+let effortPreference = localStorage.getItem("aura_reasoning_effort") ?? "low";
+let effortQuery = null;
+function selectedEffortChoice() {
+  return effortChoices.find(c => c.value === effortPreference || c.aliases?.includes(effortPreference));
+}
+
+function renderEffort() {
+  const choice = selectedEffortChoice();
+  const index = effortChoices.indexOf(choice);
+  const label = choice?.label || (effortChoices.length === 1 ? effortChoices[0].label : "默认");
+  effortTrigger.textContent = label;
+  $("effortLabel").textContent = label;
+  effortRange.max = String(Math.max(0, effortChoices.length - 1));
+  effortRange.value = String(index < 0 ? Math.floor(effortChoices.length / 2) : index);
+  effortRange.setAttribute("aria-valuetext", label);
+  effortPopover.classList.toggle("effort-default", !choice);
+  const fraction = index < 0 ? 0 : index / Math.max(1, effortChoices.length - 1);
+  effortPopover.style.setProperty("--effort-fill", (fraction * 100) + "%");
+}
+
+function setEffortChoices(choices) {
+  effortChoices = choices;
+  $("effortTicks").replaceChildren(...choices.map(() => document.createElement("i")));
+  effortTrigger.disabled = choices.length < 2;
+  if (effortTrigger.disabled && effortPopover.matches(":popover-open")) effortPopover.hidePopover();
+  renderEffort();
+}
+
+async function updateEffortModel(protocol, model, name, negotiatedChoices) {
+  $("effortModel").textContent = name;
+  if (negotiatedChoices) {
+    effortQuery = null;
+    setEffortChoices(negotiatedChoices);
+    return;
+  }
+  const query = new URLSearchParams({ protocol, model }).toString();
+  if (effortQuery === query) return;
+  effortQuery = query;
+  setEffortChoices([]);
+  if (!model) return;
+  try {
+    const choices = await api("/api/v1/models/efforts?" + query);
+    if (effortQuery !== query) return;
+    setEffortChoices(choices);
+  } catch (error) {
+    if (effortQuery !== query) return;
+    effortQuery = null;
+    effortTrigger.disabled = true;
+    effortTrigger.textContent = "强度暂不可用";
+    console.warn("load reasoning efforts failed:", error.message);
+  }
+}
+
+function selectEffort(value) {
+  effortPreference = value;
+  localStorage.setItem("aura_reasoning_effort", value);
+  renderEffort();
+}
+effortRange.oninput = () => selectEffort(effortChoices[Number(effortRange.value)].value);
+effortRange.onclick = effortRange.oninput;
+$("effortReset").onclick = () => { selectEffort(""); effortRange.focus(); };
+$("effortModel").onclick = () => { effortPopover.hidePopover(); $("composeModelBtn").click(); };
+function positionEffortPopover() {
+  if (!effortPopover.matches(":popover-open")) return;
+  const rect = effortTrigger.getBoundingClientRect();
+  effortPopover.style.left = Math.max(8, Math.min(rect.left, innerWidth - effortPopover.offsetWidth - 8)) + "px";
+  effortPopover.style.top = Math.max(8, rect.top - effortPopover.offsetHeight - 8) + "px";
+}
+effortPopover.addEventListener("keydown", event => {
+  if (event.key !== "Escape") return;
+  event.preventDefault();
+  effortPopover.hidePopover();
+  effortTrigger.focus({ preventScroll: true });
+});
+effortPopover.addEventListener("toggle", () => {
+  if (effortPopover.matches(":popover-open")) {
+    positionEffortPopover();
+    effortRange.focus({ preventScroll: true });
+  }
+});
+new ResizeObserver(positionEffortPopover).observe(effortPopover);
+window.addEventListener("resize", positionEffortPopover);
 
 async function submit(mode) {
   const input = $("promptInput");
   const text = input.value.trim();
-  if (!text) return;
+  const draftID = activeConvId;
+  const files = attachmentDrafts.get(draftID) || [];
+  if (!text && !files.length) return;
+  const reasoningEffort = selectedEffortChoice()?.value || "";
+  let convID = draftID;
   try {
-    if (!activeConvId) await createConversation();
-    await api(`/api/v1/conversations/${encodeURIComponent(activeConvId)}/messages`, {
-      method: "POST",
-      body: JSON.stringify({ text, mode }),
-    });
-    // 服务确认接收后再清空草稿，失败时保留用户输入
-    if (input.value.trim() === text) input.value = "";
+    if (!convID) {
+      convID = await createConversation();
+      if (files.length) {
+        attachmentDrafts.delete(draftID);
+        attachmentDrafts.set(convID, files);
+        renderAttachmentDraft();
+      }
+    }
+    const path = "/api/v1/conversations/" + encodeURIComponent(convID) + "/messages";
+    if (files.length) {
+      uploadingConversation = convID;
+      renderAttachmentDraft();
+      const form = new FormData();
+      form.set("text", text);
+      form.set("mode", mode);
+      form.set("reasoning_effort", reasoningEffort);
+      for (const file of files) form.append("files", file);
+      const res = await fetch(path, {method:"POST", headers:{Authorization:"Bearer " + token}, body:form});
+      if (res.status === 401) { authOverlay.style.display="flex"; throw Error("unauthorized"); }
+      if (!res.ok) throw Error((await res.json()).error || "上传失败");
+      const remaining = (attachmentDrafts.get(convID) || []).filter(file => !files.includes(file));
+      if (remaining.length) attachmentDrafts.set(convID,remaining);
+      else attachmentDrafts.delete(convID);
+      renderAttachmentDraft();
+    } else {
+      await api(path, {method:"POST", body:JSON.stringify({text,mode,reasoning_effort:reasoningEffort})});
+    }
+    if (activeConvId === convID && input.value.trim() === text) input.value = "";
   } catch (e) {
     if (String(e.message) !== "unauthorized") alert("发送失败: " + e.message);
+  } finally {
+    uploadingConversation = null;
+    renderAttachmentDraft();
   }
 }
 
 const narrow = matchMedia("(max-width: 760px)");
 function setRail(open) {
+  if (!open) closeConversationMenu();
   $("rail").hidden = !open;
   $("sidebar").setAttribute("aria-expanded", String(open));
   $("dismissSidebar").hidden = !open || !narrow.matches;
 }
 setRail(!narrow.matches);
 narrow.addEventListener("change", () => setRail(!narrow.matches));
-$("new").onclick = () => createConversation().catch(e => alert(e.message));
 $("sidebar").onclick = () => setRail($("rail").hidden);
 $("dismissSidebar").onclick = () => setRail(false);
 $("project").onclick = () => {
@@ -1445,7 +1684,7 @@ $("project").onclick = () => {
 };
 function filterHistory() {
   $("matches").replaceChildren();
-  for (const row of $("history").children) {
+  for (const row of $("history").querySelectorAll(".hist")) {
     if (!row.textContent.toLowerCase().includes($("filter").value.toLowerCase())) continue;
     const match = document.createElement("button");
     match.textContent = row.textContent;
@@ -1480,6 +1719,7 @@ $("inspectorTabRuns").onclick = () => switchTab("runs");
 $("inspectorTabDiff").onclick = () => switchTab("diff");
 $("hostStatusBtn").onclick = () => switchTab(inspectorTab === "runs" ? "chat" : "runs");
 $("openRunsInline").onclick = () => switchTab("runs");
+$("runDiagnostics").ontoggle = renderRunDiagnostics;
 $("copyLogPathBtn").onclick = () => copyTextWithFeedback($("copyLogPathBtn"), getLogPath());
 $("copyTailCmdBtn").onclick = () => {
   const path = getLogPath();

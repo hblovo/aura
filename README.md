@@ -19,7 +19,7 @@
 - **Unified Runtime**: A single Go binary (`aura serve`) manages live conversations, streaming output, input queues, and tool orchestration.
 - **Any Device, Anywhere**: Seamlessly sync the same live session across your terminal, desktop browser, and mobile PWA (iOS & Android) without losing state.
 - **Portable Storage**: Conversations are stored as append-only JSONL logs with a rebuildable SQLite index, keeping all data local and easy to migrate.
-- **Extensible by Design**: Pluggable `Workspace` execution layer, `AGENTS.md` / `SKILL.md` conventions, lifecycle hooks, and MCP integration.
+- The native agent loads layered instructions, skills and shared memory, runs lifecycle hooks, and calls MCP tools over stdio, HTTP, or SSE. Install a plugin with `aura plugin install ./my-plugin`. [Extension guide](design/native-extensions.md)
 
 ## Status
 

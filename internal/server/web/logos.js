@@ -104,6 +104,13 @@
         <path d="M10.8 14.7c.4.5 2 .5 2.4 0" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
       </svg>`
     },
+    magpie: {
+      color: "#7388ce",
+      svg: `<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+        <path d="m2 21 6.6-9.9c1.6-2.6 4.4-3.6 6.7-3.6.6-2.5 2.4-3.7 4.3-2.5l1.1 1.2 2 1-2.3.6c-.4 3.8-3.1 7.4-7.2 8.2l-3.7-.1L2 21Z"/>
+        <path d="M9.3 13.4c2.4-3.1 4.7-4.1 7.3-4.3-1.1 2.6-3.3 4.3-7.3 4.3Z" fill="white"/>
+      </svg>`
+    },
     custom: {
       color: "#6366F1",
       svg: `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -122,9 +129,17 @@
     }
   };
 
+  let gradientSeq = 0;
   window.AURA_LOGOS = LOGOS;
   window.renderCompanyLogo = function renderCompanyLogo(id, size = 18) {
     const entry = LOGOS[id] || LOGOS.custom;
-    return `<span class="company-logo" style="--logo-color:${entry.color};width:${size}px;height:${size}px">${entry.svg}</span>`;
+    let svg = entry.svg;
+    if (svg.includes('id="lg-')) {
+      const uid = ++gradientSeq;
+      svg = svg
+        .replace(/id="(lg-[^"]+)"/g, (_, gid) => `id="${gid}-${uid}"`)
+        .replace(/url\(#(lg-[^)]+)\)/g, (_, gid) => `url(#${gid}-${uid})`);
+    }
+    return `<span class="company-logo" style="--logo-color:${entry.color};width:${size}px;height:${size}px">${svg}</span>`;
   };
 })();
