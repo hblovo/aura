@@ -116,9 +116,22 @@ func TestServePluginReload(t *testing.T) {
 		{"before install", "first", ""},
 		{"installed", "/docs:check", "FIRST_SKILL"},
 		{"edited", "/docs:check", "UPDATED_SKILL"},
+		{"disabled via cli", "/docs:check", ""},
+		{"re-enabled via cli", "/docs:check", "UPDATED_SKILL"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.body != "" {
+			if i == 3 {
+				if out, err := command("plugin", "disable", "docs").CombinedOutput(); err != nil {
+					t.Fatalf("disable: %s %v", out, err)
+				}
+				if out, err := command("plugin", "list").CombinedOutput(); err != nil || !strings.Contains(string(out), "docs\tdisabled") {
+					t.Fatalf("list after disable: %s %v", out, err)
+				}
+			} else if i == 4 {
+				if out, err := command("plugin", "enable", "docs").CombinedOutput(); err != nil {
+					t.Fatalf("enable: %s %v", out, err)
+				}
+			} else if tc.body != "" {
 				dir := source
 				if i == 2 {
 					dir = filepath.Join(configDir, "plugins", "docs")
@@ -162,7 +175,13 @@ func TestServePluginReload(t *testing.T) {
 					}
 					for _, item := range snap.Items {
 						if item.TurnID == turn.TurnID && item.Message != nil && item.Message.Role == defs.RoleUser {
-							if item.Message.Text != tc.prompt || !strings.Contains(item.Message.InputContext, tc.body) {
+							if item.Message.Text != tc.prompt {
+								t.Fatalf("unexpected prompt %+v", item.Message)
+							}
+							if tc.body == "" && strings.Contains(item.Message.InputContext, "UPDATED_SKILL") {
+								t.Fatalf("disabled plugin skill should not be injected: %+v", item.Message)
+							}
+							if tc.body != "" && !strings.Contains(item.Message.InputContext, tc.body) {
 								t.Fatalf("unexpected input %+v", item.Message)
 							}
 							return
@@ -177,4 +196,69 @@ func TestServePluginReload(t *testing.T) {
 			break
 		}
 	}
+
+	// 跨进程重启持久化验证：停用插件后重启 aura serve，状态与生效结果必须保持一致。
+	t.Run("persists disabled plugin across serve restart", func(t *testing.T) {
+		if out, err := command("plugin", "disable", "docs").CombinedOutput(); err != nil {
+			t.Fatalf("disable before restart: %s %v", out, err)
+		}
+		// 停止首个 serve 进程并等待退出。
+		_ = host.Process.Signal(os.Interrupt)
+		if err := host.Wait(); err != nil {
+			t.Fatalf("first serve wait: %v, %s", err, output.String())
+		}
+
+		// 在同一配置与工作区目录重启全新 serve 进程。
+		output.Reset()
+		host = command("serve", "--addr", addr, "--token", "fixture")
+		host.Stdout = &output
+		host.Stderr = &output
+		if err := host.Start(); err != nil {
+			t.Fatalf("restart serve: %v", err)
+		}
+
+		for {
+			if _, err := request("health", nil); err == nil {
+				break
+			}
+			if ctx.Err() != nil {
+				t.Fatal(ctx.Err())
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+
+		extBody, err := request("extensions", nil)
+		if err != nil {
+			t.Fatalf("GET /extensions after restart: %v", err)
+		}
+		if !strings.Contains(string(extBody), `"id":"docs"`) || !strings.Contains(string(extBody), `"enabled":false`) {
+			t.Fatalf("expected docs to remain disabled after restart: %s", extBody)
+		}
+		if _, err := request(path+"/messages", map[string]string{"text": "/docs:check"}); err != nil {
+			t.Fatalf("submit after restart: %v", err)
+		}
+		for {
+			data, err := request(path, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var snap session.Snapshot
+			if err := json.Unmarshal(data, &snap); err != nil {
+				t.Fatal(err)
+			}
+			if len(snap.Turns) == 6 && snap.Status == session.StatusIdle {
+				lastTurn := snap.Turns[len(snap.Turns)-1]
+				for _, item := range snap.Items {
+					if item.TurnID == lastTurn.TurnID && item.Message != nil && item.Message.Role == defs.RoleUser {
+						if strings.Contains(item.Message.InputContext, "UPDATED_SKILL") {
+							t.Fatalf("disabled plugin skill leaked after server restart: %+v", item.Message)
+						}
+						return
+					}
+				}
+				t.Fatal("user input missing after restart")
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+	})
 }

@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,10 +16,12 @@ import (
 
 	"github.com/hblovo/aura/pkg/agent"
 	"github.com/hblovo/aura/pkg/defs"
+	"github.com/hblovo/aura/pkg/extension"
 	"github.com/hblovo/aura/pkg/harness"
 	"github.com/hblovo/aura/pkg/storage"
 	"github.com/hblovo/aura/pkg/storage/file"
 	"github.com/hblovo/aura/pkg/workspace"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 type slowSteerModel struct {
@@ -655,4 +659,347 @@ func TestSessionRestartRepairsInterruptedTurnAndUnresolvedToolCall(t *testing.T)
 			}
 		})
 	}
+}
+
+func TestSessionMCPDiscoveryLifecycle(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	cfgDir := t.TempDir()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("AURA_CONFIG_DIR", cfgDir)
+
+	mcpSrv := mcp.NewServer(&mcp.Implementation{Name: "sess-mcp", Version: "1"}, nil)
+	mcpSrv.AddTool(&mcp.Tool{
+		Name:        "lookup",
+		Description: "Lookup docs",
+		InputSchema: json.RawMessage(`{"type":"object"}`),
+	}, func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, nil
+	})
+	ts := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return mcpSrv }, nil))
+	defer ts.Close()
+
+	serverCfg := filepath.Join(cfgDir, "mcp_servers", "docs.yaml")
+	if err := os.MkdirAll(filepath.Dir(serverCfg), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(serverCfg, []byte("id: docs\ntype: http\nurl: "+ts.URL+"\nstartup_timeout_seconds: 5\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	ws, err := workspace.NewLocalWorkspace(workspace.NewLocalWorkspaceOpt(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := file.NewFileLogStorage(file.NewFileLogStorageOpt(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	model := &slowSteerModel{firstStepCh: make(chan struct{}), releaseCh: make(chan struct{})}
+	sess, err := NewSession(NewSessionOpt("conv_mcp", "sess_mcp", model, ws, store))
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- sess.Run(ctx) }()
+	defer func() { cancel(); <-done }()
+
+	sub, err := sess.Subscribe(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Unsubscribe()
+
+	if err := sess.Submit(ctx, "hello", InputModeNormal, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 轮次运行期间发布 Live=true 的发现结果。
+	var sawLive bool
+	var lastSuccess int64
+	for !sawLive {
+		select {
+		case ev := <-sub.Events:
+			if ev.Type == EventMCPUpdated && len(ev.MCPServers) == 1 {
+				st := ev.MCPServers[0]
+				if st.ServerID != "docs" || !st.Live || !st.OK || st.Source != "turn" || len(st.Tools) != 1 || st.Tools[0].ModelName != "mcp__docs__lookup" {
+					t.Fatalf("unexpected live MCP status: %+v", st)
+				}
+				sawLive = true
+				lastSuccess = st.LastSuccessAt
+			}
+		case <-ctx.Done():
+			t.Fatal("timeout waiting for EventMCPUpdated")
+		}
+	}
+
+	// 2. 轮次结束后将结果标记为历史（Live=false）。
+	close(model.releaseCh)
+	for {
+		select {
+		case ev := <-sub.Events:
+			if ev.Type == EventTurnFinished {
+				if len(ev.MCPServers) != 1 || ev.MCPServers[0].Live || !ev.MCPServers[0].OK {
+					t.Fatalf("turn finished MCP should be historical: %+v", ev.MCPServers)
+				}
+				goto afterTurn
+			}
+		case <-ctx.Done():
+			t.Fatal("timeout waiting for EventTurnFinished")
+		}
+	}
+
+afterTurn:
+	// 3. 手动检查失败应保留上次成功时间（不泄露敏感 URL）。
+	failed, err := sess.DiscoverMCPServer(ctx, extension.MCPServer{
+		ID:                    "docs",
+		Type:                  "http",
+		URL:                   "http://127.0.0.1:1/PRIVATE_PATH?token=PRIVATE_SECRET",
+		StartupTimeoutSeconds: 2,
+	})
+	if err != nil {
+		t.Fatalf("DiscoverMCPServer: %v", err)
+	}
+	if failed.OK || failed.LastSuccessAt != lastSuccess || failed.LastSuccessAt == 0 {
+		t.Fatalf("failed manual discovery must preserve LastSuccessAt=%d, got %+v", lastSuccess, failed)
+	}
+	if strings.Contains(failed.Error, "PRIVATE_") {
+		t.Fatalf("manual discovery error leaked secret: %q", failed.Error)
+	}
+
+	// 4. 切换为外部引擎时清空原生 MCP 发现状态，并拒绝手动检查。
+	if err := sess.SetExecution(ctx, &closeTrackingExternal{}, nil); err != nil {
+		t.Fatalf("SetExecution: %v", err)
+	}
+	snap, err := sess.GetSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.MCPServers) != 0 {
+		t.Fatalf("switching harness must clear MCP statuses, got %+v", snap.MCPServers)
+	}
+	if _, err := sess.DiscoverMCPServer(ctx, extension.MCPServer{ID: "docs", Type: "http", URL: ts.URL}); !errors.Is(err, ErrMCPDiscoveryConflict) {
+		t.Fatalf("external harness DiscoverMCPServer err = %v, want ErrMCPDiscoveryConflict", err)
+	}
+}
+
+func TestSessionRequiredMCPErrorSanitized(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	cfgDir := t.TempDir()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("AURA_CONFIG_DIR", cfgDir)
+
+	serverCfg := filepath.Join(cfgDir, "mcp_servers", "vault.yaml")
+	if err := os.MkdirAll(filepath.Dir(serverCfg), 0700); err != nil {
+		t.Fatal(err)
+	}
+	cfgBody := "id: vault\ntype: http\nrequired: true\nstartup_timeout_seconds: 2\n" +
+		"url: http://127.0.0.1:1/PRIVATE_ENDPOINT?token=PRIVATE_TOKEN\n" +
+		"headers: {Authorization: 'Bearer PRIVATE_AUTH'}\n"
+	if err := os.WriteFile(serverCfg, []byte(cfgBody), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	ws, err := workspace.NewLocalWorkspace(workspace.NewLocalWorkspaceOpt(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	storeDir := t.TempDir()
+	store, err := file.NewFileLogStorage(file.NewFileLogStorageOpt(storeDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := NewSession(NewSessionOpt("conv_secret", "sess_secret", &staticReplyModel{reply: "ok"}, ws, store))
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- sess.Run(ctx) }()
+	defer func() { cancel(); <-done }()
+
+	sub, err := sess.Subscribe(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Unsubscribe()
+
+	if err := sess.Submit(ctx, "trigger mcp", InputModeNormal, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	var finishEv SessionEvent
+	for {
+		select {
+		case ev := <-sub.Events:
+			if ev.Type == EventTurnFinished {
+				finishEv = ev
+				goto checkSanitized
+			}
+		case <-ctx.Done():
+			t.Fatal("timeout waiting for EventTurnFinished")
+		}
+	}
+
+checkSanitized:
+	if finishEv.Error == "" {
+		t.Fatal("expected required MCP turn to fail with sanitized error")
+	}
+	snap, err := sess.GetSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawTurns, err := os.ReadFile(filepath.Join(storeDir, "conv_secret", "sess_secret_turns.jsonl"))
+	if err != nil {
+		t.Fatalf("read persisted turns log: %v", err)
+	}
+	checkAll := finishEv.Error + "\n" + snap.Turns[0].Error + "\n" + string(rawTurns)
+	for _, secret := range []string{"PRIVATE_ENDPOINT", "PRIVATE_TOKEN", "PRIVATE_AUTH", "127.0.0.1:1"} {
+		if strings.Contains(checkAll, secret) {
+			t.Fatalf("session turn error/log leaked %q:\n%s", secret, checkAll)
+		}
+	}
+}
+
+func TestSessionMCPDiscoveryConcurrencyAndInvalidation(t *testing.T) {
+	newSlowServer := func(t *testing.T, toolName string) (*httptest.Server, chan struct{}, chan struct{}) {
+		t.Helper()
+		entered := make(chan struct{}, 4)
+		release := make(chan struct{})
+		mcpSrv := mcp.NewServer(&mcp.Implementation{Name: "slow-mcp", Version: "1"}, nil)
+		mcpSrv.AddTool(&mcp.Tool{Name: toolName, InputSchema: json.RawMessage(`{"type":"object"}`)}, func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, nil
+		})
+		handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return mcpSrv }, nil)
+		var firstHit atomic.Bool
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !firstHit.Swap(true) {
+				entered <- struct{}{}
+				select {
+				case <-release:
+				case <-r.Context().Done():
+					return
+				}
+			}
+			handler.ServeHTTP(w, r)
+		}))
+		t.Cleanup(ts.Close)
+		return ts, entered, release
+	}
+
+	t.Run("concurrent discovery on same server rejects duplicate and prevents stale overwrite", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		ws, _ := workspace.NewLocalWorkspace(workspace.NewLocalWorkspaceOpt(t.TempDir()))
+		store, _ := file.NewFileLogStorage(file.NewFileLogStorageOpt(t.TempDir()))
+		sess, _ := NewSession(NewSessionOpt("conv_conc", "sess_conc", &staticReplyModel{reply: "ok"}, ws, store))
+		done := make(chan error, 1)
+		go func() { done <- sess.Run(ctx) }()
+		defer func() { cancel(); <-done }()
+
+		slowTS, entered, release := newSlowServer(t, "old_tool")
+		srv := extension.MCPServer{ID: "docs", Type: "http", URL: slowTS.URL, StartupTimeoutSeconds: 5}
+
+		firstDone := make(chan error, 1)
+		go func() {
+			_, err := sess.DiscoverMCPServer(ctx, srv)
+			firstDone <- err
+		}()
+		<-entered
+
+		// 第二个并发发现必须立即被拒绝（ErrMCPDiscoveryBusy），无法乱序写覆盖。
+		if _, err := sess.DiscoverMCPServer(ctx, srv); !errors.Is(err, ErrMCPDiscoveryBusy) {
+			t.Fatalf("second concurrent discover err = %v, want ErrMCPDiscoveryBusy", err)
+		}
+		close(release)
+		if err := <-firstDone; err != nil {
+			t.Fatalf("first discover err = %v", err)
+		}
+	})
+
+	t.Run("starting a turn invalidates in-flight manual discovery", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		cfgDir := t.TempDir()
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("AURA_CONFIG_DIR", cfgDir)
+
+		ws, _ := workspace.NewLocalWorkspace(workspace.NewLocalWorkspaceOpt(t.TempDir()))
+		store, _ := file.NewFileLogStorage(file.NewFileLogStorageOpt(t.TempDir()))
+		model := &slowSteerModel{firstStepCh: make(chan struct{}), releaseCh: make(chan struct{})}
+		sess, _ := NewSession(NewSessionOpt("conv_turn_race", "sess_turn_race", model, ws, store))
+		done := make(chan error, 1)
+		go func() { done <- sess.Run(ctx) }()
+		defer func() { cancel(); <-done }()
+
+		slowTS, entered, release := newSlowServer(t, "stale_manual_tool")
+		defer close(release)
+		srv := extension.MCPServer{ID: "docs", Type: "http", URL: slowTS.URL, StartupTimeoutSeconds: 5}
+
+		discErrCh := make(chan error, 1)
+		go func() {
+			_, err := sess.DiscoverMCPServer(ctx, srv)
+			discErrCh <- err
+		}()
+		<-entered
+
+		// 发现进行期间启动新轮次：旧发现必须被立即中止并返回冲突，不得写入快照。
+		if err := sess.Submit(ctx, "start turn", InputModeNormal, ""); err != nil {
+			t.Fatalf("Submit: %v", err)
+		}
+		if err := <-discErrCh; !errors.Is(err, ErrMCPDiscoveryConflict) {
+			t.Fatalf("in-flight discovery during turn err = %v, want ErrMCPDiscoveryConflict", err)
+		}
+		// 轮次运行中也应拒绝新的手动发现。
+		if _, err := sess.DiscoverMCPServer(ctx, srv); !errors.Is(err, ErrMCPDiscoveryConflict) {
+			t.Fatalf("discover while running err = %v, want ErrMCPDiscoveryConflict", err)
+		}
+		<-model.firstStepCh
+		close(model.releaseCh)
+		snap, err := sess.GetSnapshot(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(snap.MCPServers) != 0 {
+			t.Fatalf("invalidated manual discovery must not pollute snapshot: %+v", snap.MCPServers)
+		}
+	})
+
+	t.Run("switching execution invalidates in-flight manual discovery", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		ws, _ := workspace.NewLocalWorkspace(workspace.NewLocalWorkspaceOpt(t.TempDir()))
+		store, _ := file.NewFileLogStorage(file.NewFileLogStorageOpt(t.TempDir()))
+		sess, _ := NewSession(NewSessionOpt("conv_exec_race", "sess_exec_race", &staticReplyModel{reply: "ok"}, ws, store))
+		done := make(chan error, 1)
+		go func() { done <- sess.Run(ctx) }()
+		defer func() { cancel(); <-done }()
+
+		slowTS, entered, release := newSlowServer(t, "stale_exec_tool")
+		defer close(release)
+		srv := extension.MCPServer{ID: "docs", Type: "http", URL: slowTS.URL, StartupTimeoutSeconds: 5}
+
+		discErrCh := make(chan error, 1)
+		go func() {
+			_, err := sess.DiscoverMCPServer(ctx, srv)
+			discErrCh <- err
+		}()
+		<-entered
+
+		if err := sess.SetExecution(ctx, &closeTrackingExternal{}, nil); err != nil {
+			t.Fatalf("SetExecution: %v", err)
+		}
+		if err := <-discErrCh; !errors.Is(err, ErrMCPDiscoveryConflict) {
+			t.Fatalf("in-flight discovery during SetExecution err = %v, want ErrMCPDiscoveryConflict", err)
+		}
+		snap, err := sess.GetSnapshot(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(snap.MCPServers) != 0 {
+			t.Fatalf("invalidated discovery after SetExecution must not persist: %+v", snap.MCPServers)
+		}
+	})
 }

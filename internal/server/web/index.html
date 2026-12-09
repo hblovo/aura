@@ -15,6 +15,7 @@
   <link rel="stylesheet" href="studio.css">
   <link rel="stylesheet" href="galaxy.css">
   <link rel="stylesheet" href="runtime.css">
+  <link rel="stylesheet" href="extensions.css">
 </head>
 <body>
 <div class="window" id="app">
@@ -38,6 +39,7 @@
       <div class="brand"><img src="/logo.svg" alt=""><b>Aura</b></div>
       <button class="nav-action" id="new"><span data-icon="edit"></span>新对话</button>
       <button class="nav-action" id="find"><span data-icon="search"></span>搜索对话</button>
+      <button type="button" class="nav-action" id="openExtensions" aria-haspopup="dialog"><span data-icon="extensions"></span>扩展中心</button>
       <div class="nav-scroll">
         <h2>工作区</h2>
         <button id="project" class="project" aria-expanded="true" aria-controls="history"><span data-icon="folder"></span>Aura<span class="chevron" data-icon="chevron"></span></button>
@@ -66,6 +68,8 @@
         </section>
         <div id="approvals"></div>
         <div class="dock">
+          <div id="skillOptions" role="listbox" aria-label="匹配的技能" hidden></div>
+          <p id="composerSkillNotice" class="composer-skill-notice" role="status" hidden></p>
           <form id="composer" class="compose">
             <div class="context"><span data-icon="mac"></span>工作区<span class="context-divider"></span><span data-icon="folder"></span>Aura
               <span id="contextUsage" hidden></span>
@@ -201,6 +205,25 @@
   <form method="dialog" class="dialogtop"><span data-icon="search"></span><input id="filter" placeholder="搜索对话…" aria-label="搜索对话"><button title="关闭">Esc</button></form>
   <div id="matches"></div>
 </dialog>
+
+<dialog id="extensionDialog" aria-labelledby="extensionHeading">
+  <header class="ext-header">
+    <span data-icon="extensions"></span><h2 id="extensionHeading">扩展中心</h2>
+    <button class="icon-button" id="reloadExtensions" aria-label="刷新扩展" title="刷新扩展" data-icon="reload"></button>
+    <button class="icon-button" id="closeExtensions" aria-label="关闭扩展中心" data-icon="close" autofocus></button>
+  </header>
+  <nav id="extensionTabs" aria-label="扩展分类">
+    <button data-view="skills" aria-pressed="true">技能</button>
+    <button data-view="plugins" aria-pressed="false">插件</button>
+    <button data-view="servers" aria-pressed="false">MCP</button>
+    <button data-view="hooks" aria-pressed="false">Hook</button>
+    <button data-view="context" aria-pressed="false">上下文</button>
+  </nav>
+  <label id="extensionFilter"><span data-icon="search"></span><input type="search" id="extensionQuery" aria-label="搜索扩展" placeholder="按名称或描述搜索技能"></label>
+  <p id="extensionNotice" role="status" hidden></p>
+  <section id="extensionList" aria-label="扩展列表"></section>
+</dialog>
+
 <dialog id="modelHubDialog" aria-labelledby="hubHeading">
   <div class="hub-shell">
     <header class="hub-header">
@@ -241,4 +264,5 @@
 <script src="runtime.js"></script>
 <script src="logos.js"></script>
 <script src="galaxy.js"></script>
+<script src="extensions.js"></script>
 </body></html>

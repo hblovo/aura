@@ -32,21 +32,7 @@ func main() {
 
 	switch os.Args[1] {
 	case "plugin":
-		if len(os.Args) != 4 || os.Args[2] != "install" {
-			fmt.Fprintln(os.Stderr, "usage: aura plugin install <directory|https-git-url>")
-			os.Exit(1)
-		}
-		dir, err := extension.GetDirectory()
-		if err == nil {
-			var name string
-			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-			name, err = extension.InstallPlugin(ctx, dir, os.Args[3])
-			stop()
-			if err == nil {
-				fmt.Println("Installed plugin", name)
-			}
-		}
-		if err != nil {
+		if err := runPluginCommand(os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -80,8 +66,67 @@ func printUsage() {
 	fmt.Println("Aura — One Agent. Any Device. Anywhere.")
 	fmt.Println("  aura serve [--addr 127.0.0.1:8790] [--token <secret> | --no-local-auth]   Start runtime server with embedded mobile PWA")
 	fmt.Println("  aura plugin install <directory|https-git-url>              Install a native agent plugin")
+	fmt.Println("  aura plugin <enable|disable> <plugin-id>                  Enable or disable an installed plugin")
+	fmt.Println("  aura plugin list                                          List installed plugins and their status")
 	fmt.Println("  aura demo                                               Run a zero-key end-to-end tool loop demo")
 	fmt.Println("  aura run \"<prompt>\"                                     Run once against an OpenAI-compatible API")
+}
+
+func runPluginCommand(args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: aura plugin <install|enable|disable|list> [arg]")
+	}
+	dir, err := extension.GetDirectory()
+	if err != nil {
+		return err
+	}
+	switch args[0] {
+	case "install":
+		if len(args) != 2 {
+			return errors.New("usage: aura plugin install <directory|https-git-url>")
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		name, err := extension.InstallPlugin(ctx, dir, args[1])
+		if err != nil {
+			return err
+		}
+		fmt.Println("Installed plugin", name)
+		return nil
+	case "enable", "disable":
+		if len(args) != 2 {
+			return fmt.Errorf("usage: aura plugin %s <plugin-id>", args[0])
+		}
+		enabled := args[0] == "enable"
+		res, err := extension.SetPluginEnabled(dir, args[1], enabled, "")
+		if err != nil {
+			return err
+		}
+		if res.Enabled {
+			fmt.Println("Enabled plugin", res.ID)
+		} else {
+			fmt.Println("Disabled plugin", res.ID)
+		}
+		return nil
+	case "list":
+		if len(args) != 1 {
+			return errors.New("usage: aura plugin list")
+		}
+		plugins, _, err := extension.ListInstalledPlugins(dir)
+		if err != nil {
+			return err
+		}
+		for _, p := range plugins {
+			if p.Error != "" {
+				fmt.Printf("%s\t%s\t%s\n", p.ID, p.Status, p.Error)
+			} else {
+				fmt.Printf("%s\t%s\t%s\n", p.ID, p.Status, p.Version)
+			}
+		}
+		return nil
+	default:
+		return errors.New("usage: aura plugin <install|enable|disable|list> [arg]")
+	}
 }
 
 func runServe(args []string) error {

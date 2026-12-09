@@ -86,6 +86,8 @@ type AgentEvent struct {
 	Delta string
 	// Item 表示本次刚产出并已持久化的完整时间线条目。
 	Item *defs.Item
+	// MCPServers 表示本轮完成 MCP 发现后各服务的可用工具摘要。
+	MCPServers []MCPServerStatus
 }
 
 // AgentResult 汇总一次 Run 结束后的产出。
@@ -224,7 +226,10 @@ func (a *agentImpl) Run(ctx context.Context, userPrompt string, events chan<- *A
 			session.cancel()
 		}
 	}()
-	mcpDefs, err := a.connectServers(ctx, a.catalog.Servers)
+	mcpDefs, mcpStatuses, err := a.connectServers(ctx, a.catalog.Servers)
+	if events != nil && len(mcpStatuses) > 0 {
+		events <- &AgentEvent{MCPServers: mcpStatuses}
+	}
 	if err != nil {
 		return a.buildResult(0), err
 	}

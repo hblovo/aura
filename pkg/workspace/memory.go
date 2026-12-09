@@ -12,6 +12,9 @@ import (
 	"strings"
 )
 
+// MemoryIndexLimit 是每个记忆索引在一轮中载入的字节上限。
+const MemoryIndexLimit = 8 << 10
+
 // MemoryFiles 按用户和工作区分隔跨会话文件。第一次写入时才创建目录。
 type MemoryFiles struct{ directory, projectDirectory string }
 

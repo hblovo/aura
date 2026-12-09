@@ -1,4 +1,6 @@
 const icons = {
+  extensions:'<rect x="3" y="3" width="7" height="7" rx="1.8"/><rect x="3" y="14" width="7" height="7" rx="1.8"/><rect x="14" y="14" width="7" height="7" rx="1.8"/><path d="M17.5 3v7M14 6.5h7"/>',
+  reload:'<path d="M20 11a8 8 0 1 0-2 6M20 5v6h-6"/>',
   edit: '<path d="M13 5H5v14h14v-8M10 14l1-4 7-7 3 3-7 7z"/>',
   search: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/>',
   mac: '<rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/>',
@@ -56,6 +58,8 @@ const conversationDrafts = new Map();
 let currentQueued = 0;
 let activePhase = "等待输入";
 let activeTurnStartedAt = 0;
+let activeTurns = [];
+let activeMCPServers = [];
 let runTrace = [];
 let activityTimer = null;
 let inspectorTab = "";
@@ -191,6 +195,8 @@ $("compactContext").onclick = async () => {
 };
 
 function setStatus(status, queued = 0) {
+  const prevStatus = currentStatus;
+  const prevQueued = currentQueued;
   currentStatus = status || "idle";
   renderContextBudget();
   currentQueued = queued || 0;
@@ -205,7 +211,22 @@ function setStatus(status, queued = 0) {
     activePhase = "正在等待模型响应…";
   }
   syncActivityTimer();
+  if (prevStatus !== currentStatus || prevQueued !== currentQueued) {
+    notifySessionState();
+  }
 }
+
+function notifySessionState() {
+  window.dispatchEvent(new CustomEvent("aura:session-state"));
+}
+
+window.auraGetSessionContext = () => ({
+  convId: activeConvId,
+  convTitle: $("crumb")?.textContent || "",
+  harness: $("composer")?.dataset.harness || "builtin",
+  status: currentStatus,
+  mcpServers: activeMCPServers,
+});
 
 function getLogPath() {
   if (!activeConvId || !activeSessionId) return "";
@@ -590,6 +611,8 @@ function applySnapshot(snap) {
   contextBudget = snap.context || null;
   activeSessionId = snap.session_id || "";
   const turns = snap.turns || [];
+  activeTurns = Array.isArray(snap.turns) ? snap.turns.map((t) => ({ ...t })) : [];
+  activeMCPServers = Array.isArray(snap.mcp_servers) ? snap.mcp_servers.map((s) => ({ ...s })) : [];
   runTrace = [];
   $("timeline").replaceChildren();
   (snap.items || []).forEach(renderItem);
@@ -623,7 +646,8 @@ function applySnapshot(snap) {
     activePhase = "等待输入";
   }
   setStatus(snap.status || "idle", snap.queued_count || 0);
-  pushTrace("snapshot", `已同步快照 (${(snap.items || []).length} 条记录, ${turns.length} 轮)`);
+  notifySessionState();
+  pushTrace("snapshot", `已同步快照 (${(snap.items || []).length} 条记录, ${activeTurns.length} 轮)`);
 }
 
 function teardownWS() {
@@ -748,10 +772,26 @@ function connectWS(convId) {
       if (currentStatus === "running") setPhase("已响应审批，继续执行…");
       pushTrace("approval", `审批结果: ${data.approved ? "允许" : "拒绝"}`);
     }
+    if (data.type === "execution_changed") {
+      activeMCPServers = Array.isArray(data.mcp_servers) ? data.mcp_servers.map((s) => ({ ...s })) : [];
+      loadConversations();
+      notifySessionState();
+    }
+    if (data.type === "mcp_updated") {
+      activeMCPServers = Array.isArray(data.mcp_servers) ? data.mcp_servers.map((s) => ({ ...s })) : [];
+      pushTrace("mcp", `已更新 MCP 工具发现 (${activeMCPServers.length} 个服务)`);
+      notifySessionState();
+    }
     if (data.type === "turn_finished") {
       if (data.turn) {
         trajectory.recordTurn(data.turn);
         renderTurnActions(data.turn);
+        upsertTurnRecord(data.turn);
+      }
+      if (Array.isArray(data.mcp_servers)) {
+        activeMCPServers = data.mcp_servers.map((s) => ({ ...s }));
+      } else {
+        activeMCPServers = activeMCPServers.map((s) => ({ ...s, live: false }));
       }
       for (const draft of $("timeline").querySelectorAll("[data-draft]")) draft.remove();
       $("conversation").scrollTop = $("conversation").scrollHeight;
@@ -760,6 +800,7 @@ function connectWS(convId) {
       const statusText = turnStatusLabel(data.turn?.status || (data.error ? "failed" : "completed"));
       pushTrace("turn_finished", `轮次结束 · ${statusText}${data.error ? ` (${data.error})` : ""}`);
       loadConversations();
+      notifySessionState();
     }
   };
   socket.onclose = () => {
@@ -784,6 +825,8 @@ async function selectConversation(convId) {
   activeConvId = convId;
   renderAttachmentDraft();
   activeSessionId = "";
+  activeTurns = [];
+  activeMCPServers = [];
   runTrace = [];
   if (narrow.matches) setRail(false);
   $("timeline").replaceChildren();
@@ -806,6 +849,8 @@ async function loadConversations() {
   const reqSeq = ++convListReqSeq;
   const data = await api("/api/v1/conversations");
   if (reqSeq !== convListReqSeq) return data.conversations || [];
+  $("composer").dataset.harness = data.conversations?.find(c => c.id === activeConvId)?.harness_id || "builtin";
+  notifySessionState();
   const list = $("history");
   renderConversationRows(list, data.conversations || []);
   (data.conversations || []).forEach(c => {
@@ -1631,6 +1676,8 @@ async function submit(mode) {
   const reasoningEffort = selectedEffortChoice()?.value || "";
   let convID = draftID;
   try {
+    if (window.auraCheckDraftSkills && !await window.auraCheckDraftSkills()) return;
+    if (activeConvId !== draftID || input.value.trim() !== text) return;
     if (!convID) {
       convID = await createConversation();
       if (files.length) {
@@ -1658,8 +1705,14 @@ async function submit(mode) {
     } else {
       await api(path, {method:"POST", body:JSON.stringify({text,mode,reasoning_effort:reasoningEffort})});
     }
-    if (activeConvId === convID && input.value.trim() === text) input.value = "";
+    // 服务确认接收后再清空草稿，失败时保留用户输入
+    if (activeConvId === convID && input.value.trim() === text) {
+      input.value = "";
+      if (typeof syncPromptHeight === "function") syncPromptHeight();
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    }
   } catch (e) {
+    window.dispatchEvent(new CustomEvent("aura:submit-failed"));
     if (String(e.message) !== "unauthorized") alert("发送失败: " + e.message);
   } finally {
     uploadingConversation = null;
@@ -1781,8 +1834,49 @@ $("composer").onsubmit = async (event) => {
 $("stopBtn").onclick = async () => {
   if (activeConvId) await api(`/api/v1/conversations/${encodeURIComponent(activeConvId)}/interrupt`, { method: "POST" });
 };
+const coarsePointerQuery = matchMedia("(pointer: coarse)");
+function syncComposerPointerHints() {
+  const input = $("promptInput");
+  const sendBtn = $("sendBtn");
+  const coarse = matchMedia("(pointer: coarse)").matches;
+  if (coarse) {
+    input.setAttribute("enterkeyhint", "enter");
+    sendBtn.title = "发送消息";
+  } else {
+    input.removeAttribute("enterkeyhint");
+    sendBtn.title = "发送消息（Return）";
+  }
+}
+function syncPromptHeight() {
+  const input = $("promptInput");
+  if (!input) return;
+  input.style.height = "auto";
+  const maxHeight = Math.max(88, Math.min(180, Math.floor((window.visualViewport?.height || window.innerHeight) * 0.28)));
+  input.style.height = Math.min(input.scrollHeight, maxHeight) + "px";
+}
+syncComposerPointerHints();
+syncPromptHeight();
+coarsePointerQuery.addEventListener("change", syncComposerPointerHints);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) syncComposerPointerHints();
+});
+if (window.visualViewport) {
+  window.visualViewport.addEventListener("resize", () => {
+    syncPromptHeight();
+    if (document.activeElement === $("promptInput")) {
+      $("composer").scrollIntoView({ block: "nearest" });
+    }
+  });
+}
+$("promptInput").addEventListener("input", syncPromptHeight);
 $("promptInput").addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("composer").requestSubmit(); }
+  if (e.defaultPrevented) return;
+  if (e.isComposing || e.keyCode === 229) return;
+  if (e.key !== "Enter") return;
+  if (matchMedia("(pointer: coarse)").matches) return;
+  if (e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return;
+  e.preventDefault();
+  $("composer").requestSubmit();
 });
 $("saveTokenBtn").onclick = () => {
   token = $("tokenInput").value.trim();

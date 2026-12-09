@@ -1,9 +1,13 @@
 package extension
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"slices"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestInstallPlugin(t *testing.T) {
@@ -44,4 +48,265 @@ func TestInstallPlugin(t *testing.T) {
 			}
 		})
 	}
+}
+
+func writeTestFile(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPluginEnableDisableLifecycle(t *testing.T) {
+	cfg := t.TempDir()
+	ws := t.TempDir()
+	home := t.TempDir()
+
+	// 用户独立配置的同名 MCP 服务 shared 优先于插件。
+	writeTestFile(t, filepath.Join(cfg, "mcp_servers", "shared.yaml"), "id: shared\ntype: http\nurl: https://standalone.example/mcp\n")
+	writeTestFile(t, filepath.Join(cfg, "plugins", "docs", ".aura-plugin", "plugin.yaml"), ""+
+		"name: docs\nversion: '2.0'\ndescription: 文档助手\n"+
+		"hooks:\n  PreToolUse:\n    - matcher: read_file\n      hooks: [{type: command, command: 'echo ok'}]\n"+
+		"mcp_servers:\n  - id: shared\n    type: http\n    url: https://plugin.example/shared\n  - id: docs-mcp\n    type: http\n    url: https://plugin.example/docs\n")
+	writeTestFile(t, filepath.Join(cfg, "plugins", "docs", "skills", "check", "SKILL.md"), "---\nname: check\ndescription: 检查文档\n---\nBODY")
+
+	// 1. 初始安装清单与能力统计（含被覆盖的同名 MCP）。
+	installed, v1, err := ListInstalledPlugins(cfg)
+	if err != nil {
+		t.Fatalf("ListInstalledPlugins: %v", err)
+	}
+	if len(installed) != 1 || installed[0].ID != "docs" || !installed[0].Enabled || installed[0].Status != "enabled" {
+		t.Fatalf("unexpected installed plugins: %+v", installed)
+	}
+	if !slices.Equal(installed[0].Skills, []string{"docs:check"}) || len(installed[0].Hooks) != 1 ||
+		!slices.Equal(installed[0].Servers, []string{"shared", "docs-mcp"}) ||
+		!slices.Equal(installed[0].OverriddenServers, []string{"shared"}) {
+		t.Fatalf("unexpected plugin capabilities: %+v", installed[0])
+	}
+
+	// 2. 并发切换同一版本：串行化后仅一次成功，另一次返回版本冲突。
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	for i := range 2 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_, errs[idx] = SetPluginEnabled(cfg, "docs", false, v1)
+		}(i)
+	}
+	wg.Wait()
+	successes, conflicts := 0, 0
+	for _, e := range errs {
+		if e == nil {
+			successes++
+		} else if errors.Is(e, ErrVersionConflict) {
+			conflicts++
+		} else {
+			t.Fatalf("unexpected concurrent error: %v", e)
+		}
+	}
+	if successes != 1 || conflicts != 1 {
+		t.Fatalf("concurrent toggle results: successes=%d conflicts=%d errs=%v", successes, conflicts, errs)
+	}
+
+	// 3. 停用后目录不再加载插件能力，但安装目录文件保留，独立同名 MCP 仍有效。
+	cat, err := LoadCatalog(cfg, ws, home)
+	if err != nil {
+		t.Fatalf("LoadCatalog after disable: %v", err)
+	}
+	if _, ok := cat.Skills["docs:check"]; ok {
+		t.Fatal("disabled plugin skill should not be loaded")
+	}
+	if len(cat.Hooks["PreToolUse"]) != 0 {
+		t.Fatal("disabled plugin hooks should not be loaded")
+	}
+	if len(cat.Servers) != 1 || cat.Servers[0].ID != "shared" || cat.Servers[0].Plugin != "" {
+		t.Fatalf("standalone MCP server should remain active: %+v", cat.Servers)
+	}
+	if _, err := os.Stat(filepath.Join(cfg, "plugins", "docs", ".aura-plugin", "plugin.yaml")); err != nil {
+		t.Fatalf("plugin files must remain on disk: %v", err)
+	}
+
+	// 4. 重复设置为同一状态返回成功（幂等）。
+	resSame, err := SetPluginEnabled(cfg, "docs", false, cat.Version)
+	if err != nil || resSame.Enabled {
+		t.Fatalf("idempotent disable failed: %+v %v", resSame, err)
+	}
+
+	// 5. 过期版本返回 ErrVersionConflict。
+	if _, err := SetPluginEnabled(cfg, "docs", true, v1); !errors.Is(err, ErrVersionConflict) {
+		t.Fatalf("stale version err = %v, want ErrVersionConflict", err)
+	}
+
+	// 6. 重新启用恢复能力，并持久化在磁盘。
+	resEnable, err := SetPluginEnabled(cfg, "docs", true, resSame.Version)
+	if err != nil || !resEnable.Enabled {
+		t.Fatalf("re-enable failed: %+v %v", resEnable, err)
+	}
+	cat, err = LoadCatalog(cfg, ws, home)
+	if err != nil {
+		t.Fatalf("LoadCatalog after re-enable: %v", err)
+	}
+	if _, ok := cat.Skills["docs:check"]; !ok || len(cat.Servers) != 2 {
+		t.Fatalf("re-enabled plugin missing capabilities: skills=%v servers=%v", cat.Skills, cat.Servers)
+	}
+
+	// 7. 失效插件自救：损坏清单时 LoadCatalog 失败，但 ListInstalledPlugins 可定位并允许停用；重新启用返回 ErrInvalidCatalog 且保留原配置。
+	writeTestFile(t, filepath.Join(cfg, "plugins", "broken", ".aura-plugin", "plugin.yaml"), "name: [invalid")
+	if _, err := LoadCatalog(cfg, ws, home); err == nil {
+		t.Fatal("expected LoadCatalog to fail when broken plugin is enabled")
+	}
+	installed, brokenVer, err := ListInstalledPlugins(cfg)
+	if err != nil {
+		t.Fatalf("ListInstalledPlugins with broken plugin: %v", err)
+	}
+	foundBroken := false
+	for _, p := range installed {
+		if p.ID == "broken" {
+			foundBroken = true
+			if p.Status != "error" || p.Error == "" || !p.Enabled {
+				t.Fatalf("unexpected broken plugin entry: %+v", p)
+			}
+		}
+	}
+	if !foundBroken {
+		t.Fatalf("broken plugin missing from installed list: %+v", installed)
+	}
+	disabledBroken, err := SetPluginEnabled(cfg, "broken", false, brokenVer)
+	if err != nil {
+		t.Fatalf("disable broken plugin: %v", err)
+	}
+	if _, err := LoadCatalog(cfg, ws, home); err != nil {
+		t.Fatalf("LoadCatalog should recover after disabling broken plugin: %v", err)
+	}
+	beforeBytes, err := os.ReadFile(filepath.Join(cfg, pluginStateFileName))
+	if err != nil {
+		t.Fatalf("read plugins.json: %v", err)
+	}
+	if _, err := SetPluginEnabled(cfg, "broken", true, disabledBroken.Version); !errors.Is(err, ErrInvalidCatalog) {
+		t.Fatalf("re-enable broken plugin err = %v, want ErrInvalidCatalog", err)
+	}
+	afterBytes, err := os.ReadFile(filepath.Join(cfg, pluginStateFileName))
+	if err != nil || string(beforeBytes) != string(afterBytes) {
+		t.Fatalf("failed validation must preserve original plugins.json: before=%q after=%q err=%v", beforeBytes, afterBytes, err)
+	}
+}
+
+func TestPluginToggleWriteFailureAndConcurrentSnapshotConsistency(t *testing.T) {
+	t.Run("write failure preserves disk and catalog state", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root ignores directory permissions")
+		}
+		cfg := t.TempDir()
+		ws := t.TempDir()
+		home := t.TempDir()
+		writeTestFile(t, filepath.Join(cfg, "plugins", "docs", ".aura-plugin", "plugin.yaml"), "name: docs\nversion: '1'\n")
+		writeTestFile(t, filepath.Join(cfg, "plugins", "docs", "skills", "check", "SKILL.md"), "---\nname: check\ndescription: Check\n---\nBODY")
+
+		// 先正常停用一次，确保 plugins.json 与 .plugins.lock 均已落盘。
+		_, v1, err := ListInstalledPlugins(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := SetPluginEnabled(cfg, "docs", false, v1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		beforeBytes, err := os.ReadFile(filepath.Join(cfg, pluginStateFileName))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// 将配置目录设为只读，使原子写入临时文件失败。
+		if err := os.Chmod(cfg, 0500); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(cfg, 0700)
+
+		if _, err := SetPluginEnabled(cfg, "docs", true, res.Version); err == nil {
+			t.Fatal("expected SetPluginEnabled to fail on read-only config dir")
+		}
+		afterBytes, err := os.ReadFile(filepath.Join(cfg, pluginStateFileName))
+		if err != nil || string(beforeBytes) != string(afterBytes) {
+			t.Fatalf("write failure corrupted plugins.json: before=%q after=%q err=%v", beforeBytes, afterBytes, err)
+		}
+		cat, err := LoadCatalog(cfg, ws, home)
+		if err != nil {
+			t.Fatalf("LoadCatalog after failed write: %v", err)
+		}
+		if _, exists := cat.Skills["docs:check"]; exists {
+			t.Fatal("failed re-enable must not activate plugin skill")
+		}
+	})
+
+	t.Run("concurrent snapshot reads never observe torn plugin state", func(t *testing.T) {
+		cfg := t.TempDir()
+		ws := t.TempDir()
+		home := t.TempDir()
+		writeTestFile(t, filepath.Join(cfg, "plugins", "docs", ".aura-plugin", "plugin.yaml"), "name: docs\nversion: '1'\n")
+		writeTestFile(t, filepath.Join(cfg, "plugins", "docs", "skills", "check", "SKILL.md"), "---\nname: check\ndescription: Check\n---\nBODY")
+
+		stop := make(chan struct{})
+		errCh := make(chan error, 8)
+		var wg sync.WaitGroup
+
+		// 多个并发读者持续读取 LoadCatalogSnapshot，断言每次快照内部完全自洽。
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					snap, err := LoadCatalogSnapshot(cfg, ws, home)
+					if err != nil {
+						errCh <- err
+						return
+					}
+					if snap.Err != nil || snap.Catalog == nil || len(snap.Plugins) != 1 {
+						errCh <- errors.New("unexpected invalid snapshot during valid toggles")
+						return
+					}
+					enabled := snap.Plugins[0].Enabled
+					_, hasSkill := snap.Catalog.Skills["docs:check"]
+					if enabled != hasSkill {
+						errCh <- errors.New("torn snapshot: plugin enabled flag disagrees with catalog skills")
+						return
+					}
+					if snap.Version != snap.Catalog.Version {
+						errCh <- errors.New("torn snapshot: version mismatch")
+						return
+					}
+					time.Sleep(time.Millisecond)
+				}
+			}()
+		}
+
+		// 写者反复切换启停状态。
+		for i := range 20 {
+			_, ver, err := ListInstalledPlugins(cfg)
+			if err != nil {
+				close(stop)
+				wg.Wait()
+				t.Fatal(err)
+			}
+			if _, err := SetPluginEnabled(cfg, "docs", i%2 == 0, ver); err != nil {
+				close(stop)
+				wg.Wait()
+				t.Fatal(err)
+			}
+		}
+		close(stop)
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatal(err)
+		}
+	})
 }

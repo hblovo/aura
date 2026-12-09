@@ -17,7 +17,7 @@ import (
 // GetContent 在用户显式引用技能时读取其完整指令。
 func (s Skill) GetContent() (string, error) { return readTextFile(s.Path, 1<<20) }
 
-func (c *Catalog) loadSkills(dir, prefix string) error {
+func (c *Catalog) loadSkills(dir, prefix string, project bool) error {
 	if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
@@ -40,6 +40,7 @@ func (c *Catalog) loadSkills(dir, prefix string) error {
 			return fmt.Errorf("%s: %w", file, err)
 		}
 		if _, found := c.Skills[s.Name]; !found {
+			s.Project = project
 			c.Skills[s.Name] = s
 		}
 		if entry.IsDir() {

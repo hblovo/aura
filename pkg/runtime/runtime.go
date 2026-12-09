@@ -14,6 +14,7 @@ import (
 	"github.com/hblovo/aura/pkg/agent"
 	"github.com/hblovo/aura/pkg/attachment"
 	"github.com/hblovo/aura/pkg/defs"
+	"github.com/hblovo/aura/pkg/extension"
 	"github.com/hblovo/aura/pkg/harness"
 	"github.com/hblovo/aura/pkg/modelhub"
 	"github.com/hblovo/aura/pkg/session"
@@ -52,6 +53,10 @@ type Runtime interface {
 	DeleteConversation(ctx context.Context, id defs.ConversationID) error
 	// ListConversations 按创建时间倒序返回全部对话摘要。
 	ListConversations(ctx context.Context) ([]ConversationSummary, error)
+	// GetConversation 返回单个对话的元信息与实时运行状态摘要。
+	GetConversation(ctx context.Context, id defs.ConversationID) (ConversationSummary, error)
+	// DiscoverMCPServer 在指定空闲原生会话中执行单个 MCP 服务的只读发现并同步状态。
+	DiscoverMCPServer(ctx context.Context, id defs.ConversationID, server extension.MCPServer) (agent.MCPServerStatus, error)
 	// GetAttachment 读取指定对话已发布的附件快照。
 	GetAttachment(context.Context, defs.ConversationID, string) (defs.Attachment, []byte, error)
 	// GetSnapshot 返回指定对话根 Session 的完整历史与状态。
@@ -373,6 +378,29 @@ func (r *runtimeImpl) ListConversations(ctx context.Context) ([]ConversationSumm
 		return summaries[i].CreatedAt > summaries[j].CreatedAt
 	})
 	return summaries, nil
+}
+
+func (r *runtimeImpl) GetConversation(ctx context.Context, id defs.ConversationID) (ConversationSummary, error) {
+	rec, err := r.getConversation(ctx, id)
+	if err != nil {
+		return ConversationSummary{}, err
+	}
+	rec.metaMu.Lock()
+	summary := ConversationSummary{ConversationMeta: rec.meta, Status: session.StatusIdle}
+	if status, err := rec.session.GetStatus(ctx); err == nil {
+		summary.Status = status.Status
+		summary.EffortChoices = status.EffortChoices
+	}
+	rec.metaMu.Unlock()
+	return summary, nil
+}
+
+func (r *runtimeImpl) DiscoverMCPServer(ctx context.Context, id defs.ConversationID, server extension.MCPServer) (agent.MCPServerStatus, error) {
+	rec, err := r.getConversation(ctx, id)
+	if err != nil {
+		return agent.MCPServerStatus{}, err
+	}
+	return rec.session.DiscoverMCPServer(ctx, server)
 }
 
 func (r *runtimeImpl) CompactContext(ctx context.Context, id defs.ConversationID) error {

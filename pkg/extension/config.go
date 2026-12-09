@@ -19,9 +19,11 @@ import (
 
 // Catalog 是一轮执行可见的技能、生命周期命令与 MCP 服务。
 type Catalog struct {
+	Version string
 	Skills  map[string]Skill
 	Hooks   map[string][]Hook
 	Servers []MCPServer
+	Plugins []PluginInfo
 }
 
 var validName = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
@@ -66,19 +68,49 @@ func entries(dir string) ([]os.DirEntry, error) {
 
 // LoadCatalog 按项目、用户和插件来源收集技能，仅从用户配置目录加载可执行扩展。
 func LoadCatalog(dir, workspace, home string) (*Catalog, error) {
-	c := &Catalog{Skills: map[string]Skill{}, Hooks: map[string][]Hook{}}
-	for _, path := range []string{filepath.Join(workspace, ".agents", "skills"), filepath.Join(workspace, ".claude", "skills"), filepath.Join(dir, "skills"), filepath.Join(home, ".agents", "skills"), filepath.Join(home, ".claude", "skills")} {
-		if err := c.loadSkills(path, ""); err != nil {
+	unlock, err := lockConfigDirectoryShared(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	version, err := GetCatalogVersion(dir)
+	if err != nil {
+		return nil, err
+	}
+	disabled, err := readDisabledPlugins(dir)
+	if err != nil {
+		return nil, err
+	}
+	return loadCatalogWithDisabled(dir, workspace, home, version, disabled)
+}
+
+func loadCatalogWithDisabled(dir, workspace, home, version string, disabled map[string]bool) (*Catalog, error) {
+	c := &Catalog{Version: version, Skills: map[string]Skill{}, Hooks: map[string][]Hook{}, Plugins: []PluginInfo{}}
+	for _, sub := range []string{".agents", ".claude"} {
+		if err := c.loadSkills(filepath.Join(workspace, sub, "skills"), "", true); err != nil {
 			return nil, err
 		}
 	}
-	if err := c.loadDefinitions(dir); err != nil {
+	for _, path := range []string{filepath.Join(dir, "skills"), filepath.Join(home, ".agents", "skills"), filepath.Join(home, ".claude", "skills")} {
+		if err := c.loadSkills(path, "", false); err != nil {
+			return nil, err
+		}
+	}
+	if err := c.loadDefinitionsWithDisabled(dir, disabled); err != nil {
 		return nil, err
 	}
 	return c, nil
 }
 
 func (c *Catalog) loadDefinitions(dir string) error {
+	disabled, err := readDisabledPlugins(dir)
+	if err != nil {
+		return err
+	}
+	return c.loadDefinitionsWithDisabled(dir, disabled)
+}
+
+func (c *Catalog) loadDefinitionsWithDisabled(dir string, disabled map[string]bool) error {
 	for _, sub := range []string{"hooks", "mcp_servers", "plugins"} {
 		files, err := entries(filepath.Join(dir, sub))
 		if err != nil {
@@ -91,6 +123,9 @@ func (c *Catalog) loadDefinitions(dir string) error {
 			path := filepath.Join(dir, sub, entry.Name())
 			if sub == "plugins" {
 				if !entry.IsDir() {
+					continue
+				}
+				if disabled[entry.Name()] {
 					continue
 				}
 				manifest, err := readManifest(path)
@@ -113,7 +148,7 @@ func (c *Catalog) loadDefinitions(dir string) error {
 				if err := readYAML(path, &file); err != nil {
 					return err
 				}
-				if err := c.addHooks(file.Hooks, filepath.Dir(path), ""); err != nil {
+				if err := c.addHooks(file.Hooks, filepath.Dir(path), "", entry.Name()); err != nil {
 					return fmt.Errorf("%s: %w", path, err)
 				}
 			} else {
@@ -130,7 +165,7 @@ func (c *Catalog) loadDefinitions(dir string) error {
 	return nil
 }
 
-func (c *Catalog) addHooks(groups map[string][]hookGroup, dir, plugin string) error {
+func (c *Catalog) addHooks(groups map[string][]hookGroup, dir, plugin, source string) error {
 	for event, list := range groups {
 		switch event {
 		case "SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop":
@@ -178,6 +213,8 @@ func (c *Catalog) addHooks(groups map[string][]hookGroup, dir, plugin string) er
 						return fmt.Errorf("missing hook script %s", h.Script)
 					}
 				}
+				h.Pattern = group.Matcher
+				h.Source = source
 				h.Matcher = matcher
 				h.PluginRoot = plugin
 				c.Hooks[event] = append(c.Hooks[event], h)
@@ -206,7 +243,7 @@ func (c *Catalog) addServer(s MCPServer) error {
 	}
 	for _, old := range c.Servers {
 		if old.ID == s.ID {
-			if !old.fromPlugin && s.fromPlugin {
+			if old.Plugin == "" && s.Plugin != "" {
 				return nil
 			}
 			return fmt.Errorf("duplicate MCP server %q", s.ID)
@@ -217,20 +254,21 @@ func (c *Catalog) addServer(s MCPServer) error {
 }
 
 func (c *Catalog) loadPlugin(dir string, m pluginManifest) error {
+	c.Plugins = append(c.Plugins, PluginInfo{Name: m.Name, Version: m.Version, Description: m.Description})
 	for _, skills := range append([]string{cmp.Or(m.Skills, "skills")}, m.SkillDirs...) {
 		if !filepath.IsLocal(skills) {
 			return errors.New("skills must be inside plugin directory")
 		}
-		if err := c.loadSkills(filepath.Join(dir, skills), m.Name+":"); err != nil {
+		if err := c.loadSkills(filepath.Join(dir, skills), m.Name+":", false); err != nil {
 			return err
 		}
 	}
-	if err := c.addHooks(m.Hooks, dir, dir); err != nil {
+	if err := c.addHooks(m.Hooks, dir, dir, m.Name); err != nil {
 		return err
 	}
 	replace := strings.NewReplacer("${AURA_PLUGIN_ROOT}", dir, "${OPENVAALA_PLUGIN_ROOT}", dir)
 	for _, s := range m.Servers {
-		s.fromPlugin = true
+		s.Plugin = m.Name
 		if s.Type == "stdio" {
 			s.Command = replace.Replace(s.Command)
 			for i, arg := range s.Args {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"github.com/hblovo/aura/pkg/agent"
 	"github.com/hblovo/aura/pkg/attachment"
 	"github.com/hblovo/aura/pkg/defs"
+	"github.com/hblovo/aura/pkg/extension"
 	"github.com/hblovo/aura/pkg/harness"
 	"github.com/hblovo/aura/pkg/modelhub"
 	"github.com/hblovo/aura/pkg/storage"
@@ -22,6 +24,13 @@ import (
 )
 
 // ==================== 公开契约与事件 ====================
+
+var (
+	// ErrMCPDiscoveryBusy 表示当前会话的同一 MCP 服务已有进行中的手动检查。
+	ErrMCPDiscoveryBusy = errors.New("该 MCP 服务正在检查中，请稍候")
+	// ErrMCPDiscoveryConflict 表示会话运行中、使用外部引擎或发现期间状态变更导致请求失效。
+	ErrMCPDiscoveryConflict = errors.New("当前会话状态不支持手动检查 MCP 服务")
+)
 
 // InputMode 控制用户输入在 Session 忙碌时的处理策略。
 type InputMode string
@@ -56,28 +65,30 @@ const (
 	EventQueueUpdated      EventType = "queue_updated"
 	EventApprovalRequested EventType = "approval_requested"
 	EventApprovalResolved  EventType = "approval_resolved"
+	EventMCPUpdated        EventType = "mcp_updated"
 )
 
 // SessionEvent 是 Session 向订阅客户端实时推送的状态变化事实。
 type SessionEvent struct {
 	Context *agent.ContextBudget `json:"context,omitempty"`
 	// Seq 是单调递增的事件位置序号；首帧 snapshot 为基线序号，后续事件严格按 Seq+1 连续递增。
-	Seq            uint64                `json:"seq"`
-	Type           EventType             `json:"type"`
-	ConversationID defs.ConversationID   `json:"conversation_id"`
-	SessionID      defs.SessionID        `json:"session_id"`
-	TurnID         defs.TurnID           `json:"turn_id,omitempty"`
-	Turn           *defs.TurnRecord      `json:"turn,omitempty"`
-	ItemID         defs.ItemID           `json:"item_id,omitempty"`
-	DeltaKind      defs.DeltaKind        `json:"delta_kind,omitempty"`
-	Delta          string                `json:"delta,omitempty"`
-	Item           *defs.Item            `json:"item,omitempty"`
-	Snapshot       *Snapshot             `json:"snapshot,omitempty"`
-	Approval       *defs.ApprovalRequest `json:"approval,omitempty"`
-	Approved       *bool                 `json:"approved,omitempty"`
-	Status         Status                `json:"status,omitempty"`
-	QueuedCount    int                   `json:"queued_count"`
-	Error          string                `json:"error,omitempty"`
+	Seq            uint64                  `json:"seq"`
+	Type           EventType               `json:"type"`
+	ConversationID defs.ConversationID     `json:"conversation_id"`
+	SessionID      defs.SessionID          `json:"session_id"`
+	TurnID         defs.TurnID             `json:"turn_id,omitempty"`
+	Turn           *defs.TurnRecord        `json:"turn,omitempty"`
+	ItemID         defs.ItemID             `json:"item_id,omitempty"`
+	DeltaKind      defs.DeltaKind          `json:"delta_kind,omitempty"`
+	Delta          string                  `json:"delta,omitempty"`
+	Item           *defs.Item              `json:"item,omitempty"`
+	Snapshot       *Snapshot               `json:"snapshot,omitempty"`
+	Approval       *defs.ApprovalRequest   `json:"approval,omitempty"`
+	Approved       *bool                   `json:"approved,omitempty"`
+	Status         Status                  `json:"status,omitempty"`
+	QueuedCount    int                     `json:"queued_count"`
+	Error          string                  `json:"error,omitempty"`
+	MCPServers     []agent.MCPServerStatus `json:"mcp_servers,omitempty"`
 }
 
 // Snapshot 是新接入或重连客户端用于建立状态基线的完整只读视图。
@@ -93,6 +104,7 @@ type Snapshot struct {
 	DraftItems       []*defs.Item            `json:"draft_items"`
 	Turns            []defs.TurnRecord       `json:"turns,omitempty"`
 	PendingApprovals []*defs.ApprovalRequest `json:"pending_approvals,omitempty"`
+	MCPServers       []agent.MCPServerStatus `json:"mcp_servers,omitempty"`
 }
 
 // Subscription 表示在同一事件循环步中原子建立的初始快照与后续连续事件流。
@@ -125,6 +137,8 @@ type Session interface {
 	GetAttachment(context.Context, string) (defs.Attachment, error)
 	// GetSnapshot 返回当前历史条目与运行状态快照（深拷贝 Item 防止外部篡改）。
 	GetSnapshot(ctx context.Context) (Snapshot, error)
+	// DiscoverMCPServer 在空闲原生会话中执行单个 MCP 服务的只读发现；同服务并发请求返回 ErrMCPDiscoveryBusy，新轮次或引擎切换会中止并废弃进行中的发现。
+	DiscoverMCPServer(ctx context.Context, server extension.MCPServer) (agent.MCPServerStatus, error)
 	// Subscribe 订阅实时事件流；调用方不用时须调用 Unsubscribe 释放。
 	Subscribe(ctx context.Context) (*Subscription, error)
 }
@@ -230,6 +244,49 @@ type resolveApprovalRequest struct {
 
 func (resolveApprovalRequest) isSessionRequest() {}
 
+type activeMCPDiscovery struct {
+	discoveryID uint64
+	generation  uint64
+	cancel      context.CancelFunc
+}
+
+type mcpDiscoveryTicket struct {
+	discoveryID uint64
+	generation  uint64
+	ctx         context.Context
+	cancel      context.CancelFunc
+}
+
+type beginMCPDiscoveryResult struct {
+	ticket mcpDiscoveryTicket
+	err    error
+}
+
+// beginMCPDiscoveryRequest 在单协程事件循环内登记一次手动 MCP 发现，拒绝同服务并发与非法状态。
+type beginMCPDiscoveryRequest struct {
+	serverID string
+	reply    chan beginMCPDiscoveryResult
+}
+
+func (beginMCPDiscoveryRequest) isSessionRequest() {}
+
+type finishMCPDiscoveryResult struct {
+	status agent.MCPServerStatus
+	err    error
+}
+
+// finishMCPDiscoveryRequest 在手动 MCP 发现结束后向事件循环提交结果并释放进行中登记。
+type finishMCPDiscoveryRequest struct {
+	serverID    string
+	discoveryID uint64
+	generation  uint64
+	canceled    bool
+	status      agent.MCPServerStatus
+	reply       chan finishMCPDiscoveryResult
+}
+
+func (finishMCPDiscoveryRequest) isSessionRequest() {}
+
 type pendingApproval struct {
 	req   defs.ApprovalRequest
 	reply chan bool
@@ -261,6 +318,14 @@ type turnFinishedEvent struct {
 }
 
 func (turnFinishedEvent) isTurnEvent() {}
+
+// turnMCPDiscoveredEvent 由原生轮次在完成 MCP 工具发现后发出。
+type turnMCPDiscoveredEvent struct {
+	turnID   defs.TurnID
+	statuses []agent.MCPServerStatus
+}
+
+func (turnMCPDiscoveredEvent) isTurnEvent() {}
 
 // ==================== 实现与构造 ====================
 
@@ -326,6 +391,10 @@ type sessionImpl struct {
 	cancelActiveTurn     context.CancelFunc
 	approvalOrder        []string
 	pendingApprovals     map[string]*pendingApproval
+	mcpGeneration        uint64
+	nextDiscoveryID      uint64
+	activeMCPDiscoveries map[string]*activeMCPDiscovery
+	mcpStatuses          map[string]agent.MCPServerStatus
 	nextSubID            uint64
 	subscribers          map[uint64]chan SessionEvent
 }
@@ -353,17 +422,76 @@ func NewSession(opt SessionOpt) (Session, error) {
 	external, target := opt.External, opt.ModelTarget
 	opt.External, opt.ModelTarget = nil, nil
 	return &sessionImpl{
-		opt:              opt,
-		external:         external,
-		modelTarget:      target,
-		requests:         make(chan sessionRequest, 32),
-		turnEvents:       make(chan turnEvent, 64),
-		runStarted:       make(chan struct{}, 1),
-		stopped:          make(chan struct{}),
-		drafts:           make(map[defs.ItemID]*streamingDraft),
-		pendingApprovals: make(map[string]*pendingApproval),
-		subscribers:      make(map[uint64]chan SessionEvent),
+		opt:                  opt,
+		external:             external,
+		modelTarget:          target,
+		requests:             make(chan sessionRequest, 32),
+		turnEvents:           make(chan turnEvent, 64),
+		runStarted:           make(chan struct{}, 1),
+		stopped:              make(chan struct{}),
+		drafts:               make(map[defs.ItemID]*streamingDraft),
+		pendingApprovals:     make(map[string]*pendingApproval),
+		activeMCPDiscoveries: make(map[string]*activeMCPDiscovery),
+		mcpStatuses:          make(map[string]agent.MCPServerStatus),
+		subscribers:          make(map[uint64]chan SessionEvent),
 	}, nil
+}
+
+func (s *sessionImpl) DiscoverMCPServer(ctx context.Context, server extension.MCPServer) (agent.MCPServerStatus, error) {
+	if err := ctx.Err(); err != nil {
+		return agent.MCPServerStatus{}, err
+	}
+	beginReply := make(chan beginMCPDiscoveryResult, 1)
+	if err := s.sendRequest(ctx, beginMCPDiscoveryRequest{serverID: server.ID, reply: beginReply}); err != nil {
+		return agent.MCPServerStatus{}, err
+	}
+	var ticket mcpDiscoveryTicket
+	select {
+	case res := <-beginReply:
+		if res.err != nil {
+			return agent.MCPServerStatus{}, res.err
+		}
+		ticket = res.ticket
+	case <-s.stopped:
+		return agent.MCPServerStatus{}, errors.New("session stopped")
+	}
+
+	var status agent.MCPServerStatus
+	if ctx.Err() == nil {
+		stopLink := context.AfterFunc(ctx, ticket.cancel)
+		status, _ = agent.DiscoverMCPServer(ticket.ctx, s.opt.Workspace.GetRootDirectory(), server)
+		stopLink()
+	}
+	ticket.cancel()
+
+	finishReply := make(chan finishMCPDiscoveryResult, 1)
+	select {
+	case s.requests <- finishMCPDiscoveryRequest{
+		serverID:    server.ID,
+		discoveryID: ticket.discoveryID,
+		generation:  ticket.generation,
+		canceled:    ctx.Err() != nil,
+		status:      status,
+		reply:       finishReply,
+	}:
+	case <-s.stopped:
+		if ctx.Err() != nil {
+			return agent.MCPServerStatus{}, ctx.Err()
+		}
+		return agent.MCPServerStatus{}, ErrMCPDiscoveryConflict
+	}
+	select {
+	case res := <-finishReply:
+		if res.err != nil && ctx.Err() != nil {
+			return agent.MCPServerStatus{}, ctx.Err()
+		}
+		return res.status, res.err
+	case <-s.stopped:
+		if ctx.Err() != nil {
+			return agent.MCPServerStatus{}, ctx.Err()
+		}
+		return agent.MCPServerStatus{}, ErrMCPDiscoveryConflict
+	}
 }
 
 func (s *sessionImpl) SetExecution(ctx context.Context, external harness.ExternalSession, target *modelhub.RouteTarget) error {
@@ -416,6 +544,8 @@ func (s *sessionImpl) Run(ctx context.Context) error {
 		select {
 		case <-ctxDone:
 			stopping = true
+			s.mcpGeneration++
+			s.cancelAllManualMCPDiscoveries()
 			if s.cancelActiveTurn != nil {
 				s.cancelActiveTurn()
 			}
@@ -668,6 +798,9 @@ func (s *sessionImpl) handleRequest(ctx context.Context, req sessionRequest, sto
 			_ = s.external.Close()
 		}
 		s.external, s.modelTarget = r.external, r.target
+		s.mcpGeneration++
+		s.cancelAllManualMCPDiscoveries()
+		clear(s.mcpStatuses)
 		s.broadcast(SessionEvent{Type: EventExecutionChanged, Context: s.getContextBudget(), ConversationID: s.opt.ConversationID, SessionID: s.opt.SessionID})
 		r.reply <- nil
 	case statusRequest:
@@ -775,7 +908,95 @@ func (s *sessionImpl) handleRequest(ctx context.Context, req sessionRequest, sto
 			QueuedCount:    len(s.queuedInputs) + len(s.unreadSteers),
 		})
 		r.reply <- nil
+
+	case beginMCPDiscoveryRequest:
+		if stopping {
+			r.reply <- beginMCPDiscoveryResult{err: fmt.Errorf("%w: 会话正在停止", ErrMCPDiscoveryConflict)}
+			return
+		}
+		if s.external != nil {
+			r.reply <- beginMCPDiscoveryResult{err: fmt.Errorf("%w: 当前会话使用外部引擎，MCP 服务由其宿主自行管理", ErrMCPDiscoveryConflict)}
+			return
+		}
+		if s.activeTurnID != "" {
+			r.reply <- beginMCPDiscoveryResult{err: fmt.Errorf("%w: 当前轮次正在运行，请等待本轮结束后再手动检查", ErrMCPDiscoveryConflict)}
+			return
+		}
+		if _, busy := s.activeMCPDiscoveries[r.serverID]; busy {
+			r.reply <- beginMCPDiscoveryResult{err: ErrMCPDiscoveryBusy}
+			return
+		}
+		s.nextDiscoveryID++
+		discID := s.nextDiscoveryID
+		discCtx, cancel := context.WithCancel(ctx)
+		s.activeMCPDiscoveries[r.serverID] = &activeMCPDiscovery{
+			discoveryID: discID,
+			generation:  s.mcpGeneration,
+			cancel:      cancel,
+		}
+		r.reply <- beginMCPDiscoveryResult{
+			ticket: mcpDiscoveryTicket{
+				discoveryID: discID,
+				generation:  s.mcpGeneration,
+				ctx:         discCtx,
+				cancel:      cancel,
+			},
+		}
+
+	case finishMCPDiscoveryRequest:
+		if active, ok := s.activeMCPDiscoveries[r.serverID]; ok && active.discoveryID == r.discoveryID {
+			active.cancel()
+			delete(s.activeMCPDiscoveries, r.serverID)
+		}
+		if r.canceled {
+			r.reply <- finishMCPDiscoveryResult{err: context.Canceled}
+			return
+		}
+		if stopping || s.external != nil || s.activeTurnID != "" || r.generation != s.mcpGeneration {
+			r.reply <- finishMCPDiscoveryResult{err: fmt.Errorf("%w: 检查期间会话已开始新轮次或切换引擎", ErrMCPDiscoveryConflict)}
+			return
+		}
+		if prev, ok := s.mcpStatuses[r.serverID]; ok && !r.status.OK && prev.LastSuccessAt > 0 {
+			r.status.LastSuccessAt = prev.LastSuccessAt
+		}
+		stored := agent.CloneMCPStatus(r.status)
+		stored.Live = false
+		s.mcpStatuses[stored.ServerID] = stored
+		s.broadcast(SessionEvent{
+			Type:           EventMCPUpdated,
+			ConversationID: s.opt.ConversationID,
+			SessionID:      s.opt.SessionID,
+			Status:         s.currentStatus(),
+			QueuedCount:    len(s.queuedInputs) + len(s.unreadSteers),
+			MCPServers:     s.snapshotMCPStatuses(),
+		})
+		r.reply <- finishMCPDiscoveryResult{status: agent.CloneMCPStatus(stored)}
 	}
+}
+
+func (s *sessionImpl) cancelAllManualMCPDiscoveries() {
+	for id, active := range s.activeMCPDiscoveries {
+		active.cancel()
+		delete(s.activeMCPDiscoveries, id)
+	}
+}
+
+func (s *sessionImpl) currentStatus() Status {
+	if s.activeTurnID != "" {
+		return StatusRunning
+	}
+	return StatusIdle
+}
+
+func (s *sessionImpl) snapshotMCPStatuses() []agent.MCPServerStatus {
+	if len(s.mcpStatuses) == 0 {
+		return nil
+	}
+	out := make([]agent.MCPServerStatus, 0, len(s.mcpStatuses))
+	for _, id := range slices.Sorted(maps.Keys(s.mcpStatuses)) {
+		out = append(out, agent.CloneMCPStatus(s.mcpStatuses[id]))
+	}
+	return out
 }
 
 func getExportHint(id defs.ConversationID, turnID defs.TurnID) string {
@@ -853,6 +1074,7 @@ func (s *sessionImpl) buildSnapshot() Snapshot {
 		DraftItems:       drafts,
 		Turns:            turnsCopy,
 		PendingApprovals: approvals,
+		MCPServers:       s.snapshotMCPStatuses(),
 	}
 }
 
@@ -914,10 +1136,36 @@ func (s *sessionImpl) handleTurnEvent(ctx context.Context, ev turnEvent, stoppin
 			Status:         StatusRunning,
 			QueuedCount:    len(s.queuedInputs) + len(s.unreadSteers),
 		})
+	case turnMCPDiscoveredEvent:
+		if s.activeTurnID != e.turnID || s.external != nil {
+			return
+		}
+		for _, st := range e.statuses {
+			cp := agent.CloneMCPStatus(st)
+			if prev, ok := s.mcpStatuses[cp.ServerID]; ok && !cp.OK && prev.LastSuccessAt > 0 {
+				cp.LastSuccessAt = prev.LastSuccessAt
+			}
+			s.mcpStatuses[cp.ServerID] = cp
+		}
+		s.broadcast(SessionEvent{
+			Type:           EventMCPUpdated,
+			ConversationID: s.opt.ConversationID,
+			SessionID:      s.opt.SessionID,
+			TurnID:         e.turnID,
+			Status:         StatusRunning,
+			QueuedCount:    len(s.queuedInputs) + len(s.unreadSteers),
+			MCPServers:     s.snapshotMCPStatuses(),
+		})
 	case turnFinishedEvent:
 		if s.activeTurnID == e.turnID {
 			s.activeTurnID = ""
 			s.cancelActiveTurn = nil
+		}
+		for id, st := range s.mcpStatuses {
+			if st.Live {
+				st.Live = false
+				s.mcpStatuses[id] = st
+			}
 		}
 		s.draftOrder = nil
 		clear(s.drafts)
@@ -957,6 +1205,7 @@ func (s *sessionImpl) handleTurnEvent(ctx context.Context, ev turnEvent, stoppin
 			Status:         StatusIdle,
 			QueuedCount:    len(s.queuedInputs),
 			Error:          errMsg,
+			MCPServers:     s.snapshotMCPStatuses(),
 		})
 		if !stopping {
 			s.scheduleNextTurn(ctx)
@@ -978,6 +1227,8 @@ func (s *sessionImpl) startTurn(ctx context.Context, prompt string, effort defs.
 	turnCtx, cancel := context.WithCancel(ctx)
 	s.activeTurnID = turnID
 	s.cancelActiveTurn = cancel
+	s.mcpGeneration++
+	s.cancelAllManualMCPDiscoveries()
 
 	now := time.Now().UnixMilli()
 	turnRec := defs.TurnRecord{
@@ -1171,6 +1422,9 @@ func (s *sessionImpl) startTurn(ctx context.Context, prompt string, effort defs.
 		go func() {
 			defer forwardWG.Done()
 			for ev := range agentEvents {
+				if len(ev.MCPServers) > 0 {
+					s.turnEvents <- turnMCPDiscoveredEvent{turnID: turnID, statuses: ev.MCPServers}
+				}
 				if ev.IsDelta {
 					s.turnEvents <- turnDeltaEvent{turnID: turnID, itemID: ev.ItemID, kind: ev.DeltaKind, delta: ev.Delta}
 					continue

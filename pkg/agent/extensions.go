@@ -39,7 +39,7 @@ func (a *agentImpl) loadExtensions(ctx context.Context) (string, error) {
 	contextText.WriteString(rules)
 	a.memory = workspace.NewMemoryFiles(dir, ws.GetRootDirectory())
 	for _, path := range []string{"user/MEMORY.md", "project/MEMORY.md"} {
-		text, truncated, err := a.memory.Read(path, 8192)
+		text, truncated, err := a.memory.Read(path, workspace.MemoryIndexLimit)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
