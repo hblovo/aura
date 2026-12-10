@@ -1,0 +1,841 @@
+import assert from 'node:assert/strict';
+import { spawn, execFileSync } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import http from 'node:http';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { chromium, webkit } from 'playwright';
+
+// macOS 的 WebKit 默认使用 Option+Tab 将焦点移到下一个按钮。
+const nextControlKey = process.platform === 'darwin' && process.env.AURA_BROWSER === 'webkit' ? 'Alt+Tab' : 'Tab';
+
+// 可控步进的本地 OpenAI SSE 模拟服务，按请求序号精准阻塞与放行。
+async function startControlledOpenAI(t, { toolCallOnRequest = 0 } = {}) {
+  const requests = [];
+  const holdSet = new Set();
+  const enteredResolvers = new Map();
+  const releaseResolvers = new Map();
+
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+    requests.push(body);
+    const reqNum = requests.length;
+
+    if (enteredResolvers.has(reqNum)) {
+      enteredResolvers.get(reqNum)(body);
+      enteredResolvers.delete(reqNum);
+    }
+    if (holdSet.has(reqNum)) {
+      await new Promise(resolve => { releaseResolvers.set(reqNum, resolve); });
+      holdSet.delete(reqNum);
+    }
+
+    const sendSSE = (chunksList) => {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      let out = '';
+      for (const c of chunksList) out += `data: ${JSON.stringify(c)}\n\n`;
+      out += 'data: [DONE]\n\n';
+      res.end(out);
+    };
+
+    if (reqNum === toolCallOnRequest) {
+      const tc = {
+        id: 'chatcmpl-tc-' + reqNum,
+        object: 'chat.completion.chunk',
+        choices: [{
+          index: 0,
+          delta: {
+            role: 'assistant',
+            tool_calls: [{
+              index: 0,
+              id: 'call_queue_1',
+              type: 'function',
+              function: { name: 'list_dir', arguments: '{"path":"."}' },
+            }],
+          },
+          finish_reason: null,
+        }],
+      };
+      const done = {
+        id: 'chatcmpl-tc-' + reqNum,
+        object: 'chat.completion.chunk',
+        choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+      };
+      sendSSE([tc, done]);
+      return;
+    }
+
+    const text = `reply-#${reqNum}`;
+    if (body.stream) {
+      sendSSE([
+        { id: 'chatcmpl-' + reqNum, object: 'chat.completion.chunk', choices: [{ index: 0, delta: { role: 'assistant', content: text }, finish_reason: null }] },
+        { id: 'chatcmpl-' + reqNum, object: 'chat.completion.chunk', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] },
+      ]);
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      id: 'chatcmpl-' + reqNum,
+      object: 'chat.completion',
+      choices: [{ index: 0, message: { role: 'assistant', content: text }, finish_reason: 'stop' }],
+    }));
+  });
+
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => {
+    for (const r of releaseResolvers.values()) r();
+    releaseResolvers.clear();
+    return new Promise(resolve => server.close(resolve));
+  });
+
+  return {
+    url: `http://127.0.0.1:${server.address().port}/v1`,
+    getRequests: () => requests,
+    hold(reqNum) {
+      holdSet.add(reqNum);
+      return new Promise(resolve => { enteredResolvers.set(reqNum, resolve); });
+    },
+    release(reqNum) {
+      holdSet.delete(reqNum);
+      const r = releaseResolvers.get(reqNum);
+      if (r) {
+        releaseResolvers.delete(reqNum);
+        r();
+      }
+    },
+    releaseAll() {
+      holdSet.clear();
+      for (const r of releaseResolvers.values()) r();
+      releaseResolvers.clear();
+    },
+  };
+}
+
+async function launchQueueHost(t, openAIUrl) {
+  const root = fileURLToPath(new URL('../../', import.meta.url));
+  const dir = await mkdtemp(path.join(tmpdir(), 'aura-queue-'));
+  let host = null;
+  let browser = null;
+  // node:test 按 FIFO 顺序执行 t.after，必须在同一个清理钩子里先关浏览器、等 aura serve 完全退出，再删临时目录，避免 ENOTEMPTY。
+  t.after(async () => {
+    if (browser) {
+      await browser.close().catch(() => {});
+    }
+    if (host && host.exitCode === null && host.signalCode === null) {
+      const exited = once(host, 'exit');
+      host.kill('SIGTERM');
+      await exited;
+    }
+    await rm(dir, { recursive: true, force: true });
+  });
+  const bin = process.env.AURA_TEST_BINARY || path.join(dir, 'aura');
+  if (!process.env.AURA_TEST_BINARY) execFileSync('go', ['build', '-o', bin, './cmd/aura'], { cwd: root });
+
+  const listener = createServer().listen(0, '127.0.0.1');
+  await once(listener, 'listening');
+  const addr = '127.0.0.1:' + listener.address().port;
+  await new Promise(resolve => listener.close(resolve));
+  const url = 'http://' + addr;
+  host = spawn(bin, ['serve', '--addr', addr, '--no-local-auth'], {
+    cwd: dir,
+    env: {
+      ...process.env,
+      HOME: dir,
+      AURA_CONFIG_DIR: path.join(dir, 'config'),
+      XDG_CONFIG_HOME: dir,
+      AURA_API_KEY: 'test-queue-key',
+      AURA_BASE_URL: openAIUrl,
+      AURA_MODEL: 'mock-queue-model',
+    },
+    stdio: 'ignore',
+  });
+  for (let retry = 0; retry < 100; retry++) {
+    if ((await fetch(url + '/api/v1/health').catch(() => null))?.ok) break;
+    await delay(50);
+  }
+  browser = process.env.AURA_BROWSER === 'webkit' ? await webkit.launch()
+    : await chromium.launch({ executablePath: process.env.AURA_CHROMIUM_PATH });
+  return { url, dir, browser };
+}
+
+test('一期：双端队列编辑、撤回、草稿与附件独立保留及刷新同步', async t => {
+  const mockAI = await startControlledOpenAI(t);
+  t.after(() => mockAI.releaseAll());
+  const { url, browser } = await launchQueueHost(t, mockAI.url);
+
+  const conv = await (await fetch(url + '/api/v1/conversations', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title: '双端队列' }),
+  })).json();
+
+  const mobile = await browser.newPage({ viewport: { width: 390, height: 830 }, isMobile: true, hasTouch: true });
+  const desktop = await browser.newPage({ viewport: { width: 1280, height: 830 } });
+  t.after(() => Promise.all([mobile.close(), desktop.close()]));
+  mobile.setDefaultTimeout(6000);
+  desktop.setDefaultTimeout(6000);
+  const errors = [];
+  mobile.on('pageerror', e => errors.push('mobile: ' + e.message));
+  desktop.on('pageerror', e => errors.push('desktop: ' + e.message));
+
+  await Promise.all([mobile.goto(url), desktop.goto(url)]);
+  await mobile.waitForFunction(() => document.querySelector('#crumb').textContent === '双端队列');
+  await desktop.waitForFunction(() => document.querySelector('#crumb').textContent === '双端队列');
+
+  // 阻塞第 1 轮。
+  const turn1Entered = mockAI.hold(1);
+  await mobile.getByRole('textbox', { name: '消息', exact: true }).fill('第一轮阻塞');
+  await mobile.getByRole('button', { name: '发送消息', exact: true }).tap();
+  await turn1Entered;
+
+  // 手机依次排队 A、B（带 spec.txt 附件）、C。
+  await mobile.locator('#mode').selectOption('normal');
+  const mInput = mobile.getByRole('textbox', { name: '消息', exact: true });
+  const mSend = mobile.getByRole('button', { name: '发送消息', exact: true });
+  await mInput.fill('任务 A');
+  await mSend.tap();
+  await mobile.waitForFunction(() => document.querySelector('#promptInput').value === '');
+
+  await mobile.locator('#attachmentPicker').setInputFiles({
+    name: 'spec.txt',
+    mimeType: 'text/plain',
+    buffer: Buffer.from('SPEC_CONTENT_BYTES'),
+  });
+  await mInput.fill('任务 B');
+  await mSend.tap();
+  await mobile.waitForFunction(() => document.querySelector('#promptInput').value === '');
+
+  await mInput.fill('任务 C');
+  await mSend.tap();
+  await mobile.waitForFunction(() => document.querySelector('#promptInput').value === '');
+
+  // 桌面先在主输入框写独立草稿并选择待上传文件，确保编辑队列不影响主输入框。
+  const dInput = desktop.getByRole('textbox', { name: '消息', exact: true });
+  await dInput.fill('桌面独立草稿');
+  await desktop.locator('#attachmentPicker').setInputFiles({
+    name: 'draft.txt',
+    mimeType: 'text/plain',
+    buffer: Buffer.from('DRAFT_FILE'),
+  });
+
+  // 桌面展开待处理 3，原位编辑 B -> B′ 并撤回 C。
+  await desktop.locator('#pendingQueueToggle').getByText('待处理 3').waitFor();
+  await desktop.locator('#pendingQueueToggle').click();
+  const rowB = desktop.locator('.pq-item', { hasText: '任务 B' });
+  await rowB.getByText('spec.txt').waitFor();
+  await rowB.getByRole('button', { name: '编辑此待处理消息' }).click();
+  const editBox = desktop.locator('.pq-edit-input');
+  await editBox.fill('任务 B-已修改');
+  await desktop.getByRole('button', { name: '保存修改' }).click();
+  await desktop.locator('.pq-item', { hasText: '任务 B-已修改' }).waitFor();
+
+  const rowC = desktop.locator('.pq-item', { hasText: '任务 C' });
+  await rowC.getByRole('button', { name: '撤回此待处理消息' }).click();
+  await rowC.getByRole('button', { name: '确认撤回此待处理消息' }).click();
+  await desktop.locator('#pendingQueueToggle').getByText('待处理 2').waitFor();
+
+  // 桌面主输入框草稿与已选附件保持原样。
+  assert.equal(await dInput.inputValue(), '桌面独立草稿');
+  await desktop.locator('#attachmentDraft').getByText('draft.txt').waitFor();
+
+  // 手机立即同步，刷新后仍看到 A 与 B-已修改。
+  await mobile.locator('#pendingQueueToggle').getByText('待处理 2').waitFor();
+  await mobile.reload();
+  await mobile.locator('#pendingQueueToggle').getByText('待处理 2').waitFor();
+  await mobile.locator('#pendingQueueToggle').click();
+  const mobileTexts = await mobile.locator('.pq-item .pq-text').allTextContents();
+  assert.deepEqual(mobileTexts, ['任务 A', '任务 B-已修改']);
+
+  // 释放阻塞，验证模型按顺序依次收到「任务 A」与「任务 B-已修改」，不收到「任务 C」，且附件字节一致。
+  mockAI.release(1);
+  await desktop.locator('#timeline').getByText('reply-#3').waitFor();
+  const snap = await (await fetch(url + '/api/v1/conversations/' + conv.id)).json();
+  const userMsgs = snap.items.filter(i => i.message?.role === 'user');
+  assert.deepEqual(userMsgs.map(i => i.message.text), ['第一轮阻塞', '任务 A', '任务 B-已修改']);
+  const att = userMsgs[2].message.attachments?.[0];
+  assert.ok(att?.id, 'edited message must preserve attachment');
+  const attBody = await (await fetch(`${url}/api/v1/conversations/${conv.id}/attachments/${att.id}`)).text();
+  assert.equal(attBody, 'SPEC_CONTENT_BYTES');
+
+  // 桌面保留的主草稿与附件仍可正常发送。
+  await desktop.getByRole('button', { name: '发送消息', exact: true }).click();
+  await desktop.locator('#timeline').getByText('reply-#4').waitFor();
+  assert.deepEqual(errors, []);
+});
+
+test('一期：多端编辑冲突、已离开队列复制文本、触屏编辑与键盘 Esc 焦点', async t => {
+  const mockAI = await startControlledOpenAI(t);
+  t.after(() => mockAI.releaseAll());
+  const { url, browser } = await launchQueueHost(t, mockAI.url);
+
+  const conv = await (await fetch(url + '/api/v1/conversations', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title: '冲突测试' }),
+  })).json();
+  await fetch(url + '/api/v1/conversations', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title: '空会话' }),
+  });
+
+  const desktop = await browser.newPage({ serviceWorkers: 'block', viewport: { width: 1280, height: 830 } });
+  const peer = await browser.newPage({ serviceWorkers: 'block', viewport: { width: 1280, height: 830 } });
+  const mobile = await browser.newPage({ serviceWorkers: 'block', viewport: { width: 390, height: 830 }, isMobile: true, hasTouch: true });
+  t.after(() => Promise.all([desktop.close(), peer.close(), mobile.close()]));
+  for (const p of [desktop, peer, mobile]) p.setDefaultTimeout(6000);
+  const errors = [];
+  for (const p of [desktop, peer, mobile]) p.on('pageerror', e => errors.push(e.message));
+
+  await Promise.all([desktop.goto(url), peer.goto(url), mobile.goto(url)]);
+  for (const p of [desktop, peer]) {
+    await p.locator('#history button', { hasText: '冲突测试' }).click();
+    await p.waitForFunction(() => document.querySelector('#crumb').textContent === '冲突测试');
+  }
+  await mobile.getByRole('button', { name: '会话侧栏', exact: true }).tap();
+  await mobile.locator('#history button', { hasText: '冲突测试' }).click();
+  await mobile.waitForFunction(() => document.querySelector('#crumb').textContent === '冲突测试');
+
+  // 阻塞第 1 轮并排队 X、Y。
+  const turn1Entered = mockAI.hold(1);
+  await fetch(`${url}/api/v1/conversations/${conv.id}/messages`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text: '阻塞轮', mode: 'normal' }),
+  });
+  await turn1Entered;
+  for (const txt of ['原始 X', '原始 Y']) {
+    await fetch(`${url}/api/v1/conversations/${conv.id}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: txt, mode: 'normal' }),
+    });
+  }
+
+  // 1. 多端编辑同一条 X：desktop 与 peer 同时打开编辑，peer 先保存，desktop 保留本地修改并展示冲突选项。
+  await desktop.locator('#pendingQueueToggle').click();
+  await peer.locator('#pendingQueueToggle').click();
+  await desktop.locator('.pq-item', { hasText: '原始 X' }).getByRole('button', { name: '编辑此待处理消息' }).click();
+  await desktop.locator('.pq-edit-input').fill('桌面版 X');
+
+  await peer.locator('.pq-item', { hasText: '原始 X' }).getByRole('button', { name: '编辑此待处理消息' }).click();
+  await peer.locator('.pq-edit-input').fill('对端版 X');
+  await peer.getByRole('button', { name: '保存修改' }).click();
+  await peer.locator('.pq-item', { hasText: '对端版 X' }).waitFor();
+
+  // desktop 看到冲突提示、最新正文与本地修改，并选择「基于新版重新保存」。
+  await desktop.locator('.pq-conflict').getByText('对端版 X').waitFor();
+  assert.equal(await desktop.locator('.pq-edit-input').inputValue(), '桌面版 X');
+  await desktop.getByRole('button', { name: '基于新版重新保存' }).click();
+  await desktop.locator('.pq-item', { hasText: '桌面版 X' }).waitFor();
+
+  // 2. 正在编辑 Y 时对端撤回 Y：desktop 保留可复制的未保存文本，且不自动重发。
+  await desktop.locator('.pq-item', { hasText: '原始 Y' }).getByRole('button', { name: '编辑此待处理消息' }).click();
+  await desktop.locator('.pq-edit-input').fill('未保存的 Y 修改');
+  await peer.locator('.pq-item', { hasText: '原始 Y' }).getByRole('button', { name: '撤回此待处理消息' }).click();
+  await peer.locator('.pq-item', { hasText: '原始 Y' }).getByRole('button', { name: '确认撤回此待处理消息' }).click();
+  await desktop.locator('.pq-conflict').getByText(/已离开待处理队列/).waitFor();
+  await desktop.locator('.pq-conflict pre').getByText('未保存的 Y 修改').waitFor();
+  await desktop.getByRole('button', { name: '关闭离线编辑区' }).click();
+
+  // 3. 触屏编辑框回车换行 + IME 不提交 + 网络失败保留草稿。
+  await mobile.locator('#pendingQueueToggle').click();
+  await mobile.locator('.pq-item', { hasText: '桌面版 X' }).getByRole('button', { name: '编辑此待处理消息' }).click();
+  const mEdit = mobile.locator('.pq-edit-input');
+  assert.equal(await mEdit.getAttribute('enterkeyhint'), 'enter');
+  await mEdit.click();
+  await mEdit.press('Enter');
+  await mEdit.type('第二行');
+  assert.equal(await mEdit.inputValue(), '桌面版 X\n第二行');
+  await mEdit.evaluate(el => {
+    el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true, cancelable: true }));
+    const ev229 = new KeyboardEvent('keydown', { key: 'Enter', isComposing: false, bubbles: true, cancelable: true });
+    Object.defineProperty(ev229, 'keyCode', { value: 229 });
+    el.dispatchEvent(ev229);
+  });
+  await mobile.route('**/pending-inputs/*', route => route.abort('failed'));
+  await mobile.getByRole('button', { name: '保存修改' }).click();
+  await mobile.locator('.pq-error').getByText(/已重新核对服务端状态：修改尚未保存/).waitFor();
+  assert.equal(await mEdit.inputValue(), '桌面版 X\n第二行');
+  await mobile.unroute('**/pending-inputs/*');
+
+  // 4. 桌面键盘 Esc 先取消行内编辑，再收起列表并回到开关按钮；撤回最后一条焦点回到主输入框。
+  await desktop.locator('.pq-item', { hasText: '桌面版 X' }).getByRole('button', { name: '编辑此待处理消息' }).click();
+  await desktop.locator('.pq-edit-input').press('Escape');
+  assert.equal(await desktop.locator('#pendingQueueBody').isVisible(), true);
+  await desktop.locator('#pendingQueue').press('Escape');
+  assert.equal(await desktop.locator('#pendingQueueBody').isVisible(), false);
+  assert.equal(await desktop.evaluate(() => document.activeElement?.id), 'pendingQueueToggle');
+
+  await desktop.locator('#pendingQueueToggle').click();
+  await desktop.locator('.pq-item', { hasText: '桌面版 X' }).getByRole('button', { name: '撤回此待处理消息' }).click();
+  await desktop.locator('.pq-item', { hasText: '桌面版 X' }).getByRole('button', { name: '确认撤回此待处理消息' }).click();
+  await desktop.waitForFunction(() => document.querySelector('#pendingQueue').hidden);
+  assert.equal(await desktop.evaluate(() => document.activeElement?.id), 'promptInput');
+
+  // 5. 切换会话后队列面板重置为空会话状态。
+  await desktop.locator('#history button', { hasText: '空会话' }).click();
+  await desktop.waitForFunction(() => document.querySelector('#crumb').textContent === '空会话');
+  assert.equal(await desktop.locator('#pendingQueue').isVisible(), false);
+  assert.deepEqual(errors, []);
+});
+
+test('二期：置顶「移到队首」与纯文本「加入本轮」端到端消费验证', async t => {
+  // 第 1 次模型请求返回 list_dir 工具调用，使第 2 次请求前会调用 DrainSteer 消费本轮补充。
+  const mockAI = await startControlledOpenAI(t, { toolCallOnRequest: 1 });
+  t.after(() => mockAI.releaseAll());
+  const { url, browser } = await launchQueueHost(t, mockAI.url);
+
+  const conv = await (await fetch(url + '/api/v1/conversations', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title: '二期队列' }),
+  })).json();
+
+  const page = await browser.newPage({ viewport: { width: 1280, height: 830 } });
+  t.after(() => page.close());
+  page.setDefaultTimeout(6000);
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  await page.goto(url);
+  await page.waitForFunction(() => document.querySelector('#crumb').textContent === '二期队列');
+
+  const step1Entered = mockAI.hold(1);
+  const step2Entered = mockAI.hold(2);
+  await page.getByRole('textbox', { name: '消息', exact: true }).fill('多步轮次');
+  await page.getByRole('textbox', { name: '消息', exact: true }).press('Enter');
+  await step1Entered;
+
+  // 排队 P1（纯文本）、P2（带附件）、P3（纯文本）。
+  await page.locator('#mode').selectOption('normal');
+  const input = page.getByRole('textbox', { name: '消息', exact: true });
+  await input.fill('普通 P1');
+  await input.press('Enter');
+  await page.waitForFunction(() => document.querySelector('#promptInput').value === '');
+
+  await page.locator('#attachmentPicker').setInputFiles({
+    name: 'img.txt',
+    mimeType: 'text/plain',
+    buffer: Buffer.from('ATT_P2'),
+  });
+  await input.fill('带附件 P2');
+  await input.press('Enter');
+  await page.waitForFunction(() => document.querySelector('#promptInput').value === '');
+
+  await input.fill('普通 P3');
+  await input.press('Enter');
+  await page.waitForFunction(() => document.querySelector('#promptInput').value === '');
+
+  await page.locator('#pendingQueueToggle').getByText('待处理 3').waitFor();
+  await page.locator('#pendingQueueToggle').click();
+
+  // 带附件的 P2 不显示「加入本轮」按钮。
+  const rowP2 = page.locator('.pq-item', { hasText: '带附件 P2' });
+  assert.equal(await rowP2.getByRole('button', { name: '将此消息加入当前轮' }).count(), 0);
+
+  // 置顶 P3 -> 顺序变为 [普通 P3, 普通 P1, 带附件 P2]，第 1 轮仍在运行。
+  await page.locator('.pq-item', { hasText: '普通 P3' }).getByRole('button', { name: '将此消息移到队首' }).click();
+  await page.waitForFunction(() => {
+    const texts = Array.from(document.querySelectorAll('.pq-item .pq-text')).map(n => n.textContent);
+    return texts[0] === '普通 P3' && texts[1] === '普通 P1' && texts[2] === '带附件 P2';
+  });
+
+  // 把 P1 加入本轮 -> 原子移入「补充本轮」分组。
+  await page.locator('.pq-item', { hasText: '普通 P1' }).getByRole('button', { name: '将此消息加入当前轮' }).click();
+  const steerGroup = page.locator('.pq-group', { hasText: '补充本轮' });
+  await steerGroup.getByText('普通 P1').waitFor();
+
+  // 释放 step 1 -> 工具执行完毕 -> step 2 消费「普通 P1」，此时队列剩余 2 条（P3、P2）。
+  mockAI.release(1);
+  await step2Entered;
+  await page.locator('#pendingQueueToggle').getByText('待处理 2').waitFor();
+  assert.equal(await page.locator('.pq-group', { hasText: '补充本轮' }).count(), 0);
+
+  // 释放 step 2，等待 P3 和 P2 两轮全部执行完成。
+  mockAI.release(2);
+  await page.locator('#timeline').getByText('reply-#4').waitFor();
+
+  // 核对模型实际收到的消息顺序：turn 1 包含「多步轮次」与「普通 P1」（仅交付一次），随后依次执行「普通 P3」和「带附件 P2」。
+  const snap = await (await fetch(url + '/api/v1/conversations/' + conv.id)).json();
+  const userTexts = snap.items.filter(i => i.message?.role === 'user').map(i => i.message.text);
+  assert.deepEqual(userTexts, ['多步轮次', '普通 P1', '普通 P3', '带附件 P2']);
+  assert.deepEqual(errors, []);
+});
+
+test('复核回归：旧版撤回保护、延迟保存不误关、非末条焦点保持与断网重同步', async t => {
+  const mockAI = await startControlledOpenAI(t);
+  t.after(() => mockAI.releaseAll());
+  const { url, browser } = await launchQueueHost(t, mockAI.url);
+
+  const conv = await (await fetch(url + '/api/v1/conversations', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title: '复核回归' }),
+  })).json();
+
+  const desktop = await browser.newPage({ serviceWorkers: 'block', viewport: { width: 1280, height: 830 } });
+  const peer = await browser.newPage({ serviceWorkers: 'block', viewport: { width: 1280, height: 830 } });
+  for (const p of [desktop, peer]) p.setDefaultTimeout(6000);
+  const errors = [];
+  for (const p of [desktop, peer]) p.on('pageerror', e => errors.push(e.message));
+
+  await Promise.all([desktop.goto(url), peer.goto(url)]);
+  for (const p of [desktop, peer]) {
+    await p.waitForFunction(() => document.querySelector('#crumb').textContent === '复核回归');
+  }
+
+  // 阻塞第 1 轮并排队 A、B、C 三条消息。
+  const turn1Entered = mockAI.hold(1);
+  await fetch(`${url}/api/v1/conversations/${conv.id}/messages`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text: '阻塞轮', mode: 'normal' }),
+  });
+  await turn1Entered;
+  for (const txt of ['条目 A', '条目 B', '条目 C']) {
+    await fetch(`${url}/api/v1/conversations/${conv.id}/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: txt, mode: 'normal' }),
+    });
+  }
+
+  await Promise.all([
+    desktop.locator('#pendingQueueToggle').getByText('待处理 3').waitFor(),
+    peer.locator('#pendingQueueToggle').getByText('待处理 3').waitFor(),
+  ]);
+  await Promise.all([
+    desktop.locator('#pendingQueueToggle').click(),
+    peer.locator('#pendingQueueToggle').click(),
+  ]);
+
+  // 1. P1：旧版撤回确认保护（先测 WebSocket 推送自动取消旧确认，再测紧竞态下携带旧 If-Match 返回 412）。
+  await desktop.locator('.pq-item', { hasText: '条目 A' }).getByRole('button', { name: '撤回此待处理消息' }).click();
+  await desktop.locator('.pq-item', { hasText: '条目 A' }).getByRole('button', { name: '确认撤回此待处理消息' }).waitFor();
+
+  await peer.locator('.pq-item', { hasText: '条目 A' }).getByRole('button', { name: '编辑此待处理消息' }).click();
+  await peer.locator('.pq-edit-input').fill('条目 A-手机第2版');
+  await peer.getByRole('button', { name: '保存修改' }).click();
+  await desktop.locator('.pq-item', { hasText: '条目 A-手机第2版' }).waitFor();
+  assert.equal(await desktop.getByRole('button', { name: '确认撤回此待处理消息' }).count(), 0);
+  await desktop.locator('.pq-error').getByText(/已取消原撤回确认/).waitFor();
+
+  // 紧竞态：桌面在版本 2 打开确认并点击确认撤回；在 DELETE 抵达服务端前对端已保存版本 3，验证发出 If-Match: "2" 并收到 412，版本 3 未被删除。
+  const snapBeforeRace = await (await fetch(`${url}/api/v1/conversations/${conv.id}`)).json();
+  const itemAId = snapBeforeRace.pending_inputs[0].id;
+  assert.equal(snapBeforeRace.pending_inputs[0].revision, 2);
+
+  await desktop.locator('.pq-item', { hasText: '条目 A-手机第2版' }).getByRole('button', { name: '撤回此待处理消息' }).click();
+  let seenDeleteIfMatch = '';
+  let seenDeleteStatus = 0;
+  const raceHandler = async route => {
+    const req = route.request();
+    if (req.method() !== 'DELETE') return route.continue();
+    seenDeleteIfMatch = req.headers()['if-match'] || '';
+    // 在 DELETE 真正落到服务端之前，把 A 升级到第 3 版。
+    const patchRes = await fetch(`${url}/api/v1/conversations/${conv.id}/pending-inputs/${itemAId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', 'If-Match': '"2"' },
+      body: JSON.stringify({ text: '条目 A-手机第3版' }),
+    });
+    assert.equal(patchRes.status, 204);
+    const resp = await route.fetch();
+    seenDeleteStatus = resp.status();
+    await route.fulfill({ response: resp });
+  };
+  await desktop.route(`**/pending-inputs/${itemAId}`, raceHandler);
+  await desktop.locator('.pq-item', { hasText: '条目 A-手机第2版' }).getByRole('button', { name: '确认撤回此待处理消息' }).click();
+  await desktop.locator('.pq-item', { hasText: '条目 A-手机第3版' }).waitFor();
+  await desktop.unroute(`**/pending-inputs/${itemAId}`, raceHandler);
+  assert.equal(seenDeleteIfMatch, '"2"');
+  assert.equal(seenDeleteStatus, 412);
+
+  // 2. P1：延迟 PATCH 204 不得误关另一条 B 正在进行的编辑与未保存草稿。
+  let resolvePatchASent;
+  const patchASent = new Promise(r => { resolvePatchASent = r; });
+  let releasePatchA;
+  const waitReleasePatchA = new Promise(r => { releasePatchA = r; });
+  let resolvePatchADone;
+  const patchADone = new Promise(r => { resolvePatchADone = r; });
+  const delayPatchA = async route => {
+    if (route.request().method() !== 'PATCH') return route.continue();
+    const resp = await route.fetch();
+    assert.equal(resp.status(), 204);
+    resolvePatchASent();
+    await waitReleasePatchA;
+    await route.fulfill({ response: resp });
+    resolvePatchADone();
+  };
+  await desktop.route(`**/pending-inputs/${itemAId}`, delayPatchA);
+
+  await desktop.locator('.pq-item', { hasText: '条目 A-手机第3版' }).getByRole('button', { name: '编辑此待处理消息' }).click();
+  await desktop.locator('.pq-edit-input').fill('条目 A-延迟保存');
+  await desktop.getByRole('button', { name: '保存修改' }).click();
+  await patchASent;
+
+  // 在 A 的 204 响应仍被延迟期间，打开 B 编辑并输入草稿。
+  await desktop.locator('.pq-item', { hasText: '条目 B' }).getByRole('button', { name: '编辑此待处理消息' }).click();
+  await desktop.locator('.pq-edit-input').fill('条目 B-未保存草稿');
+  assert.equal(await desktop.locator('.pq-edit-input').inputValue(), '条目 B-未保存草稿');
+
+  // 放行 A 的延迟 204，等待客户端处理完响应与 finally。
+  const patchARespWait = desktop.waitForResponse(
+    res => res.url().includes(`/pending-inputs/${itemAId}`) && res.request().method() === 'PATCH',
+  );
+  releasePatchA();
+  await Promise.all([patchADone, patchARespWait]);
+  await desktop.waitForFunction(() => {
+    const rowA = Array.from(document.querySelectorAll('.pq-item')).find(n => n.textContent.includes('条目 A-延迟保存'));
+    const editBtn = rowA?.querySelector('[data-pq-action="edit"]');
+    return Boolean(editBtn && !editBtn.disabled);
+  });
+  await desktop.unroute(`**/pending-inputs/${itemAId}`, delayPatchA);
+
+  // B 的编辑框与草稿必须完好保留。
+  assert.equal(await desktop.locator('.pq-edit-input').count(), 1);
+  assert.equal(await desktop.locator('.pq-edit-input').inputValue(), '条目 B-未保存草稿');
+  await desktop.getByRole('button', { name: '取消编辑' }).click();
+
+  // 3. P2：撤回非末条 A，让 WebSocket 先到、HTTP 204 后到，两路完成后焦点仍停在相邻条目 B 的「编辑」并可 Tab 导航。
+  let resolveDeleteASent;
+  const deleteASent = new Promise(r => { resolveDeleteASent = r; });
+  let releaseDeleteA;
+  const waitReleaseDeleteA = new Promise(r => { releaseDeleteA = r; });
+  const delayDeleteA = async route => {
+    if (route.request().method() !== 'DELETE') return route.continue();
+    const resp = await route.fetch();
+    assert.equal(resp.status(), 204);
+    resolveDeleteASent();
+    await waitReleaseDeleteA;
+    await route.fulfill({ response: resp });
+  };
+  await desktop.route(`**/pending-inputs/${itemAId}`, delayDeleteA);
+
+  const deleteARespWait = desktop.waitForResponse(
+    res => res.url().includes(`/pending-inputs/${itemAId}`) && res.request().method() === 'DELETE',
+  );
+  await desktop.locator('.pq-item', { hasText: '条目 A-延迟保存' }).getByRole('button', { name: '撤回此待处理消息' }).click();
+  await desktop.locator('.pq-item', { hasText: '条目 A-延迟保存' }).getByRole('button', { name: '确认撤回此待处理消息' }).click();
+  await deleteASent;
+
+  // 先确认 WS 已删除 A 并把焦点移到相邻条目 B 的「编辑」。
+  await desktop.waitForFunction(() => {
+    const items = document.querySelectorAll('.pq-item');
+    return items.length === 2
+      && document.activeElement?.getAttribute('aria-label') === '编辑此待处理消息'
+      && document.activeElement?.closest('.pq-item')?.textContent?.includes('条目 B');
+  });
+
+  // 放行延迟的 HTTP 204，等待 HTTP 收尾与渲染完成后再次断言焦点。
+  releaseDeleteA();
+  await deleteARespWait;
+  await desktop.evaluate(() => new Promise(r => requestAnimationFrame(() => setTimeout(r, 60))));
+  await desktop.unroute(`**/pending-inputs/${itemAId}`, delayDeleteA);
+
+  const focusAfterBoth = await desktop.evaluate(() => ({
+    tag: document.activeElement?.tagName,
+    label: document.activeElement?.getAttribute('aria-label'),
+    rowText: document.activeElement?.closest('.pq-item')?.textContent || '',
+  }));
+  assert.equal(focusAfterBoth.tag, 'BUTTON');
+  assert.equal(focusAfterBoth.label, '编辑此待处理消息');
+  assert.match(focusAfterBoth.rowText, /条目 B/);
+
+  // 再按一次 Tab，确认可连续向 B 的下一个按钮「撤回」导航。
+  await desktop.keyboard.press(nextControlKey);
+  const focusAfterTab = await desktop.evaluate(() => ({
+    tag: document.activeElement?.tagName,
+    label: document.activeElement?.getAttribute('aria-label'),
+    rowText: document.activeElement?.closest('.pq-item')?.textContent || '',
+  }));
+  assert.equal(focusAfterTab.tag, 'BUTTON');
+  assert.equal(focusAfterTab.label, '撤回此待处理消息');
+  assert.match(focusAfterTab.rowText, /条目 B/);
+
+  // 4. P2：保持 WebSocket 在线但中断 PATCH，触发快照重同步；同时验证「请求未送达」与「已写入但响应丢失」两类场景。
+  await desktop.evaluate(() => {
+    window.__syncLog = [];
+    window.addEventListener('aura:session-state', () => {
+      window.__syncLog.push(Boolean(window.auraGetSessionContext?.().queueSynced));
+    });
+  });
+
+  // 4A：请求未送达服务端 -> 触发重同步（queueSynced 经历 false -> true），保留草稿并开放重新保存。
+  await desktop.locator('.pq-item', { hasText: '条目 B' }).getByRole('button', { name: '编辑此待处理消息' }).click();
+  await desktop.locator('.pq-edit-input').fill('条目 B-断网未送达');
+  const abortBeforeServer = route => {
+    if (route.request().method() !== 'PATCH') return route.continue();
+    return route.abort('failed');
+  };
+  await desktop.route('**/pending-inputs/*', abortBeforeServer);
+  await desktop.getByRole('button', { name: '保存修改' }).click();
+  await desktop.locator('.pq-error').getByText(/已重新核对服务端状态：修改尚未保存/).waitFor();
+  await desktop.unroute('**/pending-inputs/*', abortBeforeServer);
+
+  const syncLogA = await desktop.evaluate(() => window.__syncLog.slice());
+  const falseIdxA = syncLogA.indexOf(false);
+  assert.ok(falseIdxA >= 0 && syncLogA.indexOf(true, falseIdxA) > falseIdxA, `expected queueSynced false -> true, got ${JSON.stringify(syncLogA)}`);
+  assert.equal(await desktop.locator('.pq-edit-input').inputValue(), '条目 B-断网未送达');
+  assert.equal(await desktop.getByRole('button', { name: '保存修改' }).isDisabled(), false);
+
+  // 4B：服务端实际已写入但 HTTP 响应丢失 -> 重同步拉取最新快照，自动确认修改已生效并关闭编辑区。
+  await desktop.evaluate(() => { window.__syncLog = []; });
+  await desktop.locator('.pq-edit-input').fill('条目 B-写入但丢响应');
+  const dropAfterWrite = async route => {
+    if (route.request().method() !== 'PATCH') return route.continue();
+    const resp = await route.fetch();
+    assert.equal(resp.status(), 204);
+    await route.abort('failed');
+  };
+  await desktop.route('**/pending-inputs/*', dropAfterWrite);
+  await desktop.getByRole('button', { name: '保存修改' }).click();
+  await desktop.locator('.pq-sync-note').getByText(/已重新核对最新快照：修改已生效/).waitFor();
+  await desktop.unroute('**/pending-inputs/*', dropAfterWrite);
+
+  const syncLogB = await desktop.evaluate(() => window.__syncLog.slice());
+  const falseIdxB = syncLogB.indexOf(false);
+  assert.ok(falseIdxB >= 0 && syncLogB.indexOf(true, falseIdxB) > falseIdxB, `expected queueSynced false -> true, got ${JSON.stringify(syncLogB)}`);
+  assert.equal(await desktop.locator('.pq-edit-input').count(), 0);
+  await desktop.locator('.pq-item', { hasText: '条目 B-写入但丢响应' }).waitFor();
+
+  assert.deepEqual(errors, []);
+});
+
+test('队列草稿恢复、冲突确认和快照反馈', async t => {
+  const model = await startControlledOpenAI(t);
+  const { url, browser } = await launchQueueHost(t, model.url);
+  const conv = await (await fetch(url + '/api/v1/conversations', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ title: '队列恢复' }),
+  })).json();
+  const messages = url + '/api/v1/conversations/' + conv.id + '/messages';
+  const entered = model.hold(1);
+  for (const text of ['阻塞轮', '任务 A', '任务 B', '任务 C', '置顶任务', '补充任务']) {
+    const response = await fetch(messages, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text, mode: 'normal' }),
+    });
+    assert.equal(response.status, 202);
+    if (text === '阻塞轮') await entered;
+  }
+  const openPanel = async sub => {
+    const page = await browser.newPage({ serviceWorkers: 'block' });
+    sub.after(() => page.close());
+    page.setDefaultTimeout(4000);
+    await page.goto(url);
+    await page.locator('#pendingQueueToggle').click();
+    return page;
+  };
+  const row = (page, text) => page.locator('.pq-item', { hasText: text });
+  const button = (parent, name) => parent.getByRole('button', { name, exact: true });
+  const editor = page => page.getByRole('textbox', { name: '编辑待处理消息' });
+
+  try {
+    await t.test('保存 A 失败后可恢复 A 并继续编辑 B', async sub => {
+      const page = await openPanel(sub);
+      let intercept;
+      const intercepted = new Promise(resolve => { intercept = resolve; });
+      await page.route('**/pending-inputs/*', route => intercept(route), { times: 1 });
+      await button(row(page, '任务 A'), '编辑此待处理消息').click();
+      await editor(page).fill('任务 A 的新内容');
+      await button(page, '保存修改').click();
+      const request = await intercepted;
+      await button(row(page, '任务 B'), '编辑此待处理消息').click();
+      await editor(page).fill('任务 B 的未保存内容');
+      const reconnected = page.waitForEvent('websocket');
+      await request.abort('failed');
+      await reconnected;
+      await button(row(page, '任务 A'), '恢复未保存的修改').click();
+      assert.equal(await editor(page).inputValue(), '任务 A 的新内容');
+      await button(page, '保存修改').click();
+      await row(page, '任务 A 的新内容').locator('.pq-text').waitFor();
+      await button(row(page, '任务 B'), '恢复未保存的修改').click();
+      assert.equal(await editor(page).inputValue(), '任务 B 的未保存内容');
+    });
+
+    await t.test('文本冲突须在按钮上确认覆盖', async sub => {
+      const page = await openPanel(sub);
+      const peer = await openPanel(sub);
+      for (const p of [page, peer]) await button(row(p, '任务 B'), '编辑此待处理消息').click();
+      await editor(page).fill('本地 B');
+      await editor(peer).fill('远端 B');
+      await button(peer, '保存修改').click();
+      await page.locator('.pq-conflict').getByText('远端 B').waitFor();
+      await editor(page).press('Enter');
+      await page.keyboard.press(nextControlKey);
+      await page.keyboard.press(nextControlKey);
+      assert.equal(await page.evaluate(() => document.activeElement.textContent), '基于新版重新保存');
+      assert.equal(await row(peer, '远端 B').locator('.pq-text').textContent(), '远端 B');
+      await page.keyboard.press('Enter');
+      await row(peer, '本地 B').locator('.pq-text').waitFor();
+    });
+
+    await t.test('A 已写入但丢响应时保留 B，已生效的 A 无需恢复', async sub => {
+      const page = await openPanel(sub);
+      let intercept;
+      const intercepted = new Promise(resolve => { intercept = resolve; });
+      await page.route('**/pending-inputs/*', route => intercept(route), { times: 1 });
+      await button(row(page, '任务 A'), '编辑此待处理消息').click();
+      await editor(page).fill('已写入的 A');
+      await button(page, '保存修改').click();
+      const request = await intercepted;
+      await button(row(page, '任务 C'), '编辑此待处理消息').click();
+      await editor(page).fill('保留这段草稿');
+      assert.equal((await request.fetch()).status(), 204);
+      await request.abort('failed');
+      await page.getByText(/已重新核对最新快照：修改已生效/).waitFor();
+      assert.equal(await editor(page).inputValue(), '保留这段草稿');
+      await button(row(page, '已写入的 A'), '编辑此待处理消息').waitFor();
+      assert.equal(await button(page, '恢复未保存的修改').count(), 0);
+    });
+
+    await t.test('输入法 Esc 与 229 保留正文，普通 Esc 退出', async sub => {
+      const page = await openPanel(sub);
+      await button(row(page, '任务 C'), '编辑此待处理消息').click();
+      await editor(page).fill('中文草稿');
+      for (const composing of [true, false]) {
+        await editor(page).evaluate((field, composing) => {
+          const event = new KeyboardEvent('keydown', {
+            key: 'Escape', bubbles: true, cancelable: true, isComposing: composing,
+          });
+          if (!composing) Object.defineProperty(event, 'keyCode', { value: 229 });
+          field.dispatchEvent(event);
+        }, composing);
+        assert.equal(await editor(page).inputValue(), '中文草稿');
+      }
+      await editor(page).press('Escape');
+      assert.equal(await editor(page).count(), 0);
+      assert.equal(await page.evaluate(() => document.activeElement.getAttribute('aria-label')), '编辑此待处理消息');
+    });
+
+    for (const [path, text, label, group, position] of [
+      ['move-to-front', '置顶任务', '将此消息移到队首', '接下来执行', '普通队首'],
+      ['steer', '补充任务', '将此消息加入当前轮', '补充本轮', '本轮补充'],
+    ]) {
+      await t.test(path + ' 丢失响应后显示快照中的实际位置', async sub => {
+        const page = await openPanel(sub);
+        await page.route('**/' + path, route => route.abort('failed'), { times: 1 });
+        await button(row(page, text), label).click();
+        await page.getByText(/仍在普通队列中/).waitFor();
+        await page.route('**/' + path, async route => {
+          assert.equal((await route.fetch()).status(), 204);
+          await route.abort('failed');
+        });
+        await button(row(page, text), label).click();
+        await page.locator('.pq-sync-note').getByText(new RegExp(position)).waitFor();
+        assert.equal(await page.locator('.pq-group', { hasText: group }).locator('.pq-text').first().textContent(), text);
+        assert.equal(await page.getByText(/正在重新核对/).count(), 0);
+      });
+    }
+  } finally {
+    model.releaseAll();
+  }
+});

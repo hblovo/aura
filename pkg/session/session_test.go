@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -409,15 +410,15 @@ func TestSlowSubscriptionRecoversQueuedInputs(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer fresh.Unsubscribe()
-			if fresh.Snapshot.QueuedCount != 200 || fresh.Snapshot.Status != StatusRunning {
-				t.Fatalf("reconnected queue = %d, status = %s", fresh.Snapshot.QueuedCount, fresh.Snapshot.Status)
+			if len(fresh.Snapshot.PendingInputs) != 200 || fresh.Snapshot.Status != StatusRunning {
+				t.Fatalf("reconnected queue = %d, status = %s", len(fresh.Snapshot.PendingInputs), fresh.Snapshot.Status)
 			}
 			if err := sess.Submit(ctx, "next", tc.mode, ""); err != nil {
 				t.Fatal(err)
 			}
 			select {
 			case ev := <-fresh.Events:
-				if ev.Seq != fresh.Snapshot.EventSeq+1 || ev.QueuedCount != 201 {
+				if ev.Seq != fresh.Snapshot.EventSeq+1 || ev.PendingInputs == nil || len(*ev.PendingInputs) != 201 {
 					t.Fatalf("next event = %+v", ev)
 				}
 			case <-ctx.Done():
@@ -1000,6 +1001,294 @@ func TestSessionMCPDiscoveryConcurrencyAndInvalidation(t *testing.T) {
 		}
 		if len(snap.MCPServers) != 0 {
 			t.Fatalf("invalidated discovery after SetExecution must not persist: %+v", snap.MCPServers)
+		}
+	})
+}
+
+// controlledQueueModel 按步骤释放模型调用并记录每次收到的用户输入与历史，用于精确验证队列消费边界。
+type controlledQueueModel struct {
+	mu           sync.Mutex
+	calls        int
+	callToolStep int
+	enteredCh    chan int
+	releaseChs   map[int]chan struct{}
+	seenHist     [][]*defs.Item
+}
+
+func newControlledQueueModel(callToolStep int) *controlledQueueModel {
+	return &controlledQueueModel{
+		callToolStep: callToolStep,
+		enteredCh:    make(chan int, 16),
+		releaseChs:   make(map[int]chan struct{}),
+	}
+}
+
+func (m *controlledQueueModel) holdCall(n int) chan struct{} {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ch := make(chan struct{})
+	m.releaseChs[n] = ch
+	return ch
+}
+
+func (m *controlledQueueModel) Complete(ctx context.Context, req agent.ModelRequest) (agent.ModelResponse, error) {
+	m.mu.Lock()
+	m.calls++
+	n := m.calls
+	cp := make([]*defs.Item, len(req.History))
+	copy(cp, req.History)
+	m.seenHist = append(m.seenHist, cp)
+	release := m.releaseChs[n]
+	m.mu.Unlock()
+
+	m.enteredCh <- n
+	if release != nil {
+		select {
+		case <-release:
+		case <-ctx.Done():
+			return agent.ModelResponse{}, ctx.Err()
+		}
+	}
+	if n == m.callToolStep {
+		return agent.ModelResponse{
+			ToolCalls: []*defs.ToolCall{{CallID: "q_call_1", Name: "list_dir", Arguments: json.RawMessage(`{"path":"."}`)}},
+		}, nil
+	}
+	return agent.ModelResponse{Text: "reply"}, nil
+}
+
+func TestSessionPendingInputLifecycleAndBoundaries(t *testing.T) {
+	t.Run("phase1 edit withdraw attachments and execution order", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		ws, _ := workspace.NewLocalWorkspace(workspace.NewLocalWorkspaceOpt(t.TempDir()))
+		store, _ := file.NewFileLogStorage(file.NewFileLogStorageOpt(t.TempDir()))
+		model := newControlledQueueModel(0)
+		rel1 := model.holdCall(1)
+
+		sess, err := NewSession(NewSessionOpt("conv_q1", "sess_q1", model, ws, store))
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- sess.Run(ctx) }()
+		defer func() { cancel(); <-done }()
+
+		sub, err := sess.Subscribe(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sub.Unsubscribe()
+
+		// 启动第 1 轮并阻塞。
+		if err := sess.Submit(ctx, "turn-1", InputModeNormal, ""); err != nil {
+			t.Fatal(err)
+		}
+		<-model.enteredCh
+
+		// 依次排队 A、B（带附件）、C（带附件）。
+		attB := defs.Attachment{ID: "file_b", Name: "b.txt", Size: 4, MediaType: "text/plain", SHA256: "deadbeef"}
+		attC := defs.Attachment{ID: "file_c", Name: "c.txt", Size: 4, MediaType: "text/plain", SHA256: "cafebabe"}
+		if err := sess.Submit(ctx, "A", InputModeNormal, ""); err != nil {
+			t.Fatal(err)
+		}
+		if err := sess.Submit(ctx, "B", InputModeNormal, "", attB); err != nil {
+			t.Fatal(err)
+		}
+		if err := sess.Submit(ctx, "C", InputModeNormal, "", attC); err != nil {
+			t.Fatal(err)
+		}
+
+		snap, err := sess.GetSnapshot(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(snap.PendingInputs) != 3 {
+			t.Fatalf("pending = %d, want 3", len(snap.PendingInputs))
+		}
+		idA, idB, idC := snap.PendingInputs[0].ID, snap.PendingInputs[1].ID, snap.PendingInputs[2].ID
+
+		// 纯文本置空返回 ErrPendingInputInvalidText。
+		if err := sess.UpdatePendingInput(ctx, idA, 1, "   "); !errors.Is(err, ErrPendingInputInvalidText) {
+			t.Fatalf("empty pure-text update err = %v, want ErrPendingInputInvalidText", err)
+		}
+		// 带附件置空回退为默认正文「请查看附件」，保留附件与位置。
+		if err := sess.UpdatePendingInput(ctx, idB, 1, "   "); err != nil {
+			t.Fatalf("attachment default text update: %v", err)
+		}
+		// 再次编辑 B（rev 2 -> 3）并验证旧版本冲突。
+		if err := sess.UpdatePendingInput(ctx, idB, 1, "stale"); !errors.Is(err, ErrPendingInputConflict) {
+			t.Fatalf("stale update err = %v, want ErrPendingInputConflict", err)
+		}
+		if err := sess.UpdatePendingInput(ctx, idB, 2, "B-prime"); err != nil {
+			t.Fatalf("update B: %v", err)
+		}
+		// 撤回 C（rev 1），应返回 C 独占的附件引用。
+		if _, err := sess.DeletePendingInput(ctx, idB, 2); !errors.Is(err, ErrPendingInputConflict) {
+			t.Fatalf("stale delete err = %v, want ErrPendingInputConflict", err)
+		}
+		removedFiles, err := sess.DeletePendingInput(ctx, idC, 1)
+		if err != nil || len(removedFiles) != 1 || removedFiles[0].ID != "file_c" {
+			t.Fatalf("delete C: files=%+v err=%v", removedFiles, err)
+		}
+
+		snapAfter, err := sess.GetSnapshot(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(snapAfter.PendingInputs) != 2 ||
+			snapAfter.PendingInputs[0].ID != idA || snapAfter.PendingInputs[0].Revision != 1 ||
+			snapAfter.PendingInputs[1].ID != idB || snapAfter.PendingInputs[1].Revision != 3 ||
+			snapAfter.PendingInputs[1].Text != "B-prime" || len(snapAfter.PendingInputs[1].Attachments) != 1 {
+			t.Fatalf("unexpected pending inputs after edit/delete: %+v", snapAfter.PendingInputs)
+		}
+
+		// 释放第 1 轮，后续两轮依次消费 A 与 B-prime，C 永不被消费。
+		close(rel1)
+		<-model.enteredCh // turn 2 (A)
+		<-model.enteredCh // turn 3 (B-prime)
+		for {
+			s, _ := sess.GetSnapshot(ctx)
+			if s.Status == StatusIdle && len(s.Turns) == 3 {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		// 已出队消费的 A 不允许再编辑或撤回。
+		if err := sess.UpdatePendingInput(ctx, idA, 1, "too late"); !errors.Is(err, ErrPendingInputNotFound) {
+			t.Fatalf("post-dequeue update err = %v, want ErrPendingInputNotFound", err)
+		}
+		finalSnap, _ := sess.GetSnapshot(ctx)
+		var userTexts []string
+		for _, it := range finalSnap.Items {
+			if it.Message != nil && it.Message.Role == defs.RoleUser {
+				userTexts = append(userTexts, it.Message.Text)
+			}
+		}
+		wantTexts := []string{"turn-1", "A", "B-prime"}
+		if !slices.Equal(userTexts, wantTexts) {
+			t.Fatalf("executed user texts = %v, want %v", userTexts, wantTexts)
+		}
+	})
+
+	t.Run("phase2 move-to-front steer rollover and wire JSON rules", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		ws, _ := workspace.NewLocalWorkspace(workspace.NewLocalWorkspaceOpt(t.TempDir()))
+		store, _ := file.NewFileLogStorage(file.NewFileLogStorageOpt(t.TempDir()))
+		model := newControlledQueueModel(1) // step 1 返回工具调用，从而在 step 2 之前调用 DrainSteer
+		rel1 := model.holdCall(1)
+		rel2 := model.holdCall(2)
+
+		sess, err := NewSession(NewSessionOpt("conv_q2", "sess_q2", model, ws, store))
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- sess.Run(ctx) }()
+		defer func() { cancel(); <-done }()
+
+		sub, err := sess.Subscribe(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sub.Unsubscribe()
+
+		if err := sess.Submit(ctx, "turn-1", InputModeNormal, ""); err != nil {
+			t.Fatal(err)
+		}
+		<-model.enteredCh
+
+		att := defs.Attachment{ID: "file_att", Name: "doc.txt", Size: 3, MediaType: "text/plain", SHA256: "1234"}
+		_ = sess.Submit(ctx, "Q1", InputModeNormal, "")
+		_ = sess.Submit(ctx, "Q2", InputModeNormal, "", att)
+		_ = sess.Submit(ctx, "Q3", InputModeNormal, "")
+
+		snap, _ := sess.GetSnapshot(ctx)
+		turn1ID := snap.ActiveTurnID
+		id1, id2, id3 := snap.PendingInputs[0].ID, snap.PendingInputs[1].ID, snap.PendingInputs[2].ID
+
+		// 置顶 Q3 -> [Q3, Q1, Q2]；重复置顶队首返回 nil。
+		if err := sess.MovePendingInputToFront(ctx, id3, 1); err != nil {
+			t.Fatalf("MovePendingInputToFront Q3: %v", err)
+		}
+		if err := sess.MovePendingInputToFront(ctx, id3, 1); err != nil {
+			t.Fatalf("idempotent MovePendingInputToFront Q3: %v", err)
+		}
+
+		// 带附件的 Q2 不允许转入本轮；过期 turnID 也不允许。
+		if err := sess.SteerPendingInput(ctx, id2, 1, turn1ID); !errors.Is(err, ErrPendingInputStateConflict) {
+			t.Fatalf("steer attachment err = %v, want ErrPendingInputStateConflict", err)
+		}
+		if err := sess.SteerPendingInput(ctx, id1, 1, "turn_wrong"); !errors.Is(err, ErrPendingInputStateConflict) {
+			t.Fatalf("steer wrong turn err = %v, want ErrPendingInputStateConflict", err)
+		}
+
+		// 将纯文本 Q1 原子转入本轮（沿用原 ID、revision 变为 2），并在读取前原位编辑为 Q1-edited。
+		if err := sess.SteerPendingInput(ctx, id1, 1, turn1ID); err != nil {
+			t.Fatalf("SteerPendingInput Q1: %v", err)
+		}
+		if err := sess.UpdatePendingInput(ctx, id1, 2, "Q1-edited"); err != nil {
+			t.Fatalf("edit steered Q1: %v", err)
+		}
+
+		// 释放 step 1 -> 工具执行完毕 -> step 2 消费 Q1-edited。
+		close(rel1)
+		<-model.enteredCh // step 2 of turn 1
+
+		// 此时 Q1-edited 已被消费，尝试编辑返回 ErrPendingInputNotFound。
+		if err := sess.UpdatePendingInput(ctx, id1, 3, "after drain"); !errors.Is(err, ErrPendingInputNotFound) {
+			t.Fatalf("edit after drain err = %v, want ErrPendingInputNotFound", err)
+		}
+
+		// 在 step 2 阻塞期间再提交两条未消费补充 U1、U2，随后结束 turn 1，验证按原顺序回退到普通队首并先于 Q3 执行。
+		_ = sess.Submit(ctx, "U1", InputModeSteer, "")
+		_ = sess.Submit(ctx, "U2", InputModeSteer, "")
+		close(rel2)
+
+		// 等待所有后续轮次（U1、U2、Q3、Q2）全部完成。
+		for {
+			s, _ := sess.GetSnapshot(ctx)
+			if s.Status == StatusIdle && len(s.Turns) == 5 && len(s.PendingInputs) == 0 {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+
+		// 验证最终执行顺序：turn-1 + Q1-edited（本轮内） -> U1 -> U2 -> Q3 -> Q2。
+		finalSnap, _ := sess.GetSnapshot(ctx)
+		var userTexts []string
+		for _, it := range finalSnap.Items {
+			if it.Message != nil && it.Message.Role == defs.RoleUser {
+				userTexts = append(userTexts, it.Message.Text)
+			}
+		}
+		wantTexts := []string{"turn-1", "Q1-edited", "U1", "U2", "Q3", "Q2"}
+		if !slices.Equal(userTexts, wantTexts) {
+			t.Fatalf("userTexts = %v, want %v", userTexts, wantTexts)
+		}
+
+		// 校验事件流 JSON 契约：queue_updated 清空时显式输出 "pending_inputs":[]，item_added/item_delta 不携带 pending_inputs。
+		sawEmptyQueueJSON := false
+		for {
+			select {
+			case ev := <-sub.Events:
+				raw, _ := json.Marshal(ev)
+				if ev.Type == EventQueueUpdated && strings.Contains(string(raw), `"pending_inputs":[]`) {
+					sawEmptyQueueJSON = true
+				}
+				if (ev.Type == EventItemDelta || ev.Type == EventItemAdded) && strings.Contains(string(raw), "pending_inputs") {
+					t.Fatalf("non-queue event should omit pending_inputs: %s", raw)
+				}
+			default:
+				goto checkedEvents
+			}
+		}
+	checkedEvents:
+		if !sawEmptyQueueJSON {
+			t.Fatal("expected queue_updated event with explicit empty pending_inputs []")
 		}
 	})
 }

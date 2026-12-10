@@ -24,6 +24,9 @@ import (
 
 const metadataStreamID storage.StreamID = "metadata"
 
+// ErrConversationNotFound 表示目标会话不存在。
+var ErrConversationNotFound = errors.New("conversation not found")
+
 // ConversationSummary 是对话列表展示与持久化的不可变元信息摘要。
 type ConversationSummary struct {
 	EffortChoices []defs.EffortChoice `json:"effort_choices,omitempty"`
@@ -63,6 +66,14 @@ type Runtime interface {
 	GetSnapshot(ctx context.Context, id defs.ConversationID) (session.Snapshot, error)
 	// SubmitInput 向指定对话提交用户输入（支持 normal / steer / interrupt 与可选推理强度）。
 	SubmitInput(ctx context.Context, id defs.ConversationID, text string, mode session.InputMode, effort defs.ReasoningEffort, files ...attachment.Upload) error
+	// UpdatePendingInput 按版本条件原位编辑指定会话的待处理消息正文。
+	UpdatePendingInput(ctx context.Context, id defs.ConversationID, inputID string, expectedRevision uint64, text string) error
+	// DeletePendingInput 按版本条件撤回指定会话的待处理消息，并清理其独占附件快照。
+	DeletePendingInput(ctx context.Context, id defs.ConversationID, inputID string, expectedRevision uint64) error
+	// MovePendingInputToFront 按版本条件将普通队列消息移至队首。
+	MovePendingInputToFront(ctx context.Context, id defs.ConversationID, inputID string, expectedRevision uint64) error
+	// SteerPendingInput 按版本条件将普通队列纯文本消息转入指定运行轮。
+	SteerPendingInput(ctx context.Context, id defs.ConversationID, inputID string, expectedRevision uint64, targetTurnID defs.TurnID) error
 	// Interrupt 中断指定对话当前正在运行的 Turn。
 	Interrupt(ctx context.Context, id defs.ConversationID) error
 	// ResolveApproval 响应指定对话的一条高危工具审批请求。
@@ -325,7 +336,7 @@ func (r *runtimeImpl) DeleteConversation(ctx context.Context, id defs.Conversati
 	rec := r.conversations[id]
 	r.mu.RUnlock()
 	if rec == nil {
-		return errors.New("conversation not found")
+		return ErrConversationNotFound
 	}
 
 	rec.metaMu.Lock()
@@ -474,6 +485,46 @@ func (r *runtimeImpl) SubmitInput(ctx context.Context, id defs.ConversationID, t
 	}
 	err = rec.session.Submit(ctx, text, mode, effort, attachments...)
 	return err
+}
+
+func (r *runtimeImpl) UpdatePendingInput(ctx context.Context, id defs.ConversationID, inputID string, expectedRevision uint64, text string) error {
+	rec, err := r.getConversation(ctx, id)
+	if err != nil {
+		return err
+	}
+	return rec.session.UpdatePendingInput(ctx, inputID, expectedRevision, text)
+}
+
+func (r *runtimeImpl) DeletePendingInput(ctx context.Context, id defs.ConversationID, inputID string, expectedRevision uint64) error {
+	rec, err := r.getConversation(ctx, id)
+	if err != nil {
+		return err
+	}
+	files, err := rec.session.DeletePendingInput(ctx, inputID, expectedRevision)
+	if err != nil {
+		return err
+	}
+	if len(files) > 0 {
+		// 撤回已被 Session 接受，立即清理该条独占附件，不受客户端断线影响。
+		attachment.Remove(r.opt.Workspace.GetRootDirectory(), id, files)
+	}
+	return nil
+}
+
+func (r *runtimeImpl) MovePendingInputToFront(ctx context.Context, id defs.ConversationID, inputID string, expectedRevision uint64) error {
+	rec, err := r.getConversation(ctx, id)
+	if err != nil {
+		return err
+	}
+	return rec.session.MovePendingInputToFront(ctx, inputID, expectedRevision)
+}
+
+func (r *runtimeImpl) SteerPendingInput(ctx context.Context, id defs.ConversationID, inputID string, expectedRevision uint64, targetTurnID defs.TurnID) error {
+	rec, err := r.getConversation(ctx, id)
+	if err != nil {
+		return err
+	}
+	return rec.session.SteerPendingInput(ctx, inputID, expectedRevision, targetTurnID)
 }
 
 func (r *runtimeImpl) Interrupt(ctx context.Context, id defs.ConversationID) error {
@@ -666,7 +717,7 @@ func (r *runtimeImpl) getConversation(ctx context.Context, id defs.ConversationI
 	rec, ok := r.conversations[id]
 	r.mu.RUnlock()
 	if !ok {
-		return nil, errors.New("conversation not found")
+		return nil, ErrConversationNotFound
 	}
 	rec.metaMu.Lock()
 	deleting := rec.deleting

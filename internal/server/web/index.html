@@ -16,6 +16,7 @@
   <link rel="stylesheet" href="galaxy.css">
   <link rel="stylesheet" href="runtime.css">
   <link rel="stylesheet" href="extensions.css">
+  <link rel="stylesheet" href="queue.css">
 </head>
 <body>
 <div class="window" id="app">
@@ -70,6 +71,7 @@
         <div class="dock">
           <div id="skillOptions" role="listbox" aria-label="匹配的技能" hidden></div>
           <p id="composerSkillNotice" class="composer-skill-notice" role="status" hidden></p>
+          <section id="pendingQueue" class="pending-queue" hidden aria-label="待处理消息队列"></section>
           <form id="composer" class="compose">
             <div class="context"><span data-icon="mac"></span>工作区<span class="context-divider"></span><span data-icon="folder"></span>Aura
               <span id="contextUsage" hidden></span>
@@ -265,4 +267,5 @@
 <script src="logos.js"></script>
 <script src="galaxy.js"></script>
 <script src="extensions.js"></script>
+<script src="queue.js"></script>
 </body></html>

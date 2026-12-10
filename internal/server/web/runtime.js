@@ -55,10 +55,13 @@ let currentStatus = "idle";
 let contextBudget;
 let pendingCompaction = "";
 const conversationDrafts = new Map();
-let currentQueued = 0;
 let activePhase = "等待输入";
+let activeTurnId = "";
+let activeTurnCompacting = false;
 let activeTurnStartedAt = 0;
 let activeTurns = [];
+let activePendingInputs = [];
+let queueSynced = false;
 let activeMCPServers = [];
 let runTrace = [];
 let activityTimer = null;
@@ -194,15 +197,14 @@ $("compactContext").onclick = async () => {
   }
 };
 
-function setStatus(status, queued = 0) {
+function setStatus(status) {
   const prevStatus = currentStatus;
-  const prevQueued = currentQueued;
   currentStatus = status || "idle";
   renderContextBudget();
-  currentQueued = queued || 0;
+  const queued = activePendingInputs.length;
   const pill = $("statusPill");
   const label = currentStatus === "running" ? "运行中" : currentStatus === "idle" ? "空闲" : currentStatus;
-  pill.textContent = currentQueued > 0 ? `${label} · 排队 ${currentQueued}` : label;
+  pill.textContent = queued > 0 ? `${label} · 排队 ${queued}` : label;
   $("mode").hidden = $("stopBtn").hidden = currentStatus !== "running";
   if (currentStatus !== "running") {
     activeTurnStartedAt = 0;
@@ -211,7 +213,7 @@ function setStatus(status, queued = 0) {
     activePhase = "正在等待模型响应…";
   }
   syncActivityTimer();
-  if (prevStatus !== currentStatus || prevQueued !== currentQueued) {
+  if (prevStatus !== currentStatus) {
     notifySessionState();
   }
 }
@@ -225,8 +227,19 @@ window.auraGetSessionContext = () => ({
   convTitle: $("crumb")?.textContent || "",
   harness: $("composer")?.dataset.harness || "builtin",
   status: currentStatus,
+  activeTurnId,
+  activeTurnCompacting,
+  queueSynced,
+  pendingInputs: activePendingInputs,
   mcpServers: activeMCPServers,
 });
+
+window.auraResyncSession = (convId) => {
+  if (!convId || convId !== activeConvId) return;
+  queueSynced = false;
+  notifySessionState();
+  connectWS(convId);
+};
 
 function getLogPath() {
   if (!activeConvId || !activeSessionId) return "";
@@ -236,7 +249,8 @@ function getLogPath() {
 function renderRunInspector() {
   const badge = $("runStateBadge");
   const statusText = currentStatus === "running" ? "运行中" : currentStatus === "idle" ? "空闲" : currentStatus;
-  badge.textContent = currentQueued > 0 ? `${statusText} · 排队 ${currentQueued}` : statusText;
+  const queued = activePendingInputs.length;
+  badge.textContent = queued > 0 ? `${statusText} · 排队 ${queued}` : statusText;
   $("runPhaseText").textContent = currentStatus === "running"
     ? `${activePhase} (${formatDuration(activeTurnStartedAt ? Date.now() - activeTurnStartedAt : 0)})`
     : activePhase;
@@ -613,6 +627,13 @@ function applySnapshot(snap) {
   const turns = snap.turns || [];
   activeTurns = Array.isArray(snap.turns) ? snap.turns.map((t) => ({ ...t })) : [];
   activeMCPServers = Array.isArray(snap.mcp_servers) ? snap.mcp_servers.map((s) => ({ ...s })) : [];
+  activePendingInputs = Array.isArray(snap.pending_inputs)
+    ? snap.pending_inputs.map((item) => ({
+        ...item,
+        attachments: Array.isArray(item.attachments) ? item.attachments.map((a) => ({ ...a })) : [],
+      }))
+    : [];
+  queueSynced = true;
   runTrace = [];
   $("timeline").replaceChildren();
   (snap.items || []).forEach(renderItem);
@@ -636,6 +657,8 @@ function applySnapshot(snap) {
 
   $("conversation").scrollTop = $("conversation").scrollHeight;
   const runningTurn = turns.find(t => t.turn_id === snap.active_turn_id);
+  activeTurnId = snap.active_turn_id || "";
+  activeTurnCompacting = Boolean(runningTurn?.compaction);
   activeTurnStartedAt = runningTurn ? (runningTurn.started_at || runningTurn.updated_at || Date.now()) : 0;
   if (snap.status === "running") {
     if (pendingApprovals.size > 0) activePhase = "等待审批高危操作…";
@@ -645,7 +668,7 @@ function applySnapshot(snap) {
   } else {
     activePhase = "等待输入";
   }
-  setStatus(snap.status || "idle", snap.queued_count || 0);
+  setStatus(snap.status || "idle");
   notifySessionState();
   pushTrace("snapshot", `已同步快照 (${(snap.items || []).length} 条记录, ${activeTurns.length} 轮)`);
 }
@@ -667,7 +690,9 @@ function teardownWS() {
 function scheduleReconnect(convId, delayMs = 1200) {
   if (activeConvId !== convId) return;
   teardownWS();
+  queueSynced = false;
   setStatus("重新连接中…");
+  notifySessionState();
   pendingApprovals.clear();
   renderApprovals();
   reconnectTimer = setTimeout(async () => {
@@ -724,13 +749,26 @@ function connectWS(convId) {
     }
     if (data.type === "execution_changed") loadConversations();
     if (data.type === "turn_started") {
+      activeTurnId = data.turn_id || "";
+      activeTurnCompacting = Boolean(data.turn?.compaction);
       if (data.turn) trajectory.recordTurn(data.turn);
       activeTurnStartedAt = data.turn?.started_at || Date.now();
       activePhase = data.turn?.compaction ? "正在压缩上下文…" : "正在等待模型响应…";
       pushTrace("turn_started", `开始轮次 ${String(data.turn_id || "").slice(0, 14)}`);
       loadConversations();
+      notifySessionState();
     }
-    if (data.status) setStatus(data.status, data.queued_count || 0);
+    if (data.type === "queue_updated" && Array.isArray(data.pending_inputs)) {
+      activePendingInputs = data.pending_inputs.map((item) => ({
+        ...item,
+        attachments: Array.isArray(item.attachments) ? item.attachments.map((a) => ({ ...a })) : [],
+      }));
+      setStatus(data.status || currentStatus);
+      pushTrace("queue", `待处理队列更新 (${activePendingInputs.length} 条)`);
+      notifySessionState();
+    } else if (data.status) {
+      setStatus(data.status);
+    }
     if (data.type === "item_delta") {
       const kind = data.delta_kind || "text";
       renderDelta(getChatTurn(data.turn_id), data.item_id, data.delta, kind);
@@ -783,10 +821,11 @@ function connectWS(convId) {
       notifySessionState();
     }
     if (data.type === "turn_finished") {
+      activeTurnId = "";
+      activeTurnCompacting = false;
       if (data.turn) {
         trajectory.recordTurn(data.turn);
         renderTurnActions(data.turn);
-        upsertTurnRecord(data.turn);
       }
       if (Array.isArray(data.mcp_servers)) {
         activeMCPServers = data.mcp_servers.map((s) => ({ ...s }));
@@ -826,6 +865,10 @@ async function selectConversation(convId) {
   renderAttachmentDraft();
   activeSessionId = "";
   activeTurns = [];
+  activeTurnId = "";
+  activeTurnCompacting = false;
+  activePendingInputs = [];
+  queueSynced = false;
   activeMCPServers = [];
   runTrace = [];
   if (narrow.matches) setRail(false);

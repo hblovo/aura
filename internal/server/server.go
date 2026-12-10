@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -148,6 +149,10 @@ func (s *serverImpl) buildRouter() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/conversations/{id}", s.withAuth(s.handleDeleteConversation))
 	mux.HandleFunc("GET /api/v1/conversations/{id}/attachments/{file}", s.withAuth(s.handleAttachment))
 	mux.HandleFunc("POST /api/v1/conversations/{id}/messages", s.withAuth(s.handleSubmitMessage))
+	mux.HandleFunc("PATCH /api/v1/conversations/{id}/pending-inputs/{input}", s.withAuth(s.handleUpdatePendingInput))
+	mux.HandleFunc("DELETE /api/v1/conversations/{id}/pending-inputs/{input}", s.withAuth(s.handleDeletePendingInput))
+	mux.HandleFunc("POST /api/v1/conversations/{id}/pending-inputs/{input}/move-to-front", s.withAuth(s.handleMovePendingInputToFront))
+	mux.HandleFunc("POST /api/v1/conversations/{id}/pending-inputs/{input}/steer", s.withAuth(s.handleSteerPendingInput))
 	mux.HandleFunc("POST /api/v1/conversations/{id}/interrupt", s.withAuth(s.handleInterrupt))
 	mux.HandleFunc("POST /api/v1/conversations/{id}/approvals/{approval_id}", s.withAuth(s.handleResolveApproval))
 	mux.HandleFunc("GET /api/v1/git/status", s.withAuth(s.handleGitStatus))
@@ -308,6 +313,110 @@ func (s *serverImpl) handleSubmitMessage(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	writeJSON(w, http.StatusAccepted, map[string]bool{"ok": true})
+}
+
+func parseIfMatchRevision(r *http.Request) (uint64, int, string) {
+	raw := strings.TrimSpace(r.Header.Get("If-Match"))
+	if raw == "" {
+		return 0, http.StatusPreconditionRequired, "缺少 If-Match 版本条件"
+	}
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return 0, http.StatusPreconditionFailed, "无效的版本条件"
+	}
+	rev, err := strconv.ParseUint(raw[1:len(raw)-1], 10, 64)
+	if err != nil || rev == 0 {
+		return 0, http.StatusPreconditionFailed, "无效的版本条件"
+	}
+	return rev, 0, ""
+}
+
+func writePendingInputError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, runtime.ErrConversationNotFound):
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "会话不存在"})
+	case errors.Is(err, session.ErrPendingInputConflict):
+		writeJSON(w, http.StatusPreconditionFailed, map[string]string{"error": err.Error()})
+	case errors.Is(err, session.ErrPendingInputNotFound), errors.Is(err, session.ErrPendingInputStateConflict):
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+	case errors.Is(err, session.ErrPendingInputInvalidText):
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
+	default:
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	}
+}
+
+func (s *serverImpl) handleUpdatePendingInput(w http.ResponseWriter, r *http.Request) {
+	rev, code, msg := parseIfMatchRevision(r)
+	if code != 0 {
+		writeJSON(w, code, map[string]string{"error": msg})
+		return
+	}
+	var body struct {
+		Text string `json:"text"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	id := defs.ConversationID(r.PathValue("id"))
+	inputID := r.PathValue("input")
+	if err := s.opt.Runtime.UpdatePendingInput(r.Context(), id, inputID, rev, body.Text); err != nil {
+		writePendingInputError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *serverImpl) handleDeletePendingInput(w http.ResponseWriter, r *http.Request) {
+	rev, code, msg := parseIfMatchRevision(r)
+	if code != 0 {
+		writeJSON(w, code, map[string]string{"error": msg})
+		return
+	}
+	id := defs.ConversationID(r.PathValue("id"))
+	inputID := r.PathValue("input")
+	if err := s.opt.Runtime.DeletePendingInput(r.Context(), id, inputID, rev); err != nil {
+		writePendingInputError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *serverImpl) handleMovePendingInputToFront(w http.ResponseWriter, r *http.Request) {
+	rev, code, msg := parseIfMatchRevision(r)
+	if code != 0 {
+		writeJSON(w, code, map[string]string{"error": msg})
+		return
+	}
+	id := defs.ConversationID(r.PathValue("id"))
+	inputID := r.PathValue("input")
+	if err := s.opt.Runtime.MovePendingInputToFront(r.Context(), id, inputID, rev); err != nil {
+		writePendingInputError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *serverImpl) handleSteerPendingInput(w http.ResponseWriter, r *http.Request) {
+	rev, code, msg := parseIfMatchRevision(r)
+	if code != 0 {
+		writeJSON(w, code, map[string]string{"error": msg})
+		return
+	}
+	var body struct {
+		TurnID defs.TurnID `json:"turn_id"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	id := defs.ConversationID(r.PathValue("id"))
+	inputID := r.PathValue("input")
+	if err := s.opt.Runtime.SteerPendingInput(r.Context(), id, inputID, rev, body.TurnID); err != nil {
+		writePendingInputError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // handleAttachment 只提供本会话已发布到消息中的文件快照。

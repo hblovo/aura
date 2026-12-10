@@ -30,7 +30,33 @@ var (
 	ErrMCPDiscoveryBusy = errors.New("该 MCP 服务正在检查中，请稍候")
 	// ErrMCPDiscoveryConflict 表示会话运行中、使用外部引擎或发现期间状态变更导致请求失效。
 	ErrMCPDiscoveryConflict = errors.New("当前会话状态不支持手动检查 MCP 服务")
+	// ErrPendingInputNotFound 表示目标待处理消息已出队、被消费或已被撤回。
+	ErrPendingInputNotFound = errors.New("该消息已离开待处理队列")
+	// ErrPendingInputConflict 表示客户端提交的消息版本与当前队列版本不一致。
+	ErrPendingInputConflict = errors.New("该消息已被更新，请刷新后重试")
+	// ErrPendingInputInvalidText 表示纯文本待处理消息正文为空。
+	ErrPendingInputInvalidText = errors.New("消息内容不能为空")
+	// ErrPendingInputStateConflict 表示当前轮次、引擎能力或附件限制不允许执行该队列操作。
+	ErrPendingInputStateConflict = errors.New("当前状态不允许对该消息执行此操作")
 )
+
+// PendingInputKind 区分待处理消息会在当前轮读取还是在后续轮次执行。
+type PendingInputKind string
+
+const (
+	PendingInputCurrentTurn PendingInputKind = "current_turn"
+	PendingInputNextTurn    PendingInputKind = "next_turn"
+)
+
+// PendingInput 是对外公开的待处理消息只读视图，按实际消费顺序排列。
+type PendingInput struct {
+	ID          string            `json:"id"`
+	Revision    uint64            `json:"revision"`
+	Kind        PendingInputKind  `json:"kind"`
+	Text        string            `json:"text"`
+	TurnID      defs.TurnID       `json:"turn_id,omitempty"`
+	Attachments []defs.Attachment `json:"attachments,omitempty"`
+}
 
 // InputMode 控制用户输入在 Session 忙碌时的处理策略。
 type InputMode string
@@ -86,7 +112,7 @@ type SessionEvent struct {
 	Approval       *defs.ApprovalRequest   `json:"approval,omitempty"`
 	Approved       *bool                   `json:"approved,omitempty"`
 	Status         Status                  `json:"status,omitempty"`
-	QueuedCount    int                     `json:"queued_count"`
+	PendingInputs  *[]PendingInput         `json:"pending_inputs,omitempty"`
 	Error          string                  `json:"error,omitempty"`
 	MCPServers     []agent.MCPServerStatus `json:"mcp_servers,omitempty"`
 }
@@ -99,7 +125,7 @@ type Snapshot struct {
 	SessionID        defs.SessionID          `json:"session_id"`
 	Status           Status                  `json:"status"`
 	ActiveTurnID     defs.TurnID             `json:"active_turn_id,omitempty"`
-	QueuedCount      int                     `json:"queued_count"`
+	PendingInputs    []PendingInput          `json:"pending_inputs"`
 	Items            []*defs.Item            `json:"items"`
 	DraftItems       []*defs.Item            `json:"draft_items"`
 	Turns            []defs.TurnRecord       `json:"turns,omitempty"`
@@ -127,6 +153,14 @@ type Session interface {
 	Run(ctx context.Context) error
 	// Submit 按指定模式与可选推理强度提交一条用户输入。
 	Submit(ctx context.Context, text string, mode InputMode, effort defs.ReasoningEffort, files ...defs.Attachment) error
+	// UpdatePendingInput 按版本条件原位编辑待处理消息正文，保留位置、附件与推理强度。
+	UpdatePendingInput(ctx context.Context, inputID string, expectedRevision uint64, text string) error
+	// DeletePendingInput 按版本条件撤回待处理消息，成功时返回该条独占的附件引用交由上层清理。
+	DeletePendingInput(ctx context.Context, inputID string, expectedRevision uint64) ([]defs.Attachment, error)
+	// MovePendingInputToFront 按版本条件将普通队列消息移到普通组队首。
+	MovePendingInputToFront(ctx context.Context, inputID string, expectedRevision uint64) error
+	// SteerPendingInput 按版本条件将普通队列纯文本消息原子转入指定运行轮的补充队列。
+	SteerPendingInput(ctx context.Context, inputID string, expectedRevision uint64, targetTurnID defs.TurnID) error
 	// Interrupt 请求中断当前正在运行的 Turn；空闲时返回 nil。
 	Interrupt(ctx context.Context) error
 	// ResolveApproval 响应一条挂起的高危工具调用审批请求。
@@ -158,12 +192,58 @@ type submitRequest struct {
 }
 
 type queuedTurnInput struct {
-	files  []defs.Attachment
-	text   string
-	effort defs.ReasoningEffort
+	id       string
+	revision uint64
+	turnID   defs.TurnID
+	files    []defs.Attachment
+	text     string
+	effort   defs.ReasoningEffort
 }
 
 func (submitRequest) isSessionRequest() {}
+
+// updatePendingInputRequest 由客户端请求原位编辑待处理消息正文时发送。
+type updatePendingInputRequest struct {
+	inputID          string
+	expectedRevision uint64
+	text             string
+	reply            chan error
+}
+
+func (updatePendingInputRequest) isSessionRequest() {}
+
+type deletePendingInputResult struct {
+	files []defs.Attachment
+	err   error
+}
+
+// deletePendingInputRequest 由客户端请求撤回待处理消息时发送。
+type deletePendingInputRequest struct {
+	inputID          string
+	expectedRevision uint64
+	reply            chan deletePendingInputResult
+}
+
+func (deletePendingInputRequest) isSessionRequest() {}
+
+// movePendingInputToFrontRequest 由客户端请求将普通队列消息置顶时发送。
+type movePendingInputToFrontRequest struct {
+	inputID          string
+	expectedRevision uint64
+	reply            chan error
+}
+
+func (movePendingInputToFrontRequest) isSessionRequest() {}
+
+// steerPendingInputRequest 由客户端请求将普通队列纯文本消息加入指定运行轮时发送。
+type steerPendingInputRequest struct {
+	inputID          string
+	expectedRevision uint64
+	targetTurnID     defs.TurnID
+	reply            chan error
+}
+
+func (steerPendingInputRequest) isSessionRequest() {}
 
 // compactRequest 由客户端请求压缩原生会话时发送。
 type compactRequest struct{ reply chan error }
@@ -388,6 +468,7 @@ type sessionImpl struct {
 	queuedInputs         []queuedTurnInput
 	unreadSteers         []queuedTurnInput
 	activeTurnID         defs.TurnID
+	activeTurnCompacting bool
 	cancelActiveTurn     context.CancelFunc
 	approvalOrder        []string
 	pendingApprovals     map[string]*pendingApproval
@@ -604,6 +685,95 @@ func (s *sessionImpl) CompactContext(ctx context.Context) error {
 	}
 }
 
+func (s *sessionImpl) UpdatePendingInput(ctx context.Context, inputID string, expectedRevision uint64, text string) error {
+	if strings.TrimSpace(inputID) == "" {
+		return ErrPendingInputNotFound
+	}
+	reply := make(chan error, 1)
+	if err := s.sendRequest(ctx, updatePendingInputRequest{
+		inputID:          inputID,
+		expectedRevision: expectedRevision,
+		text:             text,
+		reply:            reply,
+	}); err != nil {
+		return err
+	}
+	select {
+	case err := <-reply:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.stopped:
+		return errors.New("session stopped")
+	}
+}
+
+func (s *sessionImpl) DeletePendingInput(ctx context.Context, inputID string, expectedRevision uint64) ([]defs.Attachment, error) {
+	if strings.TrimSpace(inputID) == "" {
+		return nil, ErrPendingInputNotFound
+	}
+	reply := make(chan deletePendingInputResult, 1)
+	if err := s.sendRequest(ctx, deletePendingInputRequest{
+		inputID:          inputID,
+		expectedRevision: expectedRevision,
+		reply:            reply,
+	}); err != nil {
+		return nil, err
+	}
+	// 请求进入事件循环后不再因客户端断线放弃等待，确保已接受的撤回能将独占附件交回 Runtime 完成清理。
+	select {
+	case res := <-reply:
+		return res.files, res.err
+	case <-s.stopped:
+		return nil, errors.New("session stopped")
+	}
+}
+
+func (s *sessionImpl) MovePendingInputToFront(ctx context.Context, inputID string, expectedRevision uint64) error {
+	if strings.TrimSpace(inputID) == "" {
+		return ErrPendingInputNotFound
+	}
+	reply := make(chan error, 1)
+	if err := s.sendRequest(ctx, movePendingInputToFrontRequest{
+		inputID:          inputID,
+		expectedRevision: expectedRevision,
+		reply:            reply,
+	}); err != nil {
+		return err
+	}
+	select {
+	case err := <-reply:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.stopped:
+		return errors.New("session stopped")
+	}
+}
+
+func (s *sessionImpl) SteerPendingInput(ctx context.Context, inputID string, expectedRevision uint64, targetTurnID defs.TurnID) error {
+	if strings.TrimSpace(inputID) == "" {
+		return ErrPendingInputNotFound
+	}
+	reply := make(chan error, 1)
+	if err := s.sendRequest(ctx, steerPendingInputRequest{
+		inputID:          inputID,
+		expectedRevision: expectedRevision,
+		targetTurnID:     targetTurnID,
+		reply:            reply,
+	}); err != nil {
+		return err
+	}
+	select {
+	case err := <-reply:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.stopped:
+		return errors.New("session stopped")
+	}
+}
+
 func (s *sessionImpl) Interrupt(ctx context.Context) error {
 	reply := make(chan error, 1)
 	if err := s.sendRequest(ctx, interruptRequest{reply: reply}); err != nil {
@@ -737,20 +907,34 @@ func (s *sessionImpl) handleRequest(ctx context.Context, req sessionRequest, sto
 						return
 					}
 				}
-				s.unreadSteers = append(s.unreadSteers, queuedTurnInput{files: r.files, text: r.text, effort: r.effort})
-				s.broadcast(SessionEvent{
-					Type:           EventQueueUpdated,
-					ConversationID: s.opt.ConversationID,
-					SessionID:      s.opt.SessionID,
-					Status:         StatusRunning,
-					QueuedCount:    len(s.queuedInputs) + len(s.unreadSteers),
-				})
+				entry := queuedTurnInput{
+					id:       defs.NewID("qin"),
+					revision: 1,
+					files:    cloneAttachments(r.files),
+					text:     r.text,
+					effort:   r.effort,
+				}
+				if s.canSteerActiveTurn() && len(entry.files) == 0 {
+					entry.turnID = s.activeTurnID
+					s.unreadSteers = append(s.unreadSteers, entry)
+				} else {
+					s.queuedInputs = append(s.queuedInputs, entry)
+				}
+				s.broadcastQueueUpdated()
 			} else {
 				s.startTurn(ctx, r.text, r.effort, r.files, false)
 			}
 		case InputModeInterrupt:
-			s.queuedInputs = append([]queuedTurnInput{{files: r.files, text: r.text, effort: r.effort}}, s.queuedInputs...)
+			entry := queuedTurnInput{
+				id:       defs.NewID("qin"),
+				revision: 1,
+				files:    cloneAttachments(r.files),
+				text:     r.text,
+				effort:   r.effort,
+			}
+			s.queuedInputs = append([]queuedTurnInput{entry}, s.queuedInputs...)
 			if s.cancelActiveTurn != nil {
+				s.broadcastQueueUpdated()
 				s.cancelActiveTurn()
 			} else {
 				s.scheduleNextTurn(ctx)
@@ -759,16 +943,150 @@ func (s *sessionImpl) handleRequest(ctx context.Context, req sessionRequest, sto
 			if s.activeTurnID == "" {
 				s.startTurn(ctx, r.text, r.effort, r.files, false)
 			} else {
-				s.queuedInputs = append(s.queuedInputs, queuedTurnInput{files: r.files, text: r.text, effort: r.effort})
-				s.broadcast(SessionEvent{
-					Type:           EventQueueUpdated,
-					ConversationID: s.opt.ConversationID,
-					SessionID:      s.opt.SessionID,
-					Status:         StatusRunning,
-					QueuedCount:    len(s.queuedInputs) + len(s.unreadSteers),
+				s.queuedInputs = append(s.queuedInputs, queuedTurnInput{
+					id:       defs.NewID("qin"),
+					revision: 1,
+					files:    cloneAttachments(r.files),
+					text:     r.text,
+					effort:   r.effort,
 				})
+				s.broadcastQueueUpdated()
 			}
 		}
+		r.reply <- nil
+
+	case updatePendingInputRequest:
+		if stopping {
+			r.reply <- errors.New("session is stopping")
+			return
+		}
+		target := s.findPendingInput(r.inputID)
+		if target == nil {
+			r.reply <- ErrPendingInputNotFound
+			return
+		}
+		if target.revision != r.expectedRevision {
+			r.reply <- ErrPendingInputConflict
+			return
+		}
+		nextText := strings.TrimSpace(r.text)
+		if nextText == "" {
+			if len(target.files) > 0 {
+				nextText = "请查看附件"
+			} else {
+				r.reply <- ErrPendingInputInvalidText
+				return
+			}
+		}
+		target.text = nextText
+		target.revision++
+		s.broadcastQueueUpdated()
+		r.reply <- nil
+
+	case deletePendingInputRequest:
+		if stopping {
+			r.reply <- deletePendingInputResult{err: errors.New("session is stopping")}
+			return
+		}
+		files, err := s.removePendingInput(r.inputID, r.expectedRevision)
+		if err != nil {
+			r.reply <- deletePendingInputResult{err: err}
+			return
+		}
+		s.broadcastQueueUpdated()
+		r.reply <- deletePendingInputResult{files: files}
+
+	case movePendingInputToFrontRequest:
+		if stopping {
+			r.reply <- errors.New("session is stopping")
+			return
+		}
+		for i := range s.unreadSteers {
+			if s.unreadSteers[i].id == r.inputID {
+				if s.unreadSteers[i].revision != r.expectedRevision {
+					r.reply <- ErrPendingInputConflict
+					return
+				}
+				r.reply <- fmt.Errorf("%w: 该消息已在本轮补充队列中", ErrPendingInputStateConflict)
+				return
+			}
+		}
+		idx := -1
+		for i := range s.queuedInputs {
+			if s.queuedInputs[i].id == r.inputID {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			r.reply <- ErrPendingInputNotFound
+			return
+		}
+		if s.queuedInputs[idx].revision != r.expectedRevision {
+			r.reply <- ErrPendingInputConflict
+			return
+		}
+		if idx > 0 {
+			item := s.queuedInputs[idx]
+			copy(s.queuedInputs[1:idx+1], s.queuedInputs[0:idx])
+			s.queuedInputs[0] = item
+			s.broadcastQueueUpdated()
+		}
+		r.reply <- nil
+
+	case steerPendingInputRequest:
+		if stopping {
+			r.reply <- errors.New("session is stopping")
+			return
+		}
+		for i := range s.unreadSteers {
+			if s.unreadSteers[i].id == r.inputID {
+				if s.unreadSteers[i].revision != r.expectedRevision {
+					r.reply <- ErrPendingInputConflict
+					return
+				}
+				r.reply <- fmt.Errorf("%w: 该消息已在本轮补充队列中", ErrPendingInputStateConflict)
+				return
+			}
+		}
+		idx := -1
+		for i := range s.queuedInputs {
+			if s.queuedInputs[i].id == r.inputID {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			r.reply <- ErrPendingInputNotFound
+			return
+		}
+		item := s.queuedInputs[idx]
+		if item.revision != r.expectedRevision {
+			r.reply <- ErrPendingInputConflict
+			return
+		}
+		switch {
+		case s.activeTurnID == "":
+			r.reply <- fmt.Errorf("%w: 当前没有运行中的轮次", ErrPendingInputStateConflict)
+			return
+		case r.targetTurnID == "" || r.targetTurnID != s.activeTurnID:
+			r.reply <- fmt.Errorf("%w: 目标轮次已切换，操作已失效", ErrPendingInputStateConflict)
+			return
+		case s.external != nil:
+			r.reply <- fmt.Errorf("%w: 当前外部引擎暂不支持将排队消息转入本轮", ErrPendingInputStateConflict)
+			return
+		case s.activeTurnCompacting:
+			r.reply <- fmt.Errorf("%w: 当前正在压缩上下文，无法加入本轮", ErrPendingInputStateConflict)
+			return
+		case len(item.files) > 0:
+			r.reply <- fmt.Errorf("%w: 带附件的消息暂不支持加入本轮，将在下一轮执行", ErrPendingInputStateConflict)
+			return
+		}
+		s.queuedInputs = slices.Delete(s.queuedInputs, idx, idx+1)
+		item.revision++
+		item.turnID = s.activeTurnID
+		s.unreadSteers = append(s.unreadSteers, item)
+		s.broadcastQueueUpdated()
 		r.reply <- nil
 
 	case compactRequest:
@@ -870,6 +1188,7 @@ func (s *sessionImpl) handleRequest(ctx context.Context, req sessionRequest, sto
 			out[i] = st.text
 		}
 		s.unreadSteers = nil
+		s.broadcastQueueUpdated()
 		r.reply <- out
 
 	case approvalAskRequest:
@@ -883,7 +1202,6 @@ func (s *sessionImpl) handleRequest(ctx context.Context, req sessionRequest, sto
 			TurnID:         s.activeTurnID,
 			Approval:       &cp,
 			Status:         StatusRunning,
-			QueuedCount:    len(s.queuedInputs) + len(s.unreadSteers),
 		})
 
 	case resolveApprovalRequest:
@@ -905,7 +1223,6 @@ func (s *sessionImpl) handleRequest(ctx context.Context, req sessionRequest, sto
 			Approval:       &cp,
 			Approved:       &decision,
 			Status:         StatusRunning,
-			QueuedCount:    len(s.queuedInputs) + len(s.unreadSteers),
 		})
 		r.reply <- nil
 
@@ -967,11 +1284,96 @@ func (s *sessionImpl) handleRequest(ctx context.Context, req sessionRequest, sto
 			ConversationID: s.opt.ConversationID,
 			SessionID:      s.opt.SessionID,
 			Status:         s.currentStatus(),
-			QueuedCount:    len(s.queuedInputs) + len(s.unreadSteers),
 			MCPServers:     s.snapshotMCPStatuses(),
 		})
 		r.reply <- finishMCPDiscoveryResult{status: agent.CloneMCPStatus(stored)}
 	}
+}
+
+func (s *sessionImpl) canSteerActiveTurn() bool {
+	return s.activeTurnID != "" && s.external == nil && !s.activeTurnCompacting
+}
+
+func (s *sessionImpl) findPendingInput(id string) *queuedTurnInput {
+	for i := range s.unreadSteers {
+		if s.unreadSteers[i].id == id {
+			return &s.unreadSteers[i]
+		}
+	}
+	for i := range s.queuedInputs {
+		if s.queuedInputs[i].id == id {
+			return &s.queuedInputs[i]
+		}
+	}
+	return nil
+}
+
+func (s *sessionImpl) removePendingInput(id string, expectedRevision uint64) ([]defs.Attachment, error) {
+	for i := range s.unreadSteers {
+		if s.unreadSteers[i].id == id {
+			if s.unreadSteers[i].revision != expectedRevision {
+				return nil, ErrPendingInputConflict
+			}
+			files := cloneAttachments(s.unreadSteers[i].files)
+			s.unreadSteers = slices.Delete(s.unreadSteers, i, i+1)
+			return files, nil
+		}
+	}
+	for i := range s.queuedInputs {
+		if s.queuedInputs[i].id == id {
+			if s.queuedInputs[i].revision != expectedRevision {
+				return nil, ErrPendingInputConflict
+			}
+			files := cloneAttachments(s.queuedInputs[i].files)
+			s.queuedInputs = slices.Delete(s.queuedInputs, i, i+1)
+			return files, nil
+		}
+	}
+	return nil, ErrPendingInputNotFound
+}
+
+func (s *sessionImpl) snapshotPendingInputs() []PendingInput {
+	out := make([]PendingInput, 0, len(s.unreadSteers)+len(s.queuedInputs))
+	for _, st := range s.unreadSteers {
+		out = append(out, PendingInput{
+			ID:          st.id,
+			Revision:    st.revision,
+			Kind:        PendingInputCurrentTurn,
+			Text:        st.text,
+			TurnID:      st.turnID,
+			Attachments: cloneAttachments(st.files),
+		})
+	}
+	for _, q := range s.queuedInputs {
+		out = append(out, PendingInput{
+			ID:          q.id,
+			Revision:    q.revision,
+			Kind:        PendingInputNextTurn,
+			Text:        q.text,
+			Attachments: cloneAttachments(q.files),
+		})
+	}
+	return out
+}
+
+func (s *sessionImpl) broadcastQueueUpdated() {
+	list := s.snapshotPendingInputs()
+	s.broadcast(SessionEvent{
+		Type:           EventQueueUpdated,
+		ConversationID: s.opt.ConversationID,
+		SessionID:      s.opt.SessionID,
+		Status:         s.currentStatus(),
+		PendingInputs:  &list,
+	})
+}
+
+func cloneAttachments(files []defs.Attachment) []defs.Attachment {
+	if len(files) == 0 {
+		return nil
+	}
+	out := make([]defs.Attachment, len(files))
+	copy(out, files)
+	return out
 }
 
 func (s *sessionImpl) cancelAllManualMCPDiscoveries() {
@@ -1069,7 +1471,7 @@ func (s *sessionImpl) buildSnapshot() Snapshot {
 		SessionID:        s.opt.SessionID,
 		Status:           status,
 		ActiveTurnID:     s.activeTurnID,
-		QueuedCount:      len(s.queuedInputs) + len(s.unreadSteers),
+		PendingInputs:    s.snapshotPendingInputs(),
 		Items:            itemsCopy,
 		DraftItems:       drafts,
 		Turns:            turnsCopy,
@@ -1109,7 +1511,6 @@ func (s *sessionImpl) handleTurnEvent(ctx context.Context, ev turnEvent, stoppin
 			DeltaKind:      kind,
 			Delta:          e.delta,
 			Status:         StatusRunning,
-			QueuedCount:    len(s.queuedInputs) + len(s.unreadSteers),
 		})
 	case turnItemEvent:
 		if s.external == nil && e.item != nil && e.item.Message != nil && e.item.Message.Role == defs.RoleUser {
@@ -1134,7 +1535,6 @@ func (s *sessionImpl) handleTurnEvent(ctx context.Context, ev turnEvent, stoppin
 			TurnID:         e.turnID,
 			Item:           cloneItem(e.item),
 			Status:         StatusRunning,
-			QueuedCount:    len(s.queuedInputs) + len(s.unreadSteers),
 		})
 	case turnMCPDiscoveredEvent:
 		if s.activeTurnID != e.turnID || s.external != nil {
@@ -1153,12 +1553,12 @@ func (s *sessionImpl) handleTurnEvent(ctx context.Context, ev turnEvent, stoppin
 			SessionID:      s.opt.SessionID,
 			TurnID:         e.turnID,
 			Status:         StatusRunning,
-			QueuedCount:    len(s.queuedInputs) + len(s.unreadSteers),
 			MCPServers:     s.snapshotMCPStatuses(),
 		})
 	case turnFinishedEvent:
 		if s.activeTurnID == e.turnID {
 			s.activeTurnID = ""
+			s.activeTurnCompacting = false
 			s.cancelActiveTurn = nil
 		}
 		for id, st := range s.mcpStatuses {
@@ -1177,8 +1577,13 @@ func (s *sessionImpl) handleTurnEvent(ctx context.Context, ev turnEvent, stoppin
 			default:
 			}
 		}
-		// 本轮未能消费的补充输入自动回滚到队列头部，保证每条已接受补充都会被执行。
-		if len(s.unreadSteers) > 0 {
+		// 本轮未能消费的补充输入按原顺序回滚到普通队首，沿用原 ID 并递增版本。
+		rolledOver := len(s.unreadSteers) > 0
+		if rolledOver {
+			for i := range s.unreadSteers {
+				s.unreadSteers[i].revision++
+				s.unreadSteers[i].turnID = ""
+			}
 			s.queuedInputs = append(s.unreadSteers, s.queuedInputs...)
 			s.unreadSteers = nil
 		}
@@ -1203,10 +1608,12 @@ func (s *sessionImpl) handleTurnEvent(ctx context.Context, ev turnEvent, stoppin
 			TurnID:         e.turnID,
 			Turn:           &recCopy,
 			Status:         StatusIdle,
-			QueuedCount:    len(s.queuedInputs),
 			Error:          errMsg,
 			MCPServers:     s.snapshotMCPStatuses(),
 		})
+		if rolledOver {
+			s.broadcastQueueUpdated()
+		}
 		if !stopping {
 			s.scheduleNextTurn(ctx)
 		}
@@ -1220,12 +1627,14 @@ func (s *sessionImpl) scheduleNextTurn(ctx context.Context) {
 	next := s.queuedInputs[0]
 	s.queuedInputs = s.queuedInputs[1:]
 	s.startTurn(ctx, next.text, next.effort, next.files, false)
+	s.broadcastQueueUpdated()
 }
 
 func (s *sessionImpl) startTurn(ctx context.Context, prompt string, effort defs.ReasoningEffort, files []defs.Attachment, compactOnly bool) {
 	turnID := defs.TurnID(defs.NewID("turn"))
 	turnCtx, cancel := context.WithCancel(ctx)
 	s.activeTurnID = turnID
+	s.activeTurnCompacting = compactOnly
 	s.cancelActiveTurn = cancel
 	s.mcpGeneration++
 	s.cancelAllManualMCPDiscoveries()
@@ -1251,7 +1660,6 @@ func (s *sessionImpl) startTurn(ctx context.Context, prompt string, effort defs.
 		TurnID:         turnID,
 		Turn:           &turnRecCopy,
 		Status:         StatusRunning,
-		QueuedCount:    len(s.queuedInputs) + len(s.unreadSteers),
 	})
 
 	approveFn := func(callCtx context.Context, req defs.ApprovalRequest) (bool, error) {

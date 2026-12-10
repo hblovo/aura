@@ -1,0 +1,275 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/coder/websocket"
+	"github.com/hblovo/aura/pkg/agent"
+	"github.com/hblovo/aura/pkg/defs"
+	"github.com/hblovo/aura/pkg/harness"
+	"github.com/hblovo/aura/pkg/runtime"
+	"github.com/hblovo/aura/pkg/session"
+	"github.com/hblovo/aura/pkg/storage/file"
+	"github.com/hblovo/aura/pkg/workspace"
+)
+
+type queueBlockingModel struct {
+	mu        sync.Mutex
+	calls     int
+	startedCh chan int
+	release1  chan struct{}
+}
+
+func (m *queueBlockingModel) Complete(ctx context.Context, _ agent.ModelRequest) (agent.ModelResponse, error) {
+	m.mu.Lock()
+	m.calls++
+	n := m.calls
+	m.mu.Unlock()
+	m.startedCh <- n
+	if n == 1 {
+		select {
+		case <-m.release1:
+		case <-ctx.Done():
+			return agent.ModelResponse{}, ctx.Err()
+		}
+	}
+	return agent.ModelResponse{Text: "ok"}, nil
+}
+
+func TestPendingInputsHTTPAPIAndAttachmentCleanup(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	root := t.TempDir()
+	ws, err := workspace.NewLocalWorkspace(workspace.NewLocalWorkspaceOpt(root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := file.NewFileLogStorage(file.NewFileLogStorageOpt(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	model := &queueBlockingModel{startedCh: make(chan int, 8), release1: make(chan struct{})}
+	rtOpt := runtime.NewRuntimeOpt(model, ws, store)
+	rtOpt.HarnessFactories[harness.IDCodex] = func(string, string) (harness.ExternalSession, error) {
+		return noopExternalSession{}, nil
+	}
+	rt, err := runtime.NewRuntime(rtOpt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rtDone := make(chan error, 1)
+	go func() { rtDone <- rt.Run(ctx) }()
+	defer func() { cancel(); <-rtDone }()
+
+	srvOpt := NewServerOpt("", "secret", rt)
+	srvOpt.Workspace = ws
+	srv, err := NewServer(srvOpt)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	doJSON := func(method, path string, body any, ifMatch string, authed bool) *http.Response {
+		t.Helper()
+		var buf bytes.Buffer
+		if body != nil {
+			if err := json.NewEncoder(&buf).Encode(body); err != nil {
+				t.Fatal(err)
+			}
+		}
+		req, err := http.NewRequestWithContext(ctx, method, ts.URL+path, &buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if authed {
+			req.Header.Set("Authorization", "Bearer secret")
+		}
+		if ifMatch != "" {
+			req.Header.Set("If-Match", ifMatch)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	uploadMessage := func(convID defs.ConversationID, text, fileName, fileBody string) {
+		t.Helper()
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		_ = mw.WriteField("text", text)
+		_ = mw.WriteField("mode", "normal")
+		part, err := mw.CreateFormFile("files", fileName)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = part.Write([]byte(fileBody))
+		_ = mw.Close()
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/conversations/"+string(convID)+"/messages", &buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer secret")
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusAccepted {
+			raw, _ := io.ReadAll(resp.Body)
+			t.Fatalf("upload status=%d body=%s", resp.StatusCode, raw)
+		}
+	}
+
+	convA, err := rt.CreateConversation(ctx, "A")
+	if err != nil {
+		t.Fatal(err)
+	}
+	convB, err := rt.CreateConversation(ctx, "B")
+	if err != nil {
+		t.Fatal(err)
+	}
+	extConv, err := rt.CreateConversationWithHarness(ctx, "EXT", harness.IDCodex, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 启动 convA 第 1 轮并阻塞。
+	if err := rt.SubmitInput(ctx, convA.ID, "running", session.InputModeNormal, ""); err != nil {
+		t.Fatal(err)
+	}
+	<-model.startedCh
+
+	// 建立两条 WebSocket 同步验证实时广播。
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/v1/ws?conversation_id=" + string(convA.ID) + "&token=secret"
+	ws1, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws1.CloseNow()
+	_, firstFrame, err := ws1.Read(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(firstFrame), `"pending_inputs":[]`) {
+		t.Fatalf("initial snapshot should contain empty pending_inputs: %s", firstFrame)
+	}
+
+	// 两条队列消息分别上传同名文件 notes.txt（内容不同），另排一条纯文本。
+	uploadMessage(convA.ID, "msg1", "notes.txt", "CONTENT_ONE")
+	uploadMessage(convA.ID, "msg2", "notes.txt", "CONTENT_TWO")
+	if err := rt.SubmitInput(ctx, convA.ID, "plain3", session.InputModeNormal, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := rt.GetSnapshot(ctx, convA.ID)
+	if err != nil || len(snap.PendingInputs) != 3 {
+		t.Fatalf("snap pending = %+v err=%v", snap.PendingInputs, err)
+	}
+	in1, in2, in3 := snap.PendingInputs[0], snap.PendingInputs[1], snap.PendingInputs[2]
+	file1ID := in1.Attachments[0].ID
+	file2ID := in2.Attachments[0].ID
+	if file1ID == file2ID {
+		t.Fatalf("same-filename uploads must get distinct attachment IDs")
+	}
+
+	// 1. 鉴权、428 缺条件、412 版本不匹配、404 会话不存在、422 空正文、409 跨会话 ID。
+	for _, tc := range []struct {
+		name    string
+		method  string
+		path    string
+		body    any
+		ifMatch string
+		authed  bool
+		want    int
+	}{
+		{"unauth", http.MethodPatch, "/api/v1/conversations/" + string(convA.ID) + "/pending-inputs/" + in3.ID, map[string]string{"text": "x"}, `"1"`, false, http.StatusUnauthorized},
+		{"missing if-match", http.MethodPatch, "/api/v1/conversations/" + string(convA.ID) + "/pending-inputs/" + in3.ID, map[string]string{"text": "x"}, "", true, http.StatusPreconditionRequired},
+		{"malformed if-match", http.MethodPatch, "/api/v1/conversations/" + string(convA.ID) + "/pending-inputs/" + in3.ID, map[string]string{"text": "x"}, `1`, true, http.StatusPreconditionFailed},
+		{"stale if-match", http.MethodPatch, "/api/v1/conversations/" + string(convA.ID) + "/pending-inputs/" + in3.ID, map[string]string{"text": "x"}, `"99"`, true, http.StatusPreconditionFailed},
+		{"missing conv", http.MethodDelete, "/api/v1/conversations/conv_missing/pending-inputs/" + in3.ID, nil, `"1"`, true, http.StatusNotFound},
+		{"cross conv id", http.MethodDelete, "/api/v1/conversations/" + string(convB.ID) + "/pending-inputs/" + in3.ID, nil, `"1"`, true, http.StatusConflict},
+		{"empty pure text", http.MethodPatch, "/api/v1/conversations/" + string(convA.ID) + "/pending-inputs/" + in3.ID, map[string]string{"text": "  "}, `"1"`, true, http.StatusUnprocessableEntity},
+		{"attachment steer rejected", http.MethodPost, "/api/v1/conversations/" + string(convA.ID) + "/pending-inputs/" + in2.ID + "/steer", map[string]any{"turn_id": snap.ActiveTurnID}, `"1"`, true, http.StatusConflict},
+		{"external steer rejected", http.MethodPost, "/api/v1/conversations/" + string(extConv.ID) + "/pending-inputs/qin_none/steer", map[string]any{"turn_id": "t1"}, `"1"`, true, http.StatusConflict},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := doJSON(tc.method, tc.path, tc.body, tc.ifMatch, tc.authed)
+			defer resp.Body.Close()
+			if resp.StatusCode != tc.want {
+				raw, _ := io.ReadAll(resp.Body)
+				t.Fatalf("status=%d want=%d body=%s", resp.StatusCode, tc.want, raw)
+			}
+		})
+	}
+
+	// 2. 正常编辑 msg2 -> msg2-edited（204），撤回 msg1（204）并验证 msg1 的同名附件已删除无法下载。
+	rPatch := doJSON(http.MethodPatch, "/api/v1/conversations/"+string(convA.ID)+"/pending-inputs/"+in2.ID, map[string]string{"text": "msg2-edited"}, `"1"`, true)
+	rPatch.Body.Close()
+	if rPatch.StatusCode != http.StatusNoContent {
+		t.Fatalf("patch status=%d, want 204", rPatch.StatusCode)
+	}
+	rDel := doJSON(http.MethodDelete, "/api/v1/conversations/"+string(convA.ID)+"/pending-inputs/"+in1.ID, nil, `"1"`, true)
+	rDel.Body.Close()
+	if rDel.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete status=%d, want 204", rDel.StatusCode)
+	}
+	// 置顶 plain3 -> 204。
+	rMove := doJSON(http.MethodPost, "/api/v1/conversations/"+string(convA.ID)+"/pending-inputs/"+in3.ID+"/move-to-front", nil, `"1"`, true)
+	rMove.Body.Close()
+	if rMove.StatusCode != http.StatusNoContent {
+		t.Fatalf("move-to-front status=%d, want 204", rMove.StatusCode)
+	}
+
+	// 释放第 1 轮，让 plain3 和 msg2-edited 依次执行。
+	close(model.release1)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		s, _ := rt.GetSnapshot(ctx, convA.ID)
+		if s.Status == session.StatusIdle && len(s.Turns) == 3 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// 已撤回 msg1 的同名附件不可下载（404）；未撤回 msg2 的同名附件可下载且字节完整（CONTENT_TWO）。
+	rAtt1 := doJSON(http.MethodGet, "/api/v1/conversations/"+string(convA.ID)+"/attachments/"+file1ID, nil, "", true)
+	rAtt1.Body.Close()
+	if rAtt1.StatusCode != http.StatusNotFound {
+		t.Fatalf("withdrawn attachment status=%d, want 404", rAtt1.StatusCode)
+	}
+	rAtt2 := doJSON(http.MethodGet, "/api/v1/conversations/"+string(convA.ID)+"/attachments/"+file2ID, nil, "", true)
+	body2, _ := io.ReadAll(rAtt2.Body)
+	rAtt2.Body.Close()
+	if rAtt2.StatusCode != http.StatusOK || string(body2) != "CONTENT_TWO" {
+		t.Fatalf("remaining attachment status=%d body=%q, want 200 CONTENT_TWO", rAtt2.StatusCode, string(body2))
+	}
+
+	// 已出队消费的 msg2 撤回失败（409），其附件依然可下载（200）。
+	rLateDel := doJSON(http.MethodDelete, "/api/v1/conversations/"+string(convA.ID)+"/pending-inputs/"+in2.ID, nil, `"2"`, true)
+	rLateDel.Body.Close()
+	if rLateDel.StatusCode != http.StatusConflict {
+		t.Fatalf("late delete status=%d, want 409", rLateDel.StatusCode)
+	}
+	rAtt2Again := doJSON(http.MethodGet, "/api/v1/conversations/"+string(convA.ID)+"/attachments/"+file2ID, nil, "", true)
+	rAtt2Again.Body.Close()
+	if rAtt2Again.StatusCode != http.StatusOK {
+		t.Fatalf("attachment after failed late delete status=%d, want 200", rAtt2Again.StatusCode)
+	}
+}
