@@ -149,10 +149,10 @@ func (s *serverImpl) buildRouter() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/conversations/{id}", s.withAuth(s.handleDeleteConversation))
 	mux.HandleFunc("GET /api/v1/conversations/{id}/attachments/{file}", s.withAuth(s.handleAttachment))
 	mux.HandleFunc("POST /api/v1/conversations/{id}/messages", s.withAuth(s.handleSubmitMessage))
-	mux.HandleFunc("PATCH /api/v1/conversations/{id}/pending-inputs/{input}", s.withAuth(s.handleUpdatePendingInput))
-	mux.HandleFunc("DELETE /api/v1/conversations/{id}/pending-inputs/{input}", s.withAuth(s.handleDeletePendingInput))
-	mux.HandleFunc("POST /api/v1/conversations/{id}/pending-inputs/{input}/move-to-front", s.withAuth(s.handleMovePendingInputToFront))
-	mux.HandleFunc("POST /api/v1/conversations/{id}/pending-inputs/{input}/steer", s.withAuth(s.handleSteerPendingInput))
+	mux.HandleFunc("PATCH /api/v1/conversations/{id}/pending-inputs/{input}", s.withAuth(s.handlePendingInput))
+	mux.HandleFunc("DELETE /api/v1/conversations/{id}/pending-inputs/{input}", s.withAuth(s.handlePendingInput))
+	mux.HandleFunc("POST /api/v1/conversations/{id}/pending-inputs/{input}/move-to-front", s.withAuth(s.handlePendingInput))
+	mux.HandleFunc("POST /api/v1/conversations/{id}/pending-inputs/{input}/steer", s.withAuth(s.handlePendingInput))
 	mux.HandleFunc("POST /api/v1/conversations/{id}/interrupt", s.withAuth(s.handleInterrupt))
 	mux.HandleFunc("POST /api/v1/conversations/{id}/approvals/{approval_id}", s.withAuth(s.handleResolveApproval))
 	mux.HandleFunc("GET /api/v1/git/status", s.withAuth(s.handleGitStatus))
@@ -320,7 +320,7 @@ func parseIfMatchRevision(r *http.Request) (uint64, int, string) {
 	if raw == "" {
 		return 0, http.StatusPreconditionRequired, "缺少 If-Match 版本条件"
 	}
-	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+	if len(r.Header.Values("If-Match")) != 1 || len(raw) < 3 || raw[1] == '0' || raw[0] != '"' || raw[len(raw)-1] != '"' {
 		return 0, http.StatusPreconditionFailed, "无效的版本条件"
 	}
 	rev, err := strconv.ParseUint(raw[1:len(raw)-1], 10, 64)
@@ -345,74 +345,42 @@ func writePendingInputError(w http.ResponseWriter, err error) {
 	}
 }
 
-func (s *serverImpl) handleUpdatePendingInput(w http.ResponseWriter, r *http.Request) {
-	rev, code, msg := parseIfMatchRevision(r)
-	if code != 0 {
-		writeJSON(w, code, map[string]string{"error": msg})
-		return
-	}
-	var body struct {
-		Text string `json:"text"`
-	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&body); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
-		return
-	}
-	id := defs.ConversationID(r.PathValue("id"))
-	inputID := r.PathValue("input")
-	if err := s.opt.Runtime.UpdatePendingInput(r.Context(), id, inputID, rev, body.Text); err != nil {
-		writePendingInputError(w, err)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
-}
-
-func (s *serverImpl) handleDeletePendingInput(w http.ResponseWriter, r *http.Request) {
+func (s *serverImpl) handlePendingInput(w http.ResponseWriter, r *http.Request) {
 	rev, code, msg := parseIfMatchRevision(r)
 	if code != 0 {
 		writeJSON(w, code, map[string]string{"error": msg})
 		return
 	}
 	id := defs.ConversationID(r.PathValue("id"))
-	inputID := r.PathValue("input")
-	if err := s.opt.Runtime.DeletePendingInput(r.Context(), id, inputID, rev); err != nil {
-		writePendingInputError(w, err)
-		return
+	input := r.PathValue("input")
+	var err error
+	switch {
+	case r.Method == http.MethodDelete:
+		err = s.opt.Runtime.DeletePendingInput(r.Context(), id, input, rev)
+	case r.Method == http.MethodPatch:
+		var body struct {
+			Text *string `json:"text"`
+		}
+		data, readErr := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<20))
+		if readErr != nil || json.Unmarshal(data, &body) != nil || body.Text == nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "expected a JSON object with a text string"})
+			return
+		}
+		err = s.opt.Runtime.UpdatePendingInput(r.Context(), id, input, rev, *body.Text)
+	case strings.HasSuffix(r.Pattern, "/move-to-front"):
+		err = s.opt.Runtime.MovePendingInputToFront(r.Context(), id, input, rev)
+	default:
+		var body struct {
+			TurnID defs.TurnID `json:"turn_id"`
+		}
+		data, readErr := io.ReadAll(http.MaxBytesReader(w, r.Body, 4096))
+		if readErr != nil || len(bytes.TrimSpace(data)) != 0 && json.Unmarshal(data, &body) != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+			return
+		}
+		err = s.opt.Runtime.SteerPendingInput(r.Context(), id, input, rev, body.TurnID)
 	}
-	w.WriteHeader(http.StatusNoContent)
-}
-
-func (s *serverImpl) handleMovePendingInputToFront(w http.ResponseWriter, r *http.Request) {
-	rev, code, msg := parseIfMatchRevision(r)
-	if code != 0 {
-		writeJSON(w, code, map[string]string{"error": msg})
-		return
-	}
-	id := defs.ConversationID(r.PathValue("id"))
-	inputID := r.PathValue("input")
-	if err := s.opt.Runtime.MovePendingInputToFront(r.Context(), id, inputID, rev); err != nil {
-		writePendingInputError(w, err)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
-}
-
-func (s *serverImpl) handleSteerPendingInput(w http.ResponseWriter, r *http.Request) {
-	rev, code, msg := parseIfMatchRevision(r)
-	if code != 0 {
-		writeJSON(w, code, map[string]string{"error": msg})
-		return
-	}
-	var body struct {
-		TurnID defs.TurnID `json:"turn_id"`
-	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
-		return
-	}
-	id := defs.ConversationID(r.PathValue("id"))
-	inputID := r.PathValue("input")
-	if err := s.opt.Runtime.SteerPendingInput(r.Context(), id, inputID, rev, body.TurnID); err != nil {
+	if err != nil {
 		writePendingInputError(w, err)
 		return
 	}

@@ -85,7 +85,9 @@ func TestPendingInputsHTTPAPIAndAttachmentCleanup(t *testing.T) {
 	doJSON := func(method, path string, body any, ifMatch string, authed bool) *http.Response {
 		t.Helper()
 		var buf bytes.Buffer
-		if body != nil {
+		if raw, ok := body.(json.RawMessage); ok {
+			buf.Write(raw)
+		} else if body != nil {
 			if err := json.NewEncoder(&buf).Encode(body); err != nil {
 				t.Fatal(err)
 			}
@@ -206,6 +208,10 @@ func TestPendingInputsHTTPAPIAndAttachmentCleanup(t *testing.T) {
 		{"missing conv", http.MethodDelete, "/api/v1/conversations/conv_missing/pending-inputs/" + in3.ID, nil, `"1"`, true, http.StatusNotFound},
 		{"cross conv id", http.MethodDelete, "/api/v1/conversations/" + string(convB.ID) + "/pending-inputs/" + in3.ID, nil, `"1"`, true, http.StatusConflict},
 		{"empty pure text", http.MethodPatch, "/api/v1/conversations/" + string(convA.ID) + "/pending-inputs/" + in3.ID, map[string]string{"text": "  "}, `"1"`, true, http.StatusUnprocessableEntity},
+		{"padded revision", http.MethodPatch, "/api/v1/conversations/" + string(convA.ID) + "/pending-inputs/" + in2.ID, map[string]string{"text": "x"}, `"01"`, true, http.StatusPreconditionFailed},
+		{"trailing document", http.MethodPatch, "/api/v1/conversations/" + string(convA.ID) + "/pending-inputs/" + in2.ID, json.RawMessage(`{"text":"x"} {}`), `"1"`, true, http.StatusBadRequest},
+		{"missing text preserves attachment caption", http.MethodPatch, "/api/v1/conversations/" + string(convA.ID) + "/pending-inputs/" + in2.ID, map[string]string{}, `"1"`, true, http.StatusBadRequest},
+		{"null text preserves attachment caption", http.MethodPatch, "/api/v1/conversations/" + string(convA.ID) + "/pending-inputs/" + in2.ID, map[string]any{"text": nil}, `"1"`, true, http.StatusBadRequest},
 		{"attachment steer rejected", http.MethodPost, "/api/v1/conversations/" + string(convA.ID) + "/pending-inputs/" + in2.ID + "/steer", map[string]any{"turn_id": snap.ActiveTurnID}, `"1"`, true, http.StatusConflict},
 		{"external steer rejected", http.MethodPost, "/api/v1/conversations/" + string(extConv.ID) + "/pending-inputs/qin_none/steer", map[string]any{"turn_id": "t1"}, `"1"`, true, http.StatusConflict},
 	} {

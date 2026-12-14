@@ -13,10 +13,13 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/hblovo/aura/pkg/storage"
 )
+
+type logPage = storage.Page[storage.LogEntry, storage.Ordinal]
 
 type streamKey struct {
 	path     storage.StreamPath
@@ -24,9 +27,48 @@ type streamKey struct {
 }
 
 type streamState struct {
-	mu          sync.Mutex
+	inUse       chan struct{}
 	hasTail     bool
 	lastOrdinal storage.Ordinal
+	fileInfo    os.FileInfo
+	pageCursor  storage.Ordinal
+	pageOffset  int64
+}
+
+// 只有同一份日志的已校验前缀才能跳过。日志被截断或替换后重新读取。
+func (st *streamState) lockFile(ctx context.Context, f *os.File, mode int) error {
+	// 跨实例读写同一条流时，等待系统锁也要响应取消。
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := syscall.Flock(int(f.Fd()), mode|syscall.LOCK_NB)
+		if err == nil {
+			break
+		}
+		if err == syscall.EINTR {
+			continue
+		}
+		if err != syscall.EWOULDBLOCK {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if prev := st.fileInfo; prev == nil || prev.Size() != info.Size() || !prev.ModTime().Equal(info.ModTime()) || !os.SameFile(prev, info) {
+		st.hasTail = false
+		st.pageCursor, st.pageOffset = 0, 0
+	}
+	st.fileInfo = info
+	return nil
 }
 
 // fileLogStorageImpl 按 <root>/<path>/<streamID>.jsonl 保存只追加日志流。
@@ -59,7 +101,7 @@ func NewFileLogStorage(opt FileLogStorageOpt) (storage.LogStorage, error) {
 	}, nil
 }
 
-func (s *fileLogStorageImpl) Append(ctx context.Context, path storage.StreamPath, streamID storage.StreamID, payloads ...json.RawMessage) ([]storage.LogEntryInfo, error) {
+func (s *fileLogStorageImpl) Append(ctx context.Context, path storage.StreamPath, streamID storage.StreamID, payloads ...json.RawMessage) (infos []storage.LogEntryInfo, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -83,23 +125,41 @@ func (s *fileLogStorageImpl) Append(ctx context.Context, path storage.StreamPath
 	s.dirMu.RLock()
 	defer s.dirMu.RUnlock()
 
-	st := s.getStreamState(path, streamID)
-	st.mu.Lock()
-	defer st.mu.Unlock()
+	st, err := s.acquireStream(ctx, path, streamID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { <-st.inUse }()
 
 	streamFile := s.streamFilePath(path, streamID)
+	if err := os.MkdirAll(filepath.Dir(streamFile), 0o755); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(streamFile, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if closeErr := f.Close(); closeErr != nil {
+			st.fileInfo = nil
+			infos, err = nil, errors.Join(err, closeErr)
+		}
+	}()
+	if err := st.lockFile(ctx, f, syscall.LOCK_EX); err != nil {
+		return nil, err
+	}
 	if !st.hasTail {
-		last, err := readLastOrdinal(streamFile)
-		if err != nil {
+		if _, err := st.readPage(ctx, f, ^storage.Ordinal(0), 0); err != nil {
 			return nil, err
 		}
-		st.lastOrdinal = last
-		st.hasTail = true
+	}
+	if ^storage.Ordinal(0)-st.lastOrdinal < storage.Ordinal(len(payloads)) {
+		return nil, errors.New("log ordinal overflow")
 	}
 
 	now := time.Now().UnixMilli()
 	nextOrdinal := st.lastOrdinal
-	infos := make([]storage.LogEntryInfo, 0, len(payloads))
+	infos = make([]storage.LogEntryInfo, 0, len(payloads))
 	var batch bytes.Buffer
 	for _, payload := range payloads {
 		nextOrdinal++
@@ -120,84 +180,104 @@ func (s *fileLogStorageImpl) Append(ctx context.Context, path storage.StreamPath
 		})
 	}
 
-	if err := os.MkdirAll(filepath.Dir(streamFile), 0o755); err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(streamFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		return nil, err
-	}
-
+	st.hasTail = false
 	if _, err := f.Write(batch.Bytes()); err != nil {
-		_ = f.Close()
-		st.hasTail = false
-		return nil, err
+		return nil, errors.Join(err, f.Truncate(st.fileInfo.Size()))
 	}
 	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		st.hasTail = false
-		return nil, err
+		return nil, errors.Join(err, f.Truncate(st.fileInfo.Size()))
 	}
-	if err := f.Close(); err != nil {
-		st.hasTail = false
-		return nil, err
-	}
-
+	// 写入已经刷盘。无法取得缓存依据时，留给下次访问重新校验。
+	st.fileInfo, _ = f.Stat()
 	st.lastOrdinal = nextOrdinal
+	st.hasTail = st.fileInfo != nil
 	return infos, nil
 }
 
-func (s *fileLogStorageImpl) List(ctx context.Context, request storage.ListLogEntriesRequest) (storage.Page[storage.LogEntry, storage.Ordinal], error) {
+func (s *fileLogStorageImpl) List(ctx context.Context, request storage.ListLogEntriesRequest) (logPage, error) {
 	if err := ctx.Err(); err != nil {
-		return storage.Page[storage.LogEntry, storage.Ordinal]{}, err
+		return logPage{}, err
 	}
 	if err := validateSegment(string(request.Path)); err != nil {
-		return storage.Page[storage.LogEntry, storage.Ordinal]{}, fmt.Errorf("invalid stream path: %w", err)
+		return logPage{}, fmt.Errorf("invalid stream path: %w", err)
 	}
 	if err := validateSegment(string(request.StreamID)); err != nil {
-		return storage.Page[storage.LogEntry, storage.Ordinal]{}, fmt.Errorf("invalid stream id: %w", err)
+		return logPage{}, fmt.Errorf("invalid stream id: %w", err)
 	}
 
 	s.dirMu.RLock()
 	defer s.dirMu.RUnlock()
 
-	st := s.getStreamState(request.Path, request.StreamID)
-	st.mu.Lock()
-	defer st.mu.Unlock()
+	st, err := s.acquireStream(ctx, request.Path, request.StreamID)
+	if err != nil {
+		return logPage{}, err
+	}
+	defer func() { <-st.inUse }()
 
 	f, err := os.Open(s.streamFilePath(request.Path, request.StreamID))
 	if errors.Is(err, os.ErrNotExist) {
-		return storage.Page[storage.LogEntry, storage.Ordinal]{}, nil
+		return logPage{}, nil
 	}
 	if err != nil {
-		return storage.Page[storage.LogEntry, storage.Ordinal]{}, err
+		return logPage{}, err
 	}
 	defer f.Close()
 
-	var items []storage.LogEntry
-	var next storage.Ordinal
-	var prevOrdinal storage.Ordinal
+	if err := st.lockFile(ctx, f, syscall.LOCK_SH); err != nil {
+		return logPage{}, err
+	}
+	return st.readPage(ctx, f, request.Cursor, request.Limit)
+}
 
-	reader := bufio.NewReader(f)
+// readPage 只记住一个分页位置。跳页或倒序读取时，仍从不晚于目标的已校验位置开始。
+func (st *streamState) readPage(ctx context.Context, f *os.File, cursor storage.Ordinal, limit int) (logPage, error) {
+	var page logPage
+	var previous storage.Ordinal
+	if st.pageCursor > 0 && cursor >= st.pageCursor {
+		if _, err := f.Seek(st.pageOffset, io.SeekStart); err != nil {
+			return page, err
+		}
+		previous = st.pageCursor
+	}
+	// 历史恢复常含长消息，扩大读缓冲可避免逐行拼接多段临时切片。
+	bufferSize := 4 << 10
+	if limit <= 0 || limit >= 64 {
+		bufferSize = 32 << 10
+	}
+	reader := bufio.NewReaderSize(f, int(min(int64(bufferSize), st.fileInfo.Size())))
 	for {
-		entry, err := readLogEntry(reader, prevOrdinal)
+		if err := ctx.Err(); err != nil {
+			return logPage{}, err
+		}
+		entry, err := readLogEntry(reader, previous)
 		if err == io.EOF {
-			break
+			st.lastOrdinal, st.hasTail = previous, true
+			return page, nil
 		}
 		if err != nil {
-			return storage.Page[storage.LogEntry, storage.Ordinal]{}, err
+			return logPage{}, err
 		}
-		prevOrdinal = entry.Ordinal
-		if entry.Ordinal <= request.Cursor {
+		if limit > 0 && len(page.Items) == limit {
+			page.Next = previous
+			return page, nil
+		}
+		previous = entry.Ordinal
+		if previous <= cursor {
 			continue
 		}
-		if request.Limit > 0 && len(items) == request.Limit {
-			next = items[len(items)-1].Ordinal
-			break
+		page.Items = append(page.Items, entry)
+		if len(page.Items) == limit {
+			// 在预读下一条前记下实际位置，扣除 bufio 已缓存但未消费的字节。
+			pos, err := f.Seek(0, io.SeekCurrent)
+			if err != nil {
+				return logPage{}, err
+			}
+			st.pageCursor, st.pageOffset = previous, pos-int64(reader.Buffered())
 		}
-		items = append(items, entry)
 	}
-	return storage.Page[storage.LogEntry, storage.Ordinal]{Items: items, Next: next}, nil
 }
 
 func (s *fileLogStorageImpl) ListPaths(ctx context.Context) ([]storage.StreamPath, error) {
@@ -246,49 +326,37 @@ func (s *fileLogStorageImpl) DeletePath(ctx context.Context, path storage.Stream
 	return os.RemoveAll(filepath.Join(s.opt.RootDir, string(path)))
 }
 
-func (s *fileLogStorageImpl) getStreamState(path storage.StreamPath, streamID storage.StreamID) *streamState {
+// 同一流的前一个请求可能还在等其他进程释放文件锁，后续请求可独立取消。
+func (s *fileLogStorageImpl) acquireStream(ctx context.Context, path storage.StreamPath, streamID storage.StreamID) (*streamState, error) {
 	key := streamKey{path: path, streamID: streamID}
 	s.mapMu.Lock()
-	defer s.mapMu.Unlock()
-	if st, ok := s.streams[key]; ok {
-		return st
+	st := s.streams[key]
+	if st == nil {
+		st = &streamState{inUse: make(chan struct{}, 1)}
+		s.streams[key] = st
 	}
-	st := &streamState{}
-	s.streams[key] = st
-	return st
+	s.mapMu.Unlock()
+	select {
+	case st.inUse <- struct{}{}:
+		return st, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func (s *fileLogStorageImpl) streamFilePath(path storage.StreamPath, streamID storage.StreamID) string {
 	return filepath.Join(s.opt.RootDir, string(path), string(streamID)+".jsonl")
 }
 
-func readLastOrdinal(filePath string) (storage.Ordinal, error) {
-	f, err := os.Open(filePath)
-	if errors.Is(err, os.ErrNotExist) {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, err
-	}
-	defer f.Close()
-
-	var last storage.Ordinal
-	reader := bufio.NewReader(f)
-	for {
-		entry, err := readLogEntry(reader, last)
-		if err == io.EOF {
-			return last, nil
-		}
-		if err != nil {
-			return 0, err
-		}
-		last = entry.Ordinal
-	}
-}
-
 func readLogEntry(reader *bufio.Reader, previous storage.Ordinal) (storage.LogEntry, error) {
 	for {
-		line, err := reader.ReadBytes('\n')
+		line, err := reader.ReadSlice('\n')
+		if err == bufio.ErrBufferFull {
+			first := bytes.Clone(line)
+			var rest []byte
+			rest, err = reader.ReadBytes('\n')
+			line = append(first, rest...)
+		}
 		if err == io.EOF && len(line) > 0 {
 			return storage.LogEntry{}, errors.New("corrupt log entry: unterminated final line")
 		}
@@ -301,6 +369,9 @@ func readLogEntry(reader *bufio.Reader, previous storage.Ordinal) (storage.LogEn
 		var entry storage.LogEntry
 		if err := json.Unmarshal(line, &entry); err != nil {
 			return storage.LogEntry{}, fmt.Errorf("corrupt log entry: %w", err)
+		}
+		if len(entry.Payload) == 0 {
+			return storage.LogEntry{}, errors.New("corrupt log entry: missing payload")
 		}
 		if entry.Ordinal <= previous {
 			return storage.LogEntry{}, fmt.Errorf("corrupt log entry: non-monotonic ordinal %d after %d", entry.Ordinal, previous)

@@ -13,7 +13,8 @@
   const parkedDrafts = new Map();
   const busyIDs = new Set();
   const expandedTexts = new Set();
-  let lastRenderSig = "";
+  let lastView;
+  let conversationGeneration = 0;
   let pendingFocus = null; // { type, id, prevOrder }
   let pendingDeleteFocus = null; // { convId, prevOrder, deletedId }
 
@@ -32,20 +33,7 @@
     return node;
   }
 
-  function getCtx() {
-    if (typeof window.auraGetSessionContext === "function") {
-      return window.auraGetSessionContext();
-    }
-    return {
-      convId: "",
-      harness: "builtin",
-      status: "idle",
-      activeTurnId: "",
-      activeTurnCompacting: false,
-      queueSynced: false,
-      pendingInputs: [],
-    };
-  }
+  const getCtx = window.auraGetSessionContext;
 
   function canSteerItem(ctx, item) {
     return Boolean(
@@ -63,49 +51,10 @@
     return text.length > 140 || text.split("\n").length > 3;
   }
 
-  function computeSignature(ctx) {
-    const list = ctx.pendingInputs || [];
-    const presentIDs = new Set(list.map((x) => x.id));
-    if (editing) presentIDs.add(editing.id);
-    const activeBusy = Array.from(busyIDs).filter((id) => presentIDs.has(id)).sort();
-    return JSON.stringify({
-      c: ctx.convId,
-      s: ctx.status,
-      t: ctx.activeTurnId,
-      cp: ctx.activeTurnCompacting,
-      h: ctx.harness,
-      sy: ctx.queueSynced,
-      rp: resyncPending.length,
-      drafts: Array.from(parkedDrafts.keys()),
-      ex: expanded,
-      pi: list,
-      ed: editing ? {
-        tk: editing.token,
-        id: editing.id,
-        rev: editing.baseRevision,
-        ct: editing.conflict?.type || "",
-        cl: editing.conflict?.latestRevision || 0,
-        cm: editing.conflict?.message || "",
-      } : null,
-      cd: confirmDeleteState,
-      re: rowError,
-      pn: panelNotice,
-      bs: activeBusy,
-      et: Array.from(expandedTexts).sort(),
-    });
-  }
-
-  function triggerResyncOnUnknownOutcome(convId, meta) {
-    resyncPending.push(meta);
-    panelNotice = "";
-    if (typeof window.auraResyncSession === "function") {
-      window.auraResyncSession(convId);
-    }
-  }
-
   function reconcileWithServer(ctx) {
     if (ctx.convId !== lastConvId) {
       lastConvId = ctx.convId;
+      conversationGeneration++;
       expanded = false;
       editing = null;
       confirmDeleteState = null;
@@ -121,8 +70,12 @@
     }
     if (!ctx.queueSynced) return;
 
-    const list = ctx.pendingInputs || [];
-    const byId = new Map(list.map((item) => [item.id, item]));
+    const list = ctx.pendingInputs;
+    const byId = new Map();
+    for (const item of list) byId.set(item.id, item);
+    for (const id of expandedTexts) {
+      if (!byId.has(id)) expandedTexts.delete(id);
+    }
 
     // 处理网络结果未知后的重同步核对结论。
     const notices = [];
@@ -138,6 +91,7 @@
         }
       } else if (pending.action === "delete") {
         if (confirmDeleteState?.id === pending.id) confirmDeleteState = null;
+        if (latest && pendingDeleteFocus?.deletedId === pending.id) pendingDeleteFocus = null;
         if (!latest) {
           notices.push("已重新核对最新快照：该消息已撤回或离开队列。");
         } else {
@@ -182,29 +136,13 @@
     if (editing) {
       const latest = byId.get(editing.id);
       if (!latest) {
-        if (editing.conflict?.type !== "departed") {
-          editing.conflict = {
-            type: "departed",
-            latestRevision: 0,
-            latestText: "",
-            message: "该消息已离开待处理队列，本地修改已保留供复制。",
-          };
-          expanded = true;
-        }
-      } else if (latest.revision !== editing.baseRevision) {
-        editing.serverText = latest.text;
-        editing.kind = latest.kind;
-        editing.hasAttachments = Boolean(latest.attachments && latest.attachments.length > 0);
-        editing.conflict = {
-          type: "updated",
-          latestRevision: latest.revision,
-          latestText: latest.text,
-          message: "另一端已更新这条消息，请选择载入新版或基于新版重新保存。",
-        };
+        if (editing.conflict?.type !== "departed") expanded = true;
+        editing.conflict = { type: "departed" };
       } else {
         editing.serverText = latest.text;
-        editing.kind = latest.kind;
-        editing.hasAttachments = Boolean(latest.attachments && latest.attachments.length > 0);
+        if (latest.revision !== editing.baseRevision) {
+          editing.conflict = { type: "updated", latestRevision: latest.revision, latestText: latest.text };
+        }
       }
     }
 
@@ -223,10 +161,6 @@
       opts.body = JSON.stringify(bodyObj);
     }
     const res = await fetch(`/api/v1/conversations/${encodeURIComponent(convId)}/pending-inputs/${path}`, opts);
-    if (res.status === 401) {
-      authOverlay.style.display = "flex";
-      return { status: 401, error: "unauthorized" };
-    }
     if (res.status === 204) {
       return { status: 204, error: "" };
     }
@@ -252,13 +186,12 @@
       serverText: item.text || "",
       draftText: item.text || "",
       hasAttachments: Boolean(item.attachments && item.attachments.length > 0),
-      kind: item.kind,
       conflict: null,
     };
     parkedDrafts.delete(item.id);
     expanded = true;
     pendingFocus = { type: "edit-input", id: item.id };
-    render(true);
+    render();
   }
 
   function finishSavedEdit(id, token) {
@@ -275,8 +208,8 @@
     editing = null;
     rowError = null;
     const ctx = getCtx();
-    if (departed || !(ctx.pendingInputs || []).some((x) => x.id === id)) {
-      if ((ctx.pendingInputs || []).length === 0) {
+    if (departed || !ctx.pendingInputs.some((x) => x.id === id)) {
+      if (ctx.pendingInputs.length === 0) {
         expanded = false;
         pendingFocus = { type: "composer" };
       } else {
@@ -285,165 +218,73 @@
     } else {
       pendingFocus = { type: "row-edit", id };
     }
-    render(true);
+    render();
   }
 
-  async function saveEdit(overrideRevision) {
-    if (!editing) return;
-    const ctx = getCtx();
-    if (!ctx.convId || !ctx.queueSynced || busyIDs.has(editing.id)) return;
-    const trimmed = editing.draftText.trim();
-    if (!trimmed && !editing.hasAttachments) {
+  function saveEdit(revision = editing.baseRevision) {
+    const text = editing.draftText;
+    if (!text.trim() && !editing.hasAttachments) {
       rowError = { id: editing.id, message: "消息内容不能为空" };
-      render(true);
+      render();
       return;
     }
+    return changeInput("edit", editing.id, revision, { text });
+  }
 
-    const editToken = editing.token;
-    const targetId = editing.id;
-    const convId = ctx.convId;
-    const rev = overrideRevision || editing.baseRevision;
-    const submittedText = editing.draftText;
-    const expectedText = trimmed || (editing.hasAttachments ? "请查看附件" : "");
-    busyIDs.add(targetId);
+  async function changeInput(action, id, revision, body) {
+    const { convId, queueSynced, pendingInputs } = getCtx();
+    if (!convId || !queueSynced || busyIDs.has(id)) return;
+    const generation = conversationGeneration;
+    const pending = { action, id, baseRevision: revision };
+    let method = "POST";
+    let path = encodeURIComponent(id);
+    switch (action) {
+      case "edit":
+        method = "PATCH";
+        pending.editToken = editing.token;
+        pending.expectedText = body.text.trim() || "请查看附件";
+        break;
+      case "delete":
+        method = "DELETE";
+        pendingDeleteFocus = { convId, deletedId: id, prevOrder: pendingInputs.map(item => item.id) };
+        break;
+      case "move":
+        path += "/move-to-front";
+        break;
+      case "steer":
+        path += "/steer";
+        break;
+    }
+    busyIDs.add(id);
     rowError = null;
     panelNotice = "";
-    render(true);
+    render();
 
     try {
-      const result = await mutatePending(convId, encodeURIComponent(targetId), "PATCH", rev, { text: submittedText });
-      if (getCtx().convId !== convId) return;
-      const stillSameEdit = Boolean(editing && editing.token === editToken && editing.id === targetId);
+      const result = await mutatePending(convId, path, method, revision, body);
+      // 切走再切回同一会话时，旧请求也不能解除新请求的锁。
+      if (generation !== conversationGeneration) return;
+      if (action === "delete" && confirmDeleteState?.id === id) confirmDeleteState = null;
       if (result.status === 204) {
-        // 仅当本次编辑仍处于活动状态时才关闭编辑区与恢复焦点，避免延迟响应误关其他条目的编辑框。
-        finishSavedEdit(targetId, editToken);
+        if (action === "edit") finishSavedEdit(id, pending.editToken);
         return;
       }
-      if (!stillSameEdit) {
-        rowError = { id: targetId, message: result.error || "保存失败" };
-        return;
-      }
-      if (result.status === 412) {
-        const latest = (getCtx().pendingInputs || []).find((x) => x.id === targetId);
-        editing.conflict = latest
-          ? {
-              type: "updated",
-              latestRevision: latest.revision,
-              latestText: latest.text,
-              message: "另一端已更新这条消息，请选择载入新版或基于新版重新保存。",
-            }
-          : {
-              type: "updated",
-              latestRevision: rev,
-              latestText: editing.serverText,
-              message: result.error || "该消息版本已变更，请等待队列同步后重试。",
-            };
-        return;
-      }
-      if (result.status === 409) {
-        editing.conflict = {
-          type: "departed",
-          latestRevision: 0,
-          latestText: "",
-          message: result.error || "该消息已离开待处理队列，本地修改已保留供复制。",
-        };
-        return;
-      }
-      rowError = { id: targetId, message: result.error || "保存失败" };
-    } catch {
-      if (getCtx().convId !== convId) return;
-      triggerResyncOnUnknownOutcome(convId, {
-        id: targetId, action: "edit", editToken, baseRevision: rev, expectedText,
-      });
-    } finally {
-      busyIDs.delete(targetId);
-      render(false);
-    }
-  }
-
-  async function confirmDelete(item, expectedRevision) {
-    const ctx = getCtx();
-    if (!ctx.convId || !ctx.queueSynced || busyIDs.has(item.id)) return;
-    const convId = ctx.convId;
-    const prevOrder = (ctx.pendingInputs || []).map((x) => x.id);
-    pendingDeleteFocus = { convId, prevOrder, deletedId: item.id };
-    busyIDs.add(item.id);
-    rowError = null;
-    panelNotice = "";
-    render(true);
-
-    try {
-      const result = await mutatePending(convId, encodeURIComponent(item.id), "DELETE", expectedRevision);
-      if (getCtx().convId !== convId) return;
-      if (result.status === 204) {
-        if (confirmDeleteState?.id === item.id) confirmDeleteState = null;
-        if (editing?.id === item.id) editing = null;
-        if (pendingDeleteFocus?.deletedId === item.id && !(getCtx().pendingInputs || []).some((x) => x.id === item.id)) {
-          pendingFocus = { type: "adjacent", prevOrder, deletedId: item.id };
-          pendingDeleteFocus = null;
-        }
-        return;
-      }
-      if (pendingDeleteFocus?.deletedId === item.id) pendingDeleteFocus = null;
-      if (confirmDeleteState?.id === item.id) confirmDeleteState = null;
-      rowError = { id: item.id, message: result.error || "撤回失败" };
-    } catch {
-      if (pendingDeleteFocus?.deletedId === item.id) pendingDeleteFocus = null;
-      if (getCtx().convId !== convId) return;
-      rowError = { id: item.id, message: "网络异常，正在重新核对服务端最新队列状态…" };
-      triggerResyncOnUnknownOutcome(convId, { id: item.id, action: "delete", baseRevision: expectedRevision });
-    } finally {
-      busyIDs.delete(item.id);
-      render(false);
-    }
-  }
-
-  async function moveToFront(item) {
-    const ctx = getCtx();
-    if (!ctx.convId || !ctx.queueSynced || busyIDs.has(item.id)) return;
-    const convId = ctx.convId;
-    busyIDs.add(item.id);
-    rowError = null;
-    panelNotice = "";
-    render(true);
-    try {
-      const result = await mutatePending(convId, encodeURIComponent(item.id) + "/move-to-front", "POST", item.revision);
-      if (getCtx().convId !== convId) return;
-      if (result.status !== 204) {
-        rowError = { id: item.id, message: result.error || "置顶失败" };
+      if (result.status === 401) authOverlay.style.display = "flex";
+      if (pendingDeleteFocus?.deletedId === id) pendingDeleteFocus = null;
+      rowError = { id, message: result.error };
+      // HTTP 可能比队列事件先到。重新读取服务端版本后再允许用户确认冲突。
+      if (result.status === 412 || (action === "edit" && result.status === 409)) {
+        window.auraResyncSession(convId);
       }
     } catch {
-      if (getCtx().convId !== convId) return;
-      rowError = { id: item.id, message: "网络异常，正在重新核对服务端最新队列状态…" };
-      triggerResyncOnUnknownOutcome(convId, { id: item.id, action: "move" });
+      if (generation !== conversationGeneration) return;
+      resyncPending.push(pending);
+      window.auraResyncSession(convId);
     } finally {
-      busyIDs.delete(item.id);
-      render(false);
-    }
-  }
-
-  async function steerItem(item) {
-    const ctx = getCtx();
-    if (!ctx.convId || !ctx.queueSynced || busyIDs.has(item.id)) return;
-    const convId = ctx.convId;
-    const turnID = ctx.activeTurnId || "";
-    busyIDs.add(item.id);
-    rowError = null;
-    panelNotice = "";
-    render(true);
-    try {
-      const result = await mutatePending(convId, encodeURIComponent(item.id) + "/steer", "POST", item.revision, { turn_id: turnID });
-      if (getCtx().convId !== convId) return;
-      if (result.status !== 204) {
-        rowError = { id: item.id, message: result.error || "加入本轮失败" };
+      if (generation === conversationGeneration) {
+        busyIDs.delete(id);
+        render();
       }
-    } catch {
-      if (getCtx().convId !== convId) return;
-      rowError = { id: item.id, message: "网络异常，正在重新核对服务端最新队列状态…" };
-      triggerResyncOnUnknownOutcome(convId, { id: item.id, action: "steer" });
-    } finally {
-      busyIDs.delete(item.id);
-      render(false);
     }
   }
 
@@ -472,7 +313,7 @@
       parkedDrafts.delete(draft.id);
       pendingFocus = { type: editing ? "edit-input" : "toggle", id: editing?.id };
       if (!editing && !parkedDrafts.size && !getCtx().pendingInputs.length) pendingFocus = { type: "composer" };
-      render(true);
+      render();
     });
     bar.append(copyBtn, closeBtn);
     conflict.append(bar);
@@ -499,6 +340,8 @@
       textarea.oninput = () => {
         if (editing && editing.id === item.id) {
           editing.draftText = textarea.value;
+          const localPreview = card.querySelector(".pq-conflict-box:last-child pre");
+          if (localPreview) localPreview.textContent = textarea.value;
           if (rowError?.id === item.id) {
             rowError = null;
             const errEl = card.querySelector(".pq-error");
@@ -532,7 +375,7 @@
 
       if (editing.conflict?.type === "updated") {
         const conflict = el("div", "", "pq-conflict");
-        conflict.append(el("p", editing.conflict.message, "pq-conflict-title"));
+        conflict.append(el("p", "这条消息已更新，请选择载入新版或基于新版重新保存。", "pq-conflict-title"));
         const compare = el("div", "", "pq-conflict-compare");
         const latestBox = el("div", "", "pq-conflict-box");
         latestBox.append(el("small", "最新正文"), el("pre", editing.conflict.latestText));
@@ -548,7 +391,7 @@
           editing.draftText = editing.conflict.latestText;
           editing.conflict = null;
           pendingFocus = { type: "edit-input", id: item.id };
-          render(true);
+          render();
         });
         loadLatest.disabled = disabled;
         const saveOnLatest = btn("基于新版重新保存", "基于新版重新保存", "is-primary", () => {
@@ -589,7 +432,7 @@
       toggleText.onclick = () => {
         if (expandedTexts.has(item.id)) expandedTexts.delete(item.id);
         else expandedTexts.add(item.id);
-        render(true);
+        render();
       };
       copy.append(toggleText);
     }
@@ -605,13 +448,13 @@
     if (!isConfirming) {
       const actions = el("div", "", "pq-actions");
       if (item.kind === "next_turn" && groupIdx > 0) {
-        const frontBtn = btn("移到队首", "将此消息移到队首", "", () => moveToFront(item));
+        const frontBtn = btn("移到队首", "将此消息移到队首", "", () => changeInput("move", item.id, item.revision));
         frontBtn.dataset.pqAction = "move-to-front";
         frontBtn.disabled = disabled;
         actions.append(frontBtn);
       }
       if (canSteerItem(ctx, item)) {
-        const steerBtn = btn("加入本轮", "将此消息加入当前轮", "is-accent", () => steerItem(item));
+        const steerBtn = btn("加入本轮", "将此消息加入当前轮", "is-accent", () => changeInput("steer", item.id, item.revision, { turn_id: ctx.activeTurnId }));
         steerBtn.dataset.pqAction = "steer";
         steerBtn.disabled = disabled;
         actions.append(steerBtn);
@@ -625,7 +468,7 @@
         panelNotice = "";
         confirmDeleteState = { id: item.id, revision: item.revision };
         pendingFocus = { type: "confirm-delete", id: item.id };
-        render(true);
+        render();
       });
       delBtn.dataset.pqAction = "delete";
       delBtn.disabled = disabled;
@@ -641,13 +484,13 @@
         ? "确认撤回这条消息及本次上传的附件？"
         : "确认撤回这条待处理消息？";
       bar.append(el("span", note, "pq-confirm-note"));
-      const confirmBtn = btn(busy ? "撤回中…" : "确认撤回", "确认撤回此待处理消息", "is-danger", () => confirmDelete(item, capturedRevision));
+      const confirmBtn = btn(busy ? "撤回中…" : "确认撤回", "确认撤回此待处理消息", "is-danger", () => changeInput("delete", item.id, capturedRevision));
       confirmBtn.dataset.pqAction = "confirm-delete";
       confirmBtn.disabled = disabled;
       const cancelBtn = btn("取消", "取消撤回", "", () => {
         confirmDeleteState = null;
         pendingFocus = { type: "row-delete", id: item.id };
-        render(true);
+        render();
       });
       cancelBtn.dataset.pqAction = "cancel-delete";
       cancelBtn.disabled = busy;
@@ -688,6 +531,7 @@
         ta.focus({ preventScroll: true });
         try {
           ta.setSelectionRange(saved.start, saved.end);
+          ta.scrollIntoView({ block: "nearest" });
         } catch {}
       }
       return;
@@ -733,7 +577,7 @@
       return;
     }
     if (req.type === "adjacent") {
-      const curList = ctx.pendingInputs || [];
+      const curList = ctx.pendingInputs;
       if (curList.length === 0) {
         $("promptInput")?.focus();
         return;
@@ -745,17 +589,17 @@
     }
   }
 
-  function render(force = false) {
+  function render(force = true) {
     const ctx = getCtx();
+    // 运行时按快照或 queue_updated 替换整份列表，其他事件无需序列化或重建消息。
+    if (!force && lastView && ctx.pendingInputs === lastView.pendingInputs &&
+        ctx.convId === lastView.convId && ctx.status === lastView.status &&
+        ctx.activeTurnId === lastView.activeTurnId && ctx.activeTurnCompacting === lastView.activeTurnCompacting &&
+        ctx.harness === lastView.harness && ctx.queueSynced === lastView.queueSynced) return;
+    lastView = ctx;
     reconcileWithServer(ctx);
-    const sig = computeSignature(ctx);
-    if (!force && sig === lastRenderSig) {
-      if (pendingFocus) applyPendingFocus(ctx);
-      return;
-    }
-    lastRenderSig = sig;
 
-    const list = ctx.pendingInputs || [];
+    const list = ctx.pendingInputs;
     const showPanel = list.length > 0 || Boolean(editing) || parkedDrafts.size > 0;
     if (!showPanel && panelNotice) {
       root.hidden = false;
@@ -764,7 +608,7 @@
       notice.append(btn("关闭", "关闭队列提示", "", () => {
         panelNotice = "";
         pendingFocus = { type: "composer" };
-        render(true);
+        render();
       }));
       root.replaceChildren(notice);
       applyPendingFocus(ctx);
@@ -778,6 +622,7 @@
     }
 
     const savedFocus = captureActiveFocus();
+    const scrollTop = $("pendingQueueBody")?.scrollTop || 0;
 
     const steers = list.filter((x) => x.kind === "current_turn");
     const queued = list.filter((x) => x.kind !== "current_turn");
@@ -792,12 +637,13 @@
     toggle.append(el("span", countLabel, "pq-count"));
     const parts = [];
     if (steers.length) parts.push(`补充本轮 ${steers.length}`);
-    if (queued.length) parts.push(`接下来 ${queued.length}`);
+    const paused = ctx.queuePaused && ctx.queueSynced;
+    if (queued.length) parts.push(paused ? "队列暂停" : `接下来 ${queued.length}`);
     if (parts.length) toggle.append(el("span", parts.join(" · "), "pq-summary"));
     toggle.append(el("span", "▸", "pq-chevron"));
     toggle.onclick = () => {
       expanded = !expanded;
-      render(true);
+      render();
     };
 
     const body = el("div", "", "pq-body");
@@ -813,6 +659,9 @@
       body.append(el("div", panelNotice, "pq-sync-note"));
     }
 
+    if (paused) {
+      body.append(el("div", "队首消息未能启动，已保留在队列中。检查日志存储后，下次发送会先重试队首。", "pq-sync-note"));
+    }
     if (editing && editing.conflict?.type === "departed") {
       body.append(renderDepartedEditor(editing));
     }
@@ -821,14 +670,14 @@
       if (!presentIDs.has(draft.id)) body.append(renderDepartedEditor(draft));
     }
 
-    if (steers.length > 0) {
+    if (expanded && steers.length > 0) {
       const group = el("div", "", "pq-group");
       group.append(el("div", "补充本轮", "pq-group-title"));
       steers.forEach((item, idx) => group.append(renderItemRow(item, ctx, idx)));
       body.append(group);
     }
 
-    if (queued.length > 0) {
+    if (expanded && queued.length > 0) {
       const group = el("div", "", "pq-group");
       group.append(el("div", "接下来执行", "pq-group-title"));
       queued.forEach((item, idx) => group.append(renderItemRow(item, ctx, idx)));
@@ -836,6 +685,7 @@
     }
 
     root.replaceChildren(toggle, body);
+    if (expanded) body.scrollTop = scrollTop;
 
     if (pendingFocus) {
       applyPendingFocus(ctx);
@@ -852,7 +702,7 @@
       const id = confirmDeleteState.id;
       confirmDeleteState = null;
       pendingFocus = { type: "row-delete", id };
-      render(true);
+      render();
       return;
     }
     if (editing) {
@@ -866,7 +716,7 @@
       e.stopPropagation();
       expanded = false;
       pendingFocus = { type: "toggle" };
-      render(true);
+      render();
     }
   });
 
@@ -879,5 +729,5 @@
   }
 
   window.addEventListener("aura:session-state", () => render(false));
-  render(true);
+  render();
 })();

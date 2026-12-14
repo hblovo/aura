@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -835,7 +835,73 @@ test('队列草稿恢复、冲突确认和快照反馈', async t => {
         assert.equal(await page.getByText(/正在重新核对/).count(), 0);
       });
     }
+
+    await t.test('长队列同步后继续在可见的原位置编辑', async sub => {
+      const page = await openPanel(sub);
+      for (let n = 1; n <= 12; n++) {
+        const response = await fetch(messages, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: '排队任务 ' + n, mode: 'normal' }),
+        });
+        assert.equal(response.status, 202);
+      }
+      await button(row(page, '排队任务 12'), '编辑此待处理消息').click();
+      await editor(page).fill('保留输入位置');
+      await editor(page).press('ArrowLeft');
+      await fetch(messages, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: '另一端刚加入', mode: 'normal' }),
+      });
+      await row(page, '另一端刚加入').waitFor({state: 'attached'});
+      assert.equal(await editor(page).evaluate(field => {
+        const box = field.getBoundingClientRect();
+        const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+        return document.activeElement === field && hit === field;
+      }), true);
+      await page.keyboard.insertText('新');
+      assert.equal(await editor(page).inputValue(), '保留输入位新置');
+    });
   } finally {
     model.releaseAll();
   }
+});
+
+test('轮次日志写入失败后队首仍可编辑，存储恢复后按序继续', { timeout: 30000 }, async t => {
+  const model = await startControlledOpenAI(t);
+  const { url, dir, browser } = await launchQueueHost(t, model.url);
+  const base = url + '/api/v1/conversations';
+  const post = (path, data) => fetch(path, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data),
+  });
+  const conv = await (await post(base, { title: '恢复队列' })).json();
+  const log = path.join(dir, '.aura', 'conversations', conv.id, conv.root_session_id + '_turns.jsonl');
+  const messages = base + '/' + conv.id + '/messages';
+  const entered = model.hold(1);
+  assert.equal((await post(messages, { text: '正在执行' })).status, 202);
+  await entered;
+  assert.equal((await post(messages, { text: '原队首', mode: 'normal' })).status, 202);
+  const page = await browser.newPage({ serviceWorkers: 'block' });
+  page.setDefaultTimeout(5000);
+  await page.goto(url);
+  await page.locator('#pendingQueueToggle').click();
+  await rename(log, log + '.saved');
+  await mkdir(log);
+  model.release(1);
+  await page.getByText('队列暂停', { exact: true }).waitFor();
+  await page.getByText(/队首消息未能启动/).waitFor();
+  assert.equal(model.getRequests().length, 1);
+  await page.reload();
+  await page.getByText('队列暂停', { exact: true }).click();
+  await page.getByRole('button', { name: '编辑此待处理消息' }).click();
+  const editor = page.getByRole('textbox', { name: '编辑待处理消息' });
+  await editor.fill('保留的队首');
+  await editor.press('Enter');
+  await page.locator('#pendingQueueBody').getByText('保留的队首', { exact: true }).waitFor();
+  await rm(log, { recursive: true });
+  await rename(log + '.saved', log);
+  await page.getByRole('textbox', { name: '消息', exact: true }).fill('恢复后发送');
+  await page.getByRole('button', { name: '发送消息', exact: true }).click();
+  await page.locator('#timeline').getByText('reply-#3', { exact: true }).waitFor();
+  assert.deepEqual(model.getRequests().slice(1).map(r => r.messages.at(-1).content), ['保留的队首', '恢复后发送']);
+  assert.equal(await page.locator('#pendingQueue').isVisible(), false);
 });

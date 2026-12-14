@@ -51,7 +51,11 @@ func TestRuntimeLifecycle(t *testing.T) {
 		t.Fatalf("NewFileLogStorage: %v", err)
 	}
 
-	rt, err := NewRuntime(NewRuntimeOpt(echoModel{}, ws, store))
+	opt := NewRuntimeOpt(echoModel{}, ws, store)
+	opt.HarnessFactories[harness.IDCodex] = func(_, _ string) (harness.ExternalSession, error) {
+		return nil, os.ErrPermission
+	}
+	rt, err := NewRuntime(opt)
 	if err != nil {
 		t.Fatalf("NewRuntime: %v", err)
 	}
@@ -64,6 +68,12 @@ func TestRuntimeLifecycle(t *testing.T) {
 		<-runDone
 	}()
 
+	if _, err := rt.CreateConversationWithHarness(t.Context(), "rejected", harness.IDCodex, nil); err == nil {
+		t.Fatal("unexpectedly created a conversation with unavailable harness")
+	}
+	if paths, err := store.ListPaths(t.Context()); err != nil || len(paths) != 0 {
+		t.Fatalf("failed creation left a conversation for the next startup: %v, %v", paths, err)
+	}
 	conv, err := rt.CreateConversation(context.Background(), "")
 	if err != nil {
 		t.Fatalf("CreateConversation: %v", err)
@@ -359,6 +369,74 @@ waitLoop:
 	}
 }
 
+func TestExternalThreadWriteRetry(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	dir := t.TempDir()
+	store, _ := file.NewFileLogStorage(file.NewFileLogStorageOpt(dir))
+	ws, _ := workspace.NewLocalWorkspace(workspace.NewLocalWorkspaceOpt(t.TempDir()))
+	opt := NewRuntimeOpt(echoModel{}, ws, store)
+	opt.HarnessFactories[harness.IDCodex] = func(_, _ string) (harness.ExternalSession, error) {
+		return &fakeExternalHarness{}, nil
+	}
+	rt, err := NewRuntime(opt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- rt.Run(ctx) }()
+	defer func() { cancel(); <-done }()
+	conv, err := rt.CreateConversationWithHarness(ctx, "external", harness.IDCodex, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub, err := rt.Subscribe(ctx, conv.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Unsubscribe()
+	meta := filepath.Join(dir, string(conv.ID), "metadata.jsonl")
+	if err := os.Rename(meta, meta+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(meta, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		text   string
+		status defs.TurnStatus
+		thread string
+	}{
+		{"first", defs.TurnStatusFailed, ""},
+		{"retry", defs.TurnStatusCompleted, "codex_thread_abc"},
+	} {
+		if tc.thread != "" {
+			if err := os.Remove(meta); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(meta+".saved", meta); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := rt.SubmitInput(ctx, conv.ID, tc.text, session.InputModeNormal, ""); err != nil {
+			t.Fatal(err)
+		}
+		for ev := range sub.Events {
+			if ev.Type != session.EventTurnFinished {
+				continue
+			}
+			if ev.Turn.Status != tc.status {
+				t.Fatalf("%s: %+v", tc.text, ev.Turn)
+			}
+			break
+		}
+		summary, err := rt.GetConversation(ctx, conv.ID)
+		if err != nil || summary.NativeThreadID != tc.thread {
+			t.Fatalf("%s: thread = %s, %v", tc.text, summary.NativeThreadID, err)
+		}
+	}
+}
+
 type trackingExternalSession struct {
 	closedCount *atomic.Int32
 	closedCh    chan struct{}
@@ -410,6 +488,27 @@ func TestRuntimeRestoreFailureReclaimsStartedSessions(t *testing.T) {
 				}
 			},
 			wantErrPart: "conv_z_corrupt",
+		},
+		{
+			name: "metadata belonging to another conversation",
+			prepareBad: func(t *testing.T, store storage.LogStorage, _ string) {
+				if _, err := store.Append(t.Context(), "conv_z_mismatch", "metadata", json.RawMessage(`{"id":"conv_a_valid","root_session_id":"sess_a_valid"}`)); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErrPart: "conv_z_mismatch",
+		},
+		{
+			name: "corrupt session history after valid session",
+			prepareBad: func(t *testing.T, store storage.LogStorage, _ string) {
+				if _, err := store.Append(t.Context(), "conv_z_history", "metadata", json.RawMessage(`{"id":"conv_z_history","root_session_id":"items"}`)); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := store.Append(t.Context(), "conv_z_history", "items", json.RawMessage(`"invalid item"`)); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErrPart: "conv_z_history",
 		},
 	}
 

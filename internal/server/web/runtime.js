@@ -59,9 +59,9 @@ let activePhase = "等待输入";
 let activeTurnId = "";
 let activeTurnCompacting = false;
 let activeTurnStartedAt = 0;
-let activeTurns = [];
 let activePendingInputs = [];
 let queueSynced = false;
+let queuePaused = false;
 let activeMCPServers = [];
 let runTrace = [];
 let activityTimer = null;
@@ -116,6 +116,8 @@ function turnStatusLabel(status) {
   }
 }
 
+let traceFrame = null;
+
 function pushTrace(kind, label, coalesceKey = "", deltaChars = 0) {
   const now = Date.now();
   if (coalesceKey && runTrace.length > 0 && runTrace[0].coalesceKey === coalesceKey) {
@@ -134,9 +136,13 @@ function pushTrace(kind, label, coalesceKey = "", deltaChars = 0) {
     });
     if (runTrace.length > 40) runTrace.length = 40;
   }
-  if (inspectorTab === "runs") {
-    renderRunInspector();
-    renderRunDiagnostics();
+  if (inspectorTab === "runs" && !traceFrame) {
+    traceFrame = requestAnimationFrame(() => {
+      traceFrame = null;
+      if (inspectorTab !== "runs") return;
+      renderRunInspector();
+      renderRunDiagnostics();
+    });
   }
 }
 
@@ -165,6 +171,7 @@ function syncActivityTimer() {
 }
 
 function setPhase(phase) {
+  if (phase === activePhase) return;
   activePhase = phase;
   updateActivityTick();
 }
@@ -230,6 +237,7 @@ window.auraGetSessionContext = () => ({
   activeTurnId,
   activeTurnCompacting,
   queueSynced,
+  queuePaused,
   pendingInputs: activePendingInputs,
   mcpServers: activeMCPServers,
 });
@@ -361,7 +369,9 @@ function renderMarkdownInto(el, rawText, immediate = false) {
   }
   if (!pendingRenderFrames.has(el)) {
     pendingRenderFrames.set(el, requestAnimationFrame(() => {
+      if (!el.isConnected) return;
       paint();
+      if (el.classList.contains("thinking-body")) el.scrollTop = el.scrollHeight;
       $("conversation").scrollTop = $("conversation").scrollHeight;
     }));
   }
@@ -534,7 +544,6 @@ function renderDelta(timeline, itemId, delta, deltaKind) {
     const details = ensureThinkingBlock(div, true, true);
     const body = details.querySelector(":scope > .thinking-body");
     appendMarkdownDelta(body, delta);
-    body.scrollTop = body.scrollHeight;
     setPhase("正在思考…");
   } else {
     const { thinking, body } = ensureAssistantParts(div);
@@ -625,14 +634,9 @@ function applySnapshot(snap) {
   contextBudget = snap.context || null;
   activeSessionId = snap.session_id || "";
   const turns = snap.turns || [];
-  activeTurns = Array.isArray(snap.turns) ? snap.turns.map((t) => ({ ...t })) : [];
   activeMCPServers = Array.isArray(snap.mcp_servers) ? snap.mcp_servers.map((s) => ({ ...s })) : [];
-  activePendingInputs = Array.isArray(snap.pending_inputs)
-    ? snap.pending_inputs.map((item) => ({
-        ...item,
-        attachments: Array.isArray(item.attachments) ? item.attachments.map((a) => ({ ...a })) : [],
-      }))
-    : [];
+  activePendingInputs = snap.pending_inputs;
+  queuePaused = snap.status === "idle" && activePendingInputs.length > 0;
   queueSynced = true;
   runTrace = [];
   $("timeline").replaceChildren();
@@ -670,7 +674,7 @@ function applySnapshot(snap) {
   }
   setStatus(snap.status || "idle");
   notifySessionState();
-  pushTrace("snapshot", `已同步快照 (${(snap.items || []).length} 条记录, ${activeTurns.length} 轮)`);
+  pushTrace("snapshot", `已同步快照 (${(snap.items || []).length} 条记录, ${turns.length} 轮)`);
 }
 
 function teardownWS() {
@@ -747,8 +751,8 @@ function connectWS(convId) {
       contextBudget = data.context || null;
       renderContextBudget();
     }
-    if (data.type === "execution_changed") loadConversations();
     if (data.type === "turn_started") {
+      queuePaused = false;
       activeTurnId = data.turn_id || "";
       activeTurnCompacting = Boolean(data.turn?.compaction);
       if (data.turn) trajectory.recordTurn(data.turn);
@@ -759,20 +763,17 @@ function connectWS(convId) {
       notifySessionState();
     }
     if (data.type === "queue_updated" && Array.isArray(data.pending_inputs)) {
-      activePendingInputs = data.pending_inputs.map((item) => ({
-        ...item,
-        attachments: Array.isArray(item.attachments) ? item.attachments.map((a) => ({ ...a })) : [],
-      }));
+      activePendingInputs = data.pending_inputs;
+      queuePaused = activePendingInputs.length > 0 && (queuePaused || Boolean(data.error));
       setStatus(data.status || currentStatus);
-      pushTrace("queue", `待处理队列更新 (${activePendingInputs.length} 条)`);
+      pushTrace("queue", data.error || `待处理队列更新 (${activePendingInputs.length} 条)`);
       notifySessionState();
-    } else if (data.status) {
+    } else if (data.status && data.status !== currentStatus) {
       setStatus(data.status);
     }
     if (data.type === "item_delta") {
       const kind = data.delta_kind || "text";
       renderDelta(getChatTurn(data.turn_id), data.item_id, data.delta, kind);
-      $("conversation").scrollTop = $("conversation").scrollHeight;
       pushTrace(
         "item_delta",
         kind === "reasoning" ? "思考增量" : "文本增量",
@@ -864,10 +865,10 @@ async function selectConversation(convId) {
   activeConvId = convId;
   renderAttachmentDraft();
   activeSessionId = "";
-  activeTurns = [];
   activeTurnId = "";
   activeTurnCompacting = false;
   activePendingInputs = [];
+  queuePaused = false;
   queueSynced = false;
   activeMCPServers = [];
   runTrace = [];

@@ -386,40 +386,55 @@ func (h *modelHubImpl) DiscoverModels(ctx context.Context, req DiscoverRequest) 
 		return DiscoverResult{}, err
 	}
 
-	started := time.Now()
-	catalog, err := probeUpstreamModels(ctx, h.opt.ProbeTimeout, protocol, baseURL, apiKey)
-	latency := time.Since(started).Milliseconds()
-	if err != nil {
-		h.recordProbeStatus(req.ProviderID, protocol, baseURL, "error", latency, nil)
-		return DiscoverResult{}, err
+	probeKey := apiKey
+	if req.PresetID == "magpie" && probeKey == "" && isLoopbackURL(baseURL) {
+		probeKey = "magpie-aura"
 	}
-	catalog.BaseURL, catalog.LatencyMs = baseURL, latency
-	h.recordProbeStatus(req.ProviderID, protocol, baseURL, "ok", latency, &catalog)
-	return catalog, nil
+	started := time.Now()
+	catalog, probeErr := probeUpstreamModels(ctx, h.opt.ProbeTimeout, protocol, baseURL, probeKey)
+	catalog.BaseURL, catalog.LatencyMs = baseURL, time.Since(started).Milliseconds()
+	providerID := strings.TrimSpace(req.ProviderID)
+	if providerID == "" || ctx.Err() != nil {
+		return catalog, probeErr
+	}
+
+	// 网络请求期间供应商可能被修改。临时凭据或旧配置的探测结果只返回给发起方。
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	idx := h.findProviderIndexLocked(providerID)
+	if idx < 0 {
+		return catalog, probeErr
+	}
+	prev := h.providers[idx]
+	if prev.BaseURL != baseURL || prev.Protocol != protocol || prev.APIKey != apiKey {
+		return catalog, probeErr
+	}
+	next := prev
+	next.LastStatus, next.LastLatencyMs = "error", catalog.LatencyMs
+	if probeErr == nil {
+		next.LastStatus = "ok"
+		next.Models = slices.Clone(catalog.Models)
+		next.InputLimits = maps.Clone(catalog.InputLimits)
+		if len(next.Models) > 0 && next.DefaultModel == "" {
+			next.DefaultModel = next.Models[0]
+		}
+	}
+	h.providers[idx] = next
+	if err := h.persistLocked(); err != nil {
+		h.providers[idx] = prev
+		return catalog, errors.Join(probeErr, fmt.Errorf("保存供应商探测结果失败: %w", err))
+	}
+	return catalog, probeErr
 }
 
 func (h *modelHubImpl) TestProvider(ctx context.Context, req DiscoverRequest) (TestResult, error) {
-	protocol, baseURL, apiKey, err := h.resolveProbeParams(req)
+	catalog, err := h.DiscoverModels(ctx, req)
 	if err != nil {
-		return TestResult{OK: false, Message: err.Error()}, nil
+		return TestResult{LatencyMs: catalog.LatencyMs, Message: err.Error()}, nil
 	}
-
-	started := time.Now()
-	catalog, err := probeUpstreamModels(ctx, h.opt.ProbeTimeout, protocol, baseURL, apiKey)
-	latency := time.Since(started).Milliseconds()
-	if err != nil {
-		h.recordProbeStatus(req.ProviderID, protocol, baseURL, "error", latency, nil)
-		return TestResult{
-			OK:        false,
-			LatencyMs: latency,
-			Message:   err.Error(),
-		}, nil
-	}
-	catalog.BaseURL, catalog.LatencyMs = baseURL, latency
-	h.recordProbeStatus(req.ProviderID, protocol, baseURL, "ok", latency, &catalog)
 	return TestResult{
 		OK:         true,
-		LatencyMs:  latency,
+		LatencyMs:  catalog.LatencyMs,
 		ModelCount: len(catalog.Models),
 		Message:    fmt.Sprintf("连接正常，发现 %d 个可用模型", len(catalog.Models)),
 	}, nil
@@ -458,32 +473,7 @@ func (h *modelHubImpl) resolveProbeParams(req DiscoverRequest) (Protocol, string
 	if err := validateEndpointURL(baseURL); err != nil {
 		return "", "", "", err
 	}
-	if req.PresetID == "magpie" && apiKey == "" && isLoopbackURL(baseURL) {
-		apiKey = "magpie-aura"
-	}
 	return protocol, baseURL, apiKey, nil
-}
-
-func (h *modelHubImpl) recordProbeStatus(providerID string, protocol Protocol, baseURL, status string, latencyMs int64, discovered *DiscoverResult) {
-	if strings.TrimSpace(providerID) == "" {
-		return
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	idx := h.findProviderIndexLocked(providerID)
-	if idx < 0 || h.providers[idx].BaseURL != baseURL || h.providers[idx].Protocol != protocol {
-		return
-	}
-	h.providers[idx].LastStatus = status
-	h.providers[idx].LastLatencyMs = latencyMs
-	if discovered != nil {
-		h.providers[idx].Models = discovered.Models
-		h.providers[idx].InputLimits = maps.Clone(discovered.InputLimits)
-		if len(discovered.Models) > 0 && h.providers[idx].DefaultModel == "" {
-			h.providers[idx].DefaultModel = discovered.Models[0]
-		}
-	}
-	_ = h.persistLocked()
 }
 
 // ==================== 内部校验、客户端构造与持久化 ====================
@@ -555,7 +545,7 @@ func (h *modelHubImpl) normalizeProviderLocked(cfg ProviderConfig) (ProviderConf
 
 	// 汇总默认模型列表。
 	models := dedupeStrings(cfg.Models)
-	if cfg.DefaultModel != "" && !containsString(models, cfg.DefaultModel) {
+	if cfg.DefaultModel != "" && !slices.Contains(models, cfg.DefaultModel) {
 		models = append([]string{cfg.DefaultModel}, models...)
 	}
 	if cfg.DefaultModel == "" && len(models) > 0 {
@@ -759,6 +749,7 @@ func (h *modelHubImpl) GetProviderForModel(target RouteTarget) (ProviderConfig, 
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	p, err := h.getProviderForModelLocked(target)
+	p.Models = slices.Clone(p.Models)
 	p.InputLimits = maps.Clone(p.InputLimits)
 	return p, err
 }
@@ -1098,15 +1089,6 @@ func dedupeStrings(items []string) []string {
 		out = append(out, s)
 	}
 	return out
-}
-
-func containsString(items []string, target string) bool {
-	for _, s := range items {
-		if s == target {
-			return true
-		}
-	}
-	return false
 }
 
 func cloneRoutes(routes []RouteGroup) []RouteGroup {

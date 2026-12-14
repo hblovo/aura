@@ -101,6 +101,26 @@ func TestModelHubProvidersDiscoveryAndFailover(t *testing.T) {
 		t.Fatalf("DiscoverModels deepseek: disc=%+v err=%v", disc, err)
 	}
 
+	// 返回的切片和输入上限由调用方独立持有。
+	for _, source := range []string{"discover", "provider"} {
+		t.Run(source, func(t *testing.T) {
+			cfg, err := hub.GetProviderForModel(RouteTarget{ProviderID: "deepseek", Model: "deepseek-chat"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if source == "discover" {
+				disc.Models[0] = "caller"
+				disc.InputLimits["deepseek-chat"] = 1
+			} else {
+				cfg.Models[1] = "caller"
+				cfg.InputLimits["deepseek-chat"] = 1
+			}
+			if got := hub.GetSnapshot().Providers[0]; slices.Contains(got.Models, "caller") || got.InputLimits["deepseek-chat"] != 2048 {
+				t.Fatalf("caller changed hub models: %v", got)
+			}
+		})
+	}
+
 	// 连通性测试（Anthropic 协议）。
 	testRes, err := hub.TestProvider(context.Background(), DiscoverRequest{ProviderID: "anthropic"})
 	if err != nil || !testRes.OK || testRes.ModelCount != 1 {
@@ -161,6 +181,48 @@ func TestModelHubProvidersDiscoveryAndFailover(t *testing.T) {
 	reply2, err := reloaded.GetTurnModel().Complete(context.Background(), agent.ModelRequest{})
 	if err != nil || reply2.Text != "served by anthropic fallback" {
 		t.Fatalf("reloaded Complete: reply=%+v err=%v", reply2, err)
+	}
+}
+
+func TestProbePersistenceFailure(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"data":[{"id":"unsaved"}]}`))
+	}))
+	defer srv.Close()
+	for _, action := range []string{"discover", "test"} {
+		t.Run(action, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "models.json")
+			hub, err := NewModelHub(NewModelHubOpt(path, stubModel{}, "test"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			old, err := hub.UpsertProvider(ProviderConfig{ID: "probe", Name: "Probe", Protocol: ProtocolOpenAI, BaseURL: srv.URL, APIKey: "test", Models: []string{"saved"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			catalog, err := hub.DiscoverModels(t.Context(), DiscoverRequest{ProviderID: old.ID, APIKey: "temporary"})
+			if err != nil || !slices.Contains(catalog.Models, "unsaved") || !slices.Equal(hub.GetSnapshot().Providers[0].Models, old.Models) {
+				t.Fatalf("temporary probe affected saved models: %v, %v", catalog, err)
+			}
+			if err := os.Rename(path, path+".saved"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(path, 0700); err != nil {
+				t.Fatal(err)
+			}
+			req := DiscoverRequest{ProviderID: old.ID}
+			if action == "discover" {
+				if _, err := hub.DiscoverModels(t.Context(), req); err == nil {
+					t.Error("discover reported success")
+				}
+			} else if res, err := hub.TestProvider(t.Context(), req); err == nil && res.OK {
+				t.Error("test reported success")
+			}
+			got := hub.GetSnapshot().Providers[0]
+			if !slices.Equal(got.Models, old.Models) || got.LastStatus != old.LastStatus {
+				t.Fatalf("uncommitted probe published: %+v", got)
+			}
+		})
 	}
 }
 
@@ -324,6 +386,15 @@ func TestDiscoverLocalMagpie(t *testing.T) {
 			}
 			if len(hub.GetSnapshot().Providers) != 0 {
 				t.Fatal("discovery saved a provider before selection")
+			}
+			_, err = hub.UpsertProvider(ProviderConfig{ID: "local", PresetID: "magpie", BaseURL: result.BaseURL})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = hub.DiscoverModels(t.Context(), DiscoverRequest{ProviderID: "local", PresetID: "magpie"})
+			saved := hub.GetSnapshot().Providers[0]
+			if err != nil || saved.LastStatus != "ok" || !slices.Equal(saved.Models, tc.catalog) {
+				t.Fatalf("saved local catalog = %+v, err = %v", saved, err)
 			}
 		})
 	}

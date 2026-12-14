@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -101,6 +102,15 @@ func TestSessionSteerAndQueue(t *testing.T) {
 	}
 
 	<-model.firstStepCh
+	first, err := sess.GetSnapshot(t.Context())
+	if err != nil || first.Context == nil {
+		t.Fatal("missing context budget", err)
+	}
+	before := *first.Context
+	first.Context.Estimated = -1
+	if second, err := sess.GetSnapshot(t.Context()); err != nil || *second.Context != before {
+		t.Fatal("client changed the cached context budget", err)
+	}
 	if err := sess.Submit(context.Background(), "please change direction", InputModeSteer, ""); err != nil {
 		t.Fatalf("Submit steer: %v", err)
 	}
@@ -120,6 +130,9 @@ func TestSessionSteerAndQueue(t *testing.T) {
 				snap, err := sess.GetSnapshot(context.Background())
 				if err != nil {
 					t.Fatalf("GetSnapshot: %v", err)
+				}
+				if snap.Context.Estimated <= before.Estimated {
+					t.Fatal("context budget did not reflect appended history")
 				}
 				if snap.Status != StatusIdle {
 					t.Fatalf("expected idle status, got %s", snap.Status)
@@ -443,15 +456,101 @@ func (m *staticReplyModel) Complete(_ context.Context, req agent.ModelRequest) (
 
 // unavailableTurnLog 模拟恢复条目已写入、轮次终态暂时无法落盘。
 type unavailableTurnLog struct {
+	blocked *atomic.Bool
 	storage.LogStorage
 	streamID storage.StreamID
 }
 
 func (s unavailableTurnLog) Append(ctx context.Context, path storage.StreamPath, streamID storage.StreamID, payloads ...json.RawMessage) ([]storage.LogEntryInfo, error) {
-	if streamID == s.streamID {
+	if streamID == s.streamID && (s.blocked == nil || s.blocked.Load()) {
 		return nil, os.ErrPermission
 	}
 	return s.LogStorage.Append(ctx, path, streamID, payloads...)
+}
+
+func TestTurnLogWriteFailure(t *testing.T) {
+	for _, phase := range []string{"start", "finish and dequeue"} {
+		t.Run(phase, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			ws, _ := workspace.NewLocalWorkspace(workspace.NewLocalWorkspaceOpt(t.TempDir()))
+			store, _ := file.NewFileLogStorage(file.NewFileLogStorageOpt(t.TempDir()))
+			log := unavailableTurnLog{LogStorage: store, streamID: "sess_turns", blocked: &atomic.Bool{}}
+			model := newControlledQueueModel(0)
+			release := model.holdCall(1)
+			sess, err := NewSession(NewSessionOpt("conv", "sess", model, ws, log))
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- sess.Run(ctx) }()
+			defer func() { cancel(); <-done }()
+			sub, err := sess.Subscribe(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sub.Unsubscribe()
+			if phase == "start" {
+				log.blocked.Store(true)
+				if err := sess.Submit(ctx, "rejected", InputModeNormal, ""); !errors.Is(err, os.ErrPermission) {
+					t.Fatalf("start error: %v", err)
+				}
+				snap, err := sess.GetSnapshot(ctx)
+				if err != nil || snap.Status != StatusIdle || len(snap.Turns) != 0 || len(snap.Items) != 0 {
+					t.Fatalf("phantom turn: %+v, %v", snap, err)
+				}
+				log.blocked.Store(false)
+				if err := sess.Submit(ctx, "retry", InputModeNormal, ""); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			for _, text := range []string{"first", "queued"} {
+				if err := sess.Submit(ctx, text, InputModeNormal, ""); err != nil {
+					t.Fatal(err)
+				}
+			}
+			log.blocked.Store(true)
+			close(release)
+			waitForFinish := func() SessionEvent {
+				t.Helper()
+				for {
+					select {
+					case <-ctx.Done():
+						t.Fatal(ctx.Err())
+					case ev, ok := <-sub.Events:
+						if !ok {
+							t.Fatal("session stopped before finishing")
+						}
+						if ev.Type == EventTurnFinished {
+							return ev
+						}
+					}
+				}
+			}
+			ev := waitForFinish()
+			snap, err := sess.GetSnapshot(ctx)
+			if err != nil || ev.Error == "" || ev.Turn.Status != defs.TurnStatusFailed || snap.Status != StatusIdle || len(snap.PendingInputs) != 1 {
+				t.Fatalf("finish %+v, queue %+v, %v", ev, snap.PendingInputs, err)
+			}
+			log.blocked.Store(false)
+			if err := sess.Submit(ctx, "later", InputModeNormal, ""); err != nil {
+				t.Fatal(err)
+			}
+			waitForFinish()
+			waitForFinish()
+			snap, err = sess.GetSnapshot(ctx)
+			var users []string
+			for _, item := range snap.Items {
+				if item.Message != nil && item.Message.Role == defs.RoleUser {
+					users = append(users, item.Message.Text)
+				}
+			}
+			if err != nil || !slices.Equal(users, []string{"first", "queued", "later"}) {
+				t.Fatalf("after retry: %v, %v", users, err)
+			}
+		})
+	}
 }
 
 func TestSessionRestartRepairsInterruptedTurnAndUnresolvedToolCall(t *testing.T) {
@@ -1291,4 +1390,205 @@ func TestSessionPendingInputLifecycleAndBoundaries(t *testing.T) {
 			t.Fatal("expected queue_updated event with explicit empty pending_inputs []")
 		}
 	})
+}
+
+func TestIncompleteHistoryRejected(t *testing.T) {
+	for _, tc := range []struct{ name, stream, payload string }{
+		{"null item", "items", `null`},
+		{"missing content", "items", `{"id":"m","kind":"message"}`},
+		{"missing turn id", "items_turns", `{"status":"running"}`},
+		{"invalid status", "items_turns", `{"turn_id":"t","status":"unknown"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			ws, _ := workspace.NewLocalWorkspace(workspace.NewLocalWorkspaceOpt(t.TempDir()))
+			store, _ := file.NewFileLogStorage(file.NewFileLogStorageOpt(t.TempDir()))
+			if _, err := store.Append(ctx, "conv", storage.StreamID(tc.stream), json.RawMessage(tc.payload)); err != nil {
+				t.Fatal(err)
+			}
+			sess, err := NewSession(NewSessionOpt("conv", "items", &staticReplyModel{}, ws, store))
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- sess.Run(ctx) }()
+			_, queryErr := sess.GetStatus(ctx)
+			cancel()
+			if err := <-done; queryErr == nil || err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("invalid log accepted: query %v, session %v", queryErr, err)
+			}
+		})
+	}
+}
+
+func TestSessionRestoreSummaryAcrossPages(t *testing.T) {
+	for _, valid := range []bool{true, false} {
+		t.Run(fmt.Sprintf("valid=%v", valid), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			ws, _ := workspace.NewLocalWorkspace(workspace.NewLocalWorkspaceOpt(t.TempDir()))
+			store, _ := file.NewFileLogStorage(file.NewFileLogStorageOpt(t.TempDir()))
+			var raw []json.RawMessage
+			for i := range 260 {
+				item := defs.Item{ID: defs.ItemID(fmt.Sprintf("item_%d", i)), Kind: defs.ItemKindMessage, Message: &defs.Message{Role: defs.RoleUser, Text: "record"}}
+				if i == 128 || i == 259 {
+					item.Kind, item.Message = defs.ItemKindContextSummary, nil
+					through := defs.ItemID("item_127")
+					if valid && i == 259 {
+						through = "item_129"
+					}
+					item.ContextSummary = &defs.ContextSummary{Through: through, Text: "summary"}
+				}
+				data, err := json.Marshal(item)
+				if err != nil {
+					t.Fatal(err)
+				}
+				raw = append(raw, data)
+			}
+			if _, err := store.Append(ctx, "conv", "sess", raw...); err != nil {
+				t.Fatal(err)
+			}
+			sess, err := NewSession(NewSessionOpt("conv", "sess", &staticReplyModel{}, ws, store))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !valid {
+				if err := sess.Run(ctx); err == nil || !strings.Contains(err.Error(), "摘要边界无效") {
+					t.Fatalf("invalid boundary: %v", err)
+				}
+				return
+			}
+			done := make(chan error, 1)
+			go func() { done <- sess.Run(ctx) }()
+			defer func() { cancel(); <-done }()
+			snap, err := sess.GetSnapshot(ctx)
+			if err != nil || len(snap.Items) != len(raw) || len(agent.GetContextHistory(snap.Items)) != 130 {
+				t.Fatalf("recovered %d items, %v", len(snap.Items), err)
+			}
+		})
+	}
+}
+
+// BenchmarkSessionReadAndUpdate 通过真实会话循环测量重连快照和离线客户端的排队操作。
+func BenchmarkSessionReadAndUpdate(b *testing.B) {
+	for _, tc := range []struct {
+		name    string
+		history int
+		pending int
+	}{
+		{"Snapshot32x1KiB", 32, 0},
+		{"Snapshot256x16KiB", 256, 0},
+		{"Update32", 0, 32},
+		{"Update4096", 0, 4096},
+		{"SubscribedUpdate32", 0, 32},
+		{"SubscribedUpdate4096", 0, 4096},
+		{"Restore256x16KiB", 256, 0},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			ctx, cancel := context.WithCancel(b.Context())
+			defer cancel()
+			dir := b.TempDir()
+			b.Setenv("AURA_CONFIG_DIR", dir)
+			ws, err := workspace.NewLocalWorkspace(workspace.NewLocalWorkspaceOpt(dir))
+			if err != nil {
+				b.Fatal(err)
+			}
+			store, err := file.NewFileLogStorage(file.NewFileLogStorageOpt(dir))
+			if err != nil {
+				b.Fatal(err)
+			}
+			model := &lastMomentModel{startedCh: make(chan struct{}), releaseCh: make(chan struct{})}
+			sess, err := NewSession(NewSessionOpt("conv", "items", model, ws, store))
+			if err != nil {
+				b.Fatal(err)
+			}
+			if tc.history > 0 {
+				size := 1024
+				if tc.history == 256 {
+					size *= 16
+				}
+				entries := make([]json.RawMessage, tc.history)
+				for i := range entries {
+					item := defs.Item{ID: defs.ItemID(defs.NewID("item")), Kind: defs.ItemKindMessage, Message: &defs.Message{Role: defs.RoleAssistant, Text: strings.Repeat("a", size)}}
+					entries[i], err = json.Marshal(item)
+					if err != nil {
+						b.Fatal(err)
+					}
+				}
+				if _, err := store.Append(ctx, "conv", "items", entries...); err != nil {
+					b.Fatal(err)
+				}
+			}
+			if strings.HasPrefix(tc.name, "Restore") {
+				for b.Loop() {
+					instance, err := NewSession(NewSessionOpt("conv", "items", model, ws, store))
+					if err != nil {
+						b.Fatal(err)
+					}
+					run, stop := context.WithCancel(ctx)
+					done := make(chan error, 1)
+					go func() { done <- instance.Run(run) }()
+					snap, err := instance.GetSnapshot(ctx)
+					stop()
+					if runErr := <-done; !errors.Is(runErr, context.Canceled) || err != nil || len(snap.Items) != tc.history {
+						b.Fatal("restore failed", err, runErr)
+					}
+				}
+				return
+			}
+			done := make(chan error, 1)
+			go func() { done <- sess.Run(ctx) }()
+			defer func() { cancel(); <-done }()
+			if tc.pending > 0 {
+				if err := sess.Submit(ctx, "hold", InputModeNormal, ""); err != nil {
+					b.Fatal(err)
+				}
+				<-model.startedCh
+				for range tc.pending {
+					if err := sess.Submit(ctx, "queued", InputModeNormal, ""); err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+			snap, err := sess.GetSnapshot(ctx)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if tc.pending > 0 {
+				first := snap.PendingInputs[0]
+				var events <-chan SessionEvent
+				if strings.HasPrefix(tc.name, "Subscribed") {
+					sub, err := sess.Subscribe(ctx)
+					if err != nil {
+						b.Fatal(err)
+					}
+					defer sub.Unsubscribe()
+					events = sub.Events
+					if len(sub.Snapshot.PendingInputs) != tc.pending {
+						b.Fatal("missing initial snapshot")
+					}
+				}
+				for b.Loop() {
+					if err := sess.UpdatePendingInput(ctx, first.ID, first.Revision, "edited"); err != nil {
+						b.Fatal(err)
+					}
+					first.Revision++
+					if events != nil {
+						ev := <-events
+						if ev.Type != EventQueueUpdated || ev.PendingInputs == nil || len(*ev.PendingInputs) != tc.pending || (*ev.PendingInputs)[0].Revision != first.Revision {
+							b.Fatal("missing queue update")
+						}
+					}
+				}
+				return
+			}
+			for b.Loop() {
+				next, err := sess.GetSnapshot(ctx)
+				if err != nil || len(next.Items) != tc.history || *next.Context != *snap.Context {
+					b.Fatal("snapshot mismatch", err)
+				}
+			}
+		})
+	}
 }

@@ -132,6 +132,7 @@ type runtimeConversation struct {
 	session  session.Session
 	cancel   context.CancelFunc
 	done     chan struct{}
+	runErr   error
 }
 
 type runtimeImpl struct {
@@ -165,24 +166,27 @@ func NewRuntime(opt RuntimeOpt) (Runtime, error) {
 
 func (r *runtimeImpl) Run(ctx context.Context) error {
 	lifecycleCtx, cancelLifecycle := context.WithCancel(ctx)
-	defer cancelLifecycle()
-
 	r.mu.Lock()
+	if r.runCtx != nil {
+		r.mu.Unlock()
+		cancelLifecycle()
+		return errors.New("runtime already started")
+	}
 	r.runCtx = lifecycleCtx
 	r.mu.Unlock()
-
-	if err := r.restoreConversations(lifecycleCtx); err != nil {
-		// 恢复中途失败时取消内部生命周期，确保已先行启动的 Session 退出并被 Wait 回收。
+	defer func() {
+		// 与 openConversation 注册任务共用临界区，停止接收新会话后再等待退出。
+		r.mu.Lock()
 		cancelLifecycle()
-		r.startErr = err
-		close(r.started)
+		r.mu.Unlock()
 		r.tasks.Wait()
-		return err
-	}
-
+	}()
+	r.startErr = r.restoreConversations(lifecycleCtx)
 	close(r.started)
+	if r.startErr != nil {
+		return r.startErr
+	}
 	<-ctx.Done()
-	r.tasks.Wait()
 	return ctx.Err()
 }
 
@@ -216,7 +220,12 @@ func (r *runtimeImpl) CreateConversationWithHarness(ctx context.Context, title s
 		meta.Title = "New Conversation"
 	}
 
-	return r.startConversation(ctx, meta)
+	summary, err := r.startConversation(ctx, meta)
+	if err != nil {
+		cleanupErr := r.opt.LogStorage.DeletePath(context.WithoutCancel(ctx), storage.StreamPath(meta.ID))
+		return ConversationSummary{}, errors.Join(err, cleanupErr)
+	}
+	return summary, nil
 }
 
 func (r *runtimeImpl) validateExecution(harnessID harness.ID, target *modelhub.RouteTarget) error {
@@ -301,7 +310,7 @@ func (r *runtimeImpl) startConversation(ctx context.Context, meta ConversationMe
 	if _, err := r.openConversation(meta); err != nil {
 		return ConversationSummary{}, err
 	}
-	return ConversationSummary{ConversationMeta: meta, Status: session.StatusIdle}, nil
+	return ConversationSummary{ConversationMeta: meta.copyForClient(), Status: session.StatusIdle}, nil
 }
 
 func (r *runtimeImpl) UpdateConversation(ctx context.Context, id defs.ConversationID, title *string, pinned *bool) error {
@@ -370,13 +379,13 @@ func (r *runtimeImpl) ListConversations(ctx context.Context) ([]ConversationSumm
 	r.mu.RUnlock()
 	summaries := make([]ConversationSummary, 0, len(records))
 	for _, rec := range records {
-		rec.metaMu.Lock()
-		summary := ConversationSummary{ConversationMeta: rec.meta, Status: session.StatusIdle}
-		if status, err := rec.session.GetStatus(ctx); err == nil {
-			summary.Status = status.Status
-			summary.EffortChoices = status.EffortChoices
+		summary, err := rec.getSummary(ctx)
+		if errors.Is(err, ErrConversationNotFound) {
+			continue
 		}
-		rec.metaMu.Unlock()
+		if err != nil {
+			return nil, err
+		}
 		summaries = append(summaries, summary)
 	}
 	sort.Slice(summaries, func(i, j int) bool {
@@ -396,14 +405,28 @@ func (r *runtimeImpl) GetConversation(ctx context.Context, id defs.ConversationI
 	if err != nil {
 		return ConversationSummary{}, err
 	}
-	rec.metaMu.Lock()
-	summary := ConversationSummary{ConversationMeta: rec.meta, Status: session.StatusIdle}
-	if status, err := rec.session.GetStatus(ctx); err == nil {
-		summary.Status = status.Status
-		summary.EffortChoices = status.EffortChoices
+	return rec.getSummary(ctx)
+}
+
+func (meta ConversationMeta) copyForClient() ConversationMeta {
+	if meta.ModelTarget != nil {
+		target := *meta.ModelTarget
+		meta.ModelTarget = &target
 	}
-	rec.metaMu.Unlock()
-	return summary, nil
+	return meta
+}
+
+func (rec *runtimeConversation) getSummary(ctx context.Context) (ConversationSummary, error) {
+	rec.metaMu.Lock()
+	defer rec.metaMu.Unlock()
+	if rec.deleting {
+		return ConversationSummary{}, ErrConversationNotFound
+	}
+	state, err := rec.session.GetStatus(ctx)
+	if err != nil {
+		return ConversationSummary{}, err
+	}
+	return ConversationSummary{ConversationMeta: rec.meta.copyForClient(), Status: state.Status, EffortChoices: state.EffortChoices}, nil
 }
 
 func (r *runtimeImpl) DiscoverMCPServer(ctx context.Context, id defs.ConversationID, server extension.MCPServer) (agent.MCPServerStatus, error) {
@@ -418,6 +441,12 @@ func (r *runtimeImpl) CompactContext(ctx context.Context, id defs.ConversationID
 	rec, err := r.getConversation(ctx, id)
 	if err != nil {
 		return err
+	}
+	// 和切换引擎使用相同的会话锁，防止在配置落盘和交接之间启动压缩。
+	rec.metaMu.Lock()
+	defer rec.metaMu.Unlock()
+	if rec.deleting {
+		return ErrConversationNotFound
 	}
 	return rec.session.CompactContext(ctx)
 }
@@ -574,8 +603,21 @@ func (r *runtimeImpl) restoreConversations(ctx context.Context) error {
 		if meta.ID == "" || meta.RootSessionID == "" {
 			return fmt.Errorf("incomplete metadata for %s", p)
 		}
+		if storage.StreamPath(meta.ID) != p {
+			return fmt.Errorf("metadata id %q does not match conversation path %q", meta.ID, p)
+		}
 		if _, err := r.openConversation(meta); err != nil {
 			return fmt.Errorf("restore conversation %s: %w", meta.ID, err)
+		}
+	}
+	// 所有会话并行加载历史。首次状态查询通过事件循环，确保修复和校验已经结束。
+	for id, rec := range r.conversations {
+		if _, err := rec.session.GetStatus(ctx); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			<-rec.done
+			return fmt.Errorf("restore conversation %s: %w", id, rec.runErr)
 		}
 	}
 	return nil
@@ -586,9 +628,6 @@ func (r *runtimeImpl) openConversation(meta ConversationMeta) (*runtimeConversat
 		meta.HarnessID = harness.IDBuiltin
 	}
 
-	if meta.ModelTarget != nil && r.opt.ModelHub == nil {
-		return nil, errors.New("会话指定了模型，但 Runtime 未配置模型来源")
-	}
 	opt := session.NewSessionOpt(meta.ID, meta.RootSessionID, r.opt.Model, r.opt.Workspace, r.opt.LogStorage)
 	opt.SystemPrompt = r.opt.SystemPrompt
 	opt.ContextBudgetTokens = r.opt.ContextBudgetTokens
@@ -599,7 +638,17 @@ func (r *runtimeImpl) openConversation(meta ConversationMeta) (*runtimeConversat
 		return nil, err
 	}
 	opt.External = external
-	opt.OnNativeThreadBound = func(threadID string) { r.saveNativeThreadID(meta.ID, threadID) }
+	record := &runtimeConversation{meta: meta, done: make(chan struct{})}
+	opt.OnNativeThreadBound = func(threadID string) error {
+		record.metaMu.Lock()
+		defer record.metaMu.Unlock()
+		if record.meta.NativeThreadID == threadID {
+			return nil
+		}
+		next := record.meta
+		next.NativeThreadID = threadID
+		return r.saveConversationMeta(r.runCtx, record, next)
+	}
 
 	sess, err := session.NewSession(opt)
 	if err != nil {
@@ -619,22 +668,16 @@ func (r *runtimeImpl) openConversation(meta ConversationMeta) (*runtimeConversat
 		return nil, errors.New("runtime is stopping")
 	}
 	sessCtx, cancel := context.WithCancel(runCtx)
-	done := make(chan struct{})
-	record := &runtimeConversation{
-		meta:    meta,
-		session: sess,
-		cancel:  cancel,
-		done:    done,
-	}
+	record.session, record.cancel = sess, cancel
 	r.conversations[meta.ID] = record
 	r.tasks.Add(1)
 	r.mu.Unlock()
 
 	go func() {
 		defer r.tasks.Done()
-		defer close(done)
+		defer close(record.done)
 		defer cancel()
-		_ = sess.Run(sessCtx)
+		record.runErr = sess.Run(sessCtx)
 	}()
 	return record, nil
 }
@@ -661,24 +704,6 @@ func (r *runtimeImpl) newExternalSession(meta ConversationMeta) (harness.Externa
 	return factory(dir, meta.NativeThreadID)
 }
 
-func (r *runtimeImpl) saveNativeThreadID(id defs.ConversationID, threadID string) {
-	r.mu.RLock()
-	rec := r.conversations[id]
-	ctx := r.runCtx
-	r.mu.RUnlock()
-	if rec == nil {
-		return
-	}
-	rec.metaMu.Lock()
-	defer rec.metaMu.Unlock()
-	if rec.meta.NativeThreadID == threadID {
-		return
-	}
-	next := rec.meta
-	next.NativeThreadID = threadID
-	_ = r.saveConversationMeta(ctx, rec, next)
-}
-
 // saveConversationMeta 在该会话元信息锁内先落盘，再发布新的状态。
 func (r *runtimeImpl) saveConversationMeta(ctx context.Context, rec *runtimeConversation, next ConversationMeta) error {
 	if rec.deleting {
@@ -703,7 +728,10 @@ func (r *runtimeImpl) persistMeta(ctx context.Context, meta ConversationMeta) er
 func (r *runtimeImpl) waitStarted(ctx context.Context) error {
 	select {
 	case <-r.started:
-		return r.startErr
+		if r.startErr != nil {
+			return r.startErr
+		}
+		return r.runCtx.Err()
 	case <-ctx.Done():
 		return ctx.Err()
 	}
