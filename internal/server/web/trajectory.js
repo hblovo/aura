@@ -31,6 +31,12 @@ class RunTrajectory {
     this.dirty = true;
   }
 
+  prepend(turns, items) {
+    for (const turn of turns) this.recordTurn(turn);
+    for (const item of items) this.recordItem(item);
+    this.dirty = true;
+  }
+
   getTurn(id) {
     if (!this.turns.has(id)) {
       this.turns.set(id, { id, record: {}, title: '', steps: new Map(), calls: new Map(), firstItemAt: 0 });

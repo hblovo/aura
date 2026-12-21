@@ -418,4 +418,38 @@ func TestMessageSubmitIdempotencyAndAttachmentDedup(t *testing.T) {
 	if code, _ := postJSON("/api/v1/conversations/"+string(conv.ID)+"/pending-inputs/resume", nil, ""); code != http.StatusNoContent {
 		t.Fatalf("resume valid conv = %d, want 204", code)
 	}
+
+	// 5. History 分页端点与 WebSocket turn_limit 校验。
+	reqHistNoAuth, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/conversations/"+string(conv.ID)+"/history?limit=1", nil)
+	rHistNoAuth, _ := http.DefaultClient.Do(reqHistNoAuth)
+	rHistNoAuth.Body.Close()
+	if rHistNoAuth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("history no-auth = %d, want 401", rHistNoAuth.StatusCode)
+	}
+	reqHistMiss, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/conversations/"+string(conv.ID)+"/history?before_turn=turn_missing&limit=5", nil)
+	reqHistMiss.Header.Set("Authorization", "Bearer secret")
+	rHistMiss, _ := http.DefaultClient.Do(reqHistMiss)
+	rHistMiss.Body.Close()
+	if rHistMiss.StatusCode != http.StatusNotFound {
+		t.Fatalf("history missing turn = %d, want 404", rHistMiss.StatusCode)
+	}
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/v1/ws?conversation_id=" + string(conv.ID) + "&token=secret&turn_limit=1"
+	wsConn, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wsConn.CloseNow()
+	_, frame, err := wsConn.Read(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var env struct {
+		Snapshot session.Snapshot `json:"snapshot"`
+	}
+	if err := json.Unmarshal(frame, &env); err != nil {
+		t.Fatal(err)
+	}
+	if len(env.Snapshot.Turns) != 1 || env.Snapshot.TotalTurns < 1 {
+		t.Fatalf("ws turn_limit=1 snapshot turns=%d total=%d", len(env.Snapshot.Turns), env.Snapshot.TotalTurns)
+	}
 }

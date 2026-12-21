@@ -7,7 +7,16 @@
 .msg-body { color: var(--body); }
 .msg-body:empty { display: none; }
 
+.chat-turn { contain: layout style; }
 .chat-turn > .msg:has(+ .turn-actions) { margin-bottom: 4px; }
+.history-loader { display: flex; align-items: center; justify-content: center; gap: 10px; padding: 6px 0 18px; }
+.history-loader button { min-height: 36px; padding: 6px 14px; border-radius: 999px; border: 1px solid var(--border); background: var(--input); color: var(--secondary); font-size: 12.5px; font-weight: 540; }
+.history-loader button:hover:not(:disabled), .history-loader button:focus-visible { color: var(--ink); border-color: color-mix(in srgb, var(--ink) 28%, var(--border)); background: var(--hover); }
+.history-loader button:disabled { opacity: .6; cursor: progress; }
+.history-loader-err { font-size: 12px; color: #c44d4d; }
+@media (pointer: coarse) {
+  .history-loader button { min-height: 44px; padding: 8px 16px; }
+}
 .turn-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; margin: 4px 0 24px; color: var(--secondary); font-size: 12px; }
 .turn-actions button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 32px; padding: 4px 7px; border-radius: 7px; color: inherit; }
 .turn-actions button:hover, .turn-actions button:focus-visible { color: var(--ink); background: var(--hover); }

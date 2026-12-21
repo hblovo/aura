@@ -91,7 +91,7 @@ func TestSessionSteerAndQueue(t *testing.T) {
 		<-runDone
 	}()
 
-	sub, err := sess.Subscribe(context.Background())
+	sub, err := sess.Subscribe(context.Background(), 0)
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -197,7 +197,7 @@ func TestSessionLastMomentSteerRollover(t *testing.T) {
 		<-done
 	}()
 
-	sub, err := sess.Subscribe(context.Background())
+	sub, err := sess.Subscribe(context.Background(), 0)
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -389,7 +389,7 @@ func TestSlowSubscriptionRecoversQueuedInputs(t *testing.T) {
 			done := make(chan error, 1)
 			go func() { done <- sess.Run(ctx) }()
 			defer func() { cancel(); <-done }()
-			slow, err := sess.Subscribe(ctx)
+			slow, err := sess.Subscribe(ctx, 0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -418,7 +418,7 @@ func TestSlowSubscriptionRecoversQueuedInputs(t *testing.T) {
 				}
 				break
 			}
-			fresh, err := sess.Subscribe(ctx)
+			fresh, err := sess.Subscribe(ctx, 0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -485,7 +485,7 @@ func TestTurnLogWriteFailure(t *testing.T) {
 			done := make(chan error, 1)
 			go func() { done <- sess.Run(ctx) }()
 			defer func() { cancel(); <-done }()
-			sub, err := sess.Subscribe(ctx)
+			sub, err := sess.Subscribe(ctx, 0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -702,7 +702,7 @@ func TestSessionRestartRepairsInterruptedTurnAndUnresolvedToolCall(t *testing.T)
 					return snap
 				}
 
-				sub, err := sess.Subscribe(ctx)
+				sub, err := sess.Subscribe(ctx, 0)
 				if err != nil {
 					t.Fatalf("Subscribe: %v", err)
 				}
@@ -805,7 +805,7 @@ func TestSessionMCPDiscoveryLifecycle(t *testing.T) {
 	go func() { done <- sess.Run(ctx) }()
 	defer func() { cancel(); <-done }()
 
-	sub, err := sess.Subscribe(ctx)
+	sub, err := sess.Subscribe(ctx, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -920,7 +920,7 @@ func TestSessionRequiredMCPErrorSanitized(t *testing.T) {
 	go func() { done <- sess.Run(ctx) }()
 	defer func() { cancel(); <-done }()
 
-	sub, err := sess.Subscribe(ctx)
+	sub, err := sess.Subscribe(ctx, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1174,7 +1174,7 @@ func TestSessionPendingInputLifecycleAndBoundaries(t *testing.T) {
 		go func() { done <- sess.Run(ctx) }()
 		defer func() { cancel(); <-done }()
 
-		sub, err := sess.Subscribe(ctx)
+		sub, err := sess.Subscribe(ctx, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1289,7 +1289,7 @@ func TestSessionPendingInputLifecycleAndBoundaries(t *testing.T) {
 		go func() { done <- sess.Run(ctx) }()
 		defer func() { cancel(); <-done }()
 
-		sub, err := sess.Subscribe(ctx)
+		sub, err := sess.Subscribe(ctx, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1561,7 +1561,7 @@ func BenchmarkSessionReadAndUpdate(b *testing.B) {
 				first := snap.PendingInputs[0]
 				var events <-chan SessionEvent
 				if strings.HasPrefix(tc.name, "Subscribed") {
-					sub, err := sess.Subscribe(ctx)
+					sub, err := sess.Subscribe(ctx, 0)
 					if err != nil {
 						b.Fatal(err)
 					}
@@ -1838,5 +1838,112 @@ func TestPendingInputRestartRecoveryAndConsumedBoundaries(t *testing.T) {
 	}
 	if len(q3Files) != 1 || q3Files[0].ID != att3.ID {
 		t.Fatalf("Q3-edited attachments = %+v, want att3", q3Files)
+	}
+}
+
+func TestSessionHistoryPaginationAndWindowedSubscribe(t *testing.T) {
+	ws, err := workspace.NewLocalWorkspace(workspace.NewLocalWorkspaceOpt(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := file.NewFileLogStorage(file.NewFileLogStorageOpt(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	convID := defs.ConversationID("conv_page")
+	sessID := defs.SessionID("sess_page")
+	ctx := context.Background()
+
+	// 写入 1 条无 turn_id 的历史孤立消息 + 25 个完整轮次（第 15 轮为压缩摘要轮）。
+	orphanPayload, _ := json.Marshal(&defs.Item{
+		ID: "item_orphan", Kind: defs.ItemKindMessage, CreatedAt: 1000,
+		Message: &defs.Message{Role: defs.RoleUser, Text: "legacy orphan"},
+	})
+	if _, err := store.Append(ctx, storage.StreamPath(convID), storage.StreamID(sessID), orphanPayload); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 25; i++ {
+		turnID := defs.TurnID(fmt.Sprintf("turn_%02d", i))
+		rec := defs.TurnRecord{
+			Compaction: i == 15,
+			TurnID:     turnID,
+			Status:     defs.TurnStatusCompleted,
+			StartedAt:  int64(2000 + i*100),
+			UpdatedAt:  int64(2050 + i*100),
+		}
+		recPayload, _ := json.Marshal(rec)
+		if _, err := store.Append(ctx, storage.StreamPath(convID), storage.StreamID(string(sessID)+"_turns"), recPayload); err != nil {
+			t.Fatal(err)
+		}
+		var item *defs.Item
+		if i == 15 {
+			item = &defs.Item{
+				ID:             defs.ItemID(fmt.Sprintf("item_%02d_sum", i)),
+				TurnID:         turnID,
+				Kind:           defs.ItemKindContextSummary,
+				CreatedAt:      rec.UpdatedAt,
+				ContextSummary: &defs.ContextSummary{Through: "item_14_u", Text: "compaction summary"},
+			}
+		} else {
+			item = &defs.Item{
+				ID:        defs.ItemID(fmt.Sprintf("item_%02d_u", i)),
+				TurnID:    turnID,
+				Kind:      defs.ItemKindMessage,
+				CreatedAt: rec.StartedAt,
+				Message:   &defs.Message{Role: defs.RoleUser, Text: fmt.Sprintf("msg-%02d", i)},
+			}
+		}
+		itemPayload, _ := json.Marshal(item)
+		if _, err := store.Append(ctx, storage.StreamPath(convID), storage.StreamID(sessID), itemPayload); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sess, err := NewSession(NewSessionOpt(convID, sessID, newControlledQueueModel(0), ws, store))
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- sess.Run(runCtx) }()
+	defer func() { cancel(); <-done }()
+
+	// 首帧窗口订阅：只返回最近 10 轮（turn_16..turn_25），不包含更早轮次和孤立条目。
+	sub, err := sess.Subscribe(runCtx, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Unsubscribe()
+	if !sub.Snapshot.HasMoreHistory || sub.Snapshot.TotalTurns != 25 || len(sub.Snapshot.Turns) != 10 {
+		t.Fatalf("windowed snapshot = hasMore:%v total:%d turns:%d", sub.Snapshot.HasMoreHistory, sub.Snapshot.TotalTurns, len(sub.Snapshot.Turns))
+	}
+	if sub.Snapshot.Turns[0].TurnID != "turn_16" || sub.Snapshot.Turns[9].TurnID != "turn_25" || len(sub.Snapshot.Items) != 10 {
+		t.Fatalf("unexpected window range: first=%s last=%s items=%d", sub.Snapshot.Turns[0].TurnID, sub.Snapshot.Turns[9].TurnID, len(sub.Snapshot.Items))
+	}
+
+	// 第 1 页更早历史：turn_06..turn_15（包含压缩摘要轮 turn_15）。
+	page1, err := sess.GetHistoryPage(runCtx, sub.Snapshot.Turns[0].TurnID, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !page1.HasMoreHistory || page1.TotalTurns != 25 || len(page1.Turns) != 10 || page1.Turns[0].TurnID != "turn_06" || page1.Turns[9].TurnID != "turn_15" {
+		t.Fatalf("page1 = %+v", page1)
+	}
+	if page1.Items[len(page1.Items)-1].Kind != defs.ItemKindContextSummary {
+		t.Fatalf("expected compaction summary in page1, got %+v", page1.Items[len(page1.Items)-1])
+	}
+
+	// 最早一页：turn_01..turn_05 + 孤立历史条目，HasMoreHistory = false。
+	page2, err := sess.GetHistoryPage(runCtx, page1.Turns[0].TurnID, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page2.HasMoreHistory || len(page2.Turns) != 5 || page2.Turns[0].TurnID != "turn_01" || len(page2.Items) != 6 || page2.Items[0].ID != "item_orphan" {
+		t.Fatalf("page2 = hasMore:%v turns:%d items:%d firstItem:%v", page2.HasMoreHistory, len(page2.Turns), len(page2.Items), page2.Items[0].ID)
+	}
+
+	// 不存在的边界轮次返回 ErrTurnNotFound。
+	if _, err := sess.GetHistoryPage(runCtx, "turn_missing", 10); !errors.Is(err, ErrTurnNotFound) {
+		t.Fatalf("missing beforeTurn err = %v, want ErrTurnNotFound", err)
 	}
 }

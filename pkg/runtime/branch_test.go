@@ -52,7 +52,7 @@ func TestForkConversationExternalContext(t *testing.T) {
 			rt, stop := start()
 			defer func() { stop() }()
 			send := func(id defs.ConversationID, text string) session.Snapshot {
-				sub, err := rt.Subscribe(ctx, id)
+				sub, err := rt.Subscribe(ctx, id, 0)
 				if err != nil {
 					t.Fatal(err)
 				}

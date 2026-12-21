@@ -142,6 +142,7 @@ func (s *serverImpl) buildRouter() http.Handler {
 	mux.HandleFunc("GET /api/v1/conversations", s.withAuth(s.handleListConversations))
 	mux.HandleFunc("POST /api/v1/conversations", s.withAuth(s.handleCreateConversation))
 	mux.HandleFunc("GET /api/v1/conversations/{id}", s.withAuth(s.handleGetConversation))
+	mux.HandleFunc("GET /api/v1/conversations/{id}/history", s.withAuth(s.handleGetHistoryPage))
 	mux.HandleFunc("PUT /api/v1/conversations/{id}/execution", s.withAuth(s.handleSetConversationExecution))
 	mux.HandleFunc("PATCH /api/v1/conversations/{id}", s.withAuth(s.handleUpdateConversation))
 	mux.HandleFunc("POST /api/v1/conversations/{id}/compact", s.withAuth(s.handleCompactContext))
@@ -262,6 +263,34 @@ func (s *serverImpl) handleGetConversation(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	writeJSON(w, http.StatusOK, snap)
+}
+
+func parsePositiveLimit(raw string, fallback, maxLimit int) int {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return fallback
+	}
+	return min(n, maxLimit)
+}
+
+func (s *serverImpl) handleGetHistoryPage(w http.ResponseWriter, r *http.Request) {
+	id := defs.ConversationID(r.PathValue("id"))
+	beforeTurn := defs.TurnID(strings.TrimSpace(r.URL.Query().Get("before_turn")))
+	limit := parsePositiveLimit(r.URL.Query().Get("limit"), 20, 200)
+	page, err := s.opt.Runtime.GetHistoryPage(r.Context(), id, beforeTurn, limit)
+	if err != nil {
+		if errors.Is(err, runtime.ErrConversationNotFound) || errors.Is(err, session.ErrTurnNotFound) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, page)
 }
 
 func (s *serverImpl) handleSubmitMessage(w http.ResponseWriter, r *http.Request) {
@@ -574,7 +603,8 @@ func (s *serverImpl) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	convID := defs.ConversationID(r.URL.Query().Get("conversation_id"))
-	sub, err := s.opt.Runtime.Subscribe(r.Context(), convID)
+	turnLimit := parsePositiveLimit(r.URL.Query().Get("turn_limit"), 0, 200)
+	sub, err := s.opt.Runtime.Subscribe(r.Context(), convID, turnLimit)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
 		return

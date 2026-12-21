@@ -73,6 +73,8 @@ type Runtime interface {
 	GetAttachment(context.Context, defs.ConversationID, string) (defs.Attachment, []byte, error)
 	// GetSnapshot 返回指定对话根 Session 的完整历史与状态。
 	GetSnapshot(ctx context.Context, id defs.ConversationID) (session.Snapshot, error)
+	// GetHistoryPage 按完整轮次分页读取早于 beforeTurnID 的历史轮次与记录。
+	GetHistoryPage(ctx context.Context, id defs.ConversationID, beforeTurnID defs.TurnID, limit int) (session.HistoryPage, error)
 	// SubmitInput 向指定对话提交用户输入（支持幂等标识、normal / steer / interrupt、推理强度与附件）。
 	SubmitInput(ctx context.Context, id defs.ConversationID, req SubmitInputRequest) (session.SubmitResult, error)
 	// ResumePendingInputs 在重启恢复或暂停后显式启动指定会话的队首待处理消息。
@@ -89,8 +91,8 @@ type Runtime interface {
 	Interrupt(ctx context.Context, id defs.ConversationID) error
 	// ResolveApproval 响应指定对话的一条高危工具审批请求。
 	ResolveApproval(ctx context.Context, id defs.ConversationID, approvalID string, approved bool) error
-	// Subscribe 订阅指定对话的实时事件流。
-	Subscribe(ctx context.Context, id defs.ConversationID) (*session.Subscription, error)
+	// Subscribe 订阅指定对话的实时事件流；turnLimit > 0 时首帧快照只包含最近 turnLimit 个完整轮次。
+	Subscribe(ctx context.Context, id defs.ConversationID, turnLimit int) (*session.Subscription, error)
 }
 
 // RuntimeOpt 是创建 Runtime 所需的只读配置。
@@ -470,6 +472,14 @@ func (r *runtimeImpl) GetSnapshot(ctx context.Context, id defs.ConversationID) (
 	return rec.session.GetSnapshot(ctx)
 }
 
+func (r *runtimeImpl) GetHistoryPage(ctx context.Context, id defs.ConversationID, beforeTurnID defs.TurnID, limit int) (session.HistoryPage, error) {
+	rec, err := r.getConversation(ctx, id)
+	if err != nil {
+		return session.HistoryPage{}, err
+	}
+	return rec.session.GetHistoryPage(ctx, beforeTurnID, limit)
+}
+
 func (r *runtimeImpl) GetAttachment(ctx context.Context, id defs.ConversationID, fileID string) (defs.Attachment, []byte, error) {
 	rec, err := r.getConversation(ctx, id)
 	if err != nil {
@@ -615,12 +625,12 @@ func (r *runtimeImpl) ResolveApproval(ctx context.Context, id defs.ConversationI
 	return rec.session.ResolveApproval(ctx, approvalID, approved)
 }
 
-func (r *runtimeImpl) Subscribe(ctx context.Context, id defs.ConversationID) (*session.Subscription, error) {
+func (r *runtimeImpl) Subscribe(ctx context.Context, id defs.ConversationID, turnLimit int) (*session.Subscription, error) {
 	rec, err := r.getConversation(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	return rec.session.Subscribe(ctx)
+	return rec.session.Subscribe(ctx, turnLimit)
 }
 
 func (r *runtimeImpl) restoreConversations(ctx context.Context) error {

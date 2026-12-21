@@ -39,6 +39,8 @@ var (
 	ErrPendingInputInvalidText = errors.New("消息内容不能为空")
 	// ErrPendingInputStateConflict 表示当前轮次、引擎能力或附件限制不允许执行该队列操作。
 	ErrPendingInputStateConflict = errors.New("当前状态不允许对该消息执行此操作")
+	// ErrTurnNotFound 表示分页查询指定的边界轮次不存在。
+	ErrTurnNotFound = errors.New("未找到指定轮次")
 )
 
 // PendingInputKind 区分待处理消息会在当前轮读取还是在后续轮次执行。
@@ -130,8 +132,18 @@ type Snapshot struct {
 	Items            []*defs.Item            `json:"items"`
 	DraftItems       []*defs.Item            `json:"draft_items"`
 	Turns            []defs.TurnRecord       `json:"turns,omitempty"`
+	HasMoreHistory   bool                    `json:"has_more_history,omitempty"`
+	TotalTurns       int                     `json:"total_turns,omitempty"`
 	PendingApprovals []*defs.ApprovalRequest `json:"pending_approvals,omitempty"`
 	MCPServers       []agent.MCPServerStatus `json:"mcp_servers,omitempty"`
+}
+
+// HistoryPage 表示按完整轮次分页返回的一段历史记录。
+type HistoryPage struct {
+	Turns          []defs.TurnRecord `json:"turns"`
+	Items          []*defs.Item      `json:"items"`
+	HasMoreHistory bool              `json:"has_more_history"`
+	TotalTurns     int               `json:"total_turns"`
 }
 
 // Subscription 表示在同一事件循环步中原子建立的初始快照与后续连续事件流。
@@ -190,10 +202,12 @@ type Session interface {
 	GetAttachment(context.Context, string) (defs.Attachment, error)
 	// GetSnapshot 返回当前历史条目与运行状态快照（深拷贝 Item 防止外部篡改）。
 	GetSnapshot(ctx context.Context) (Snapshot, error)
+	// GetHistoryPage 按完整轮次向上分页读取早于 beforeTurnID 的历史轮次与记录。
+	GetHistoryPage(ctx context.Context, beforeTurnID defs.TurnID, limit int) (HistoryPage, error)
 	// DiscoverMCPServer 在空闲原生会话中执行单个 MCP 服务的只读发现；同服务并发请求返回 ErrMCPDiscoveryBusy，新轮次或引擎切换会中止并废弃进行中的发现。
 	DiscoverMCPServer(ctx context.Context, server extension.MCPServer) (agent.MCPServerStatus, error)
-	// Subscribe 订阅实时事件流；调用方不用时须调用 Unsubscribe 释放。
-	Subscribe(ctx context.Context) (*Subscription, error)
+	// Subscribe 订阅实时事件流；turnLimit > 0 时首帧快照只携带最近 turnLimit 个完整轮次；调用方不用时须调用 Unsubscribe 释放。
+	Subscribe(ctx context.Context, turnLimit int) (*Subscription, error)
 }
 
 // ==================== 内部事件与请求 ====================
@@ -341,9 +355,24 @@ type snapshotRequest struct {
 
 func (snapshotRequest) isSessionRequest() {}
 
+type historyPageReply struct {
+	page HistoryPage
+	err  error
+}
+
+// historyPageRequest 按轮次边界向事件循环读取更早历史。
+type historyPageRequest struct {
+	beforeTurnID defs.TurnID
+	limit        int
+	reply        chan historyPageReply
+}
+
+func (historyPageRequest) isSessionRequest() {}
+
 type subscribeRequest struct {
-	canceled <-chan struct{}
-	reply    chan *Subscription
+	turnLimit int
+	canceled  <-chan struct{}
+	reply     chan *Subscription
 }
 
 func (subscribeRequest) isSessionRequest() {}
@@ -865,9 +894,24 @@ func (s *sessionImpl) GetSnapshot(ctx context.Context) (Snapshot, error) {
 	return waitForSessionReply(ctx, reply, s.stopped)
 }
 
-func (s *sessionImpl) Subscribe(ctx context.Context) (*Subscription, error) {
+func (s *sessionImpl) GetHistoryPage(ctx context.Context, beforeTurnID defs.TurnID, limit int) (HistoryPage, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	reply := make(chan historyPageReply, 1)
+	if err := s.sendRequest(ctx, historyPageRequest{beforeTurnID: beforeTurnID, limit: limit, reply: reply}); err != nil {
+		return HistoryPage{}, err
+	}
+	res, err := waitForSessionReply(ctx, reply, s.stopped)
+	if err != nil {
+		return HistoryPage{}, err
+	}
+	return res.page, res.err
+}
+
+func (s *sessionImpl) Subscribe(ctx context.Context, turnLimit int) (*Subscription, error) {
 	reply := make(chan *Subscription)
-	if err := s.sendRequest(ctx, subscribeRequest{canceled: ctx.Done(), reply: reply}); err != nil {
+	if err := s.sendRequest(ctx, subscribeRequest{turnLimit: turnLimit, canceled: ctx.Done(), reply: reply}); err != nil {
 		return nil, err
 	}
 	return waitForSessionReply(ctx, reply, s.stopped)
@@ -1092,7 +1136,11 @@ func (s *sessionImpl) handleRequest(ctx context.Context, req sessionRequest, sto
 		}
 		r.reply <- defs.Attachment{}
 	case snapshotRequest:
-		r.reply <- s.buildSnapshot()
+		r.reply <- s.buildSnapshot(0)
+
+	case historyPageRequest:
+		page, err := s.buildHistoryPage(r.beforeTurnID, r.limit)
+		r.reply <- historyPageReply{page: page, err: err}
 
 	case subscribeRequest:
 		// 在同一事件循环步内原子注册订阅并捕获当前快照，保证后续事件严格从 Snapshot.EventSeq + 1 开始。
@@ -1100,7 +1148,7 @@ func (s *sessionImpl) handleRequest(ctx context.Context, req sessionRequest, sto
 		id := s.nextSubID
 		ch := make(chan SessionEvent, 64)
 		s.subscribers[id] = ch
-		snap := s.buildSnapshot()
+		snap := s.buildSnapshot(r.turnLimit)
 		sub := &Subscription{
 			Snapshot: snap,
 			Events:   ch,
@@ -1446,8 +1494,66 @@ func (s *sessionImpl) getContextBudget() *agent.ContextBudget {
 	return &budget
 }
 
-func (s *sessionImpl) buildSnapshot() Snapshot {
-	itemsCopy := cloneItems(s.history)
+func (s *sessionImpl) buildHistoryPage(beforeTurnID defs.TurnID, limit int) (HistoryPage, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	total := len(s.turns)
+	endIdx := total
+	if beforeTurnID != "" {
+		endIdx = slices.IndexFunc(s.turns, func(t defs.TurnRecord) bool { return t.TurnID == beforeTurnID })
+		if endIdx < 0 {
+			return HistoryPage{}, ErrTurnNotFound
+		}
+	}
+	startIdx := max(0, endIdx-limit)
+	turns := slices.Clone(s.turns[startIdx:endIdx])
+	items := filterItemsForTurns(s.history, turns, startIdx == 0)
+	return HistoryPage{
+		Turns:          turns,
+		Items:          items,
+		HasMoreHistory: startIdx > 0,
+		TotalTurns:     total,
+	}, nil
+}
+
+func filterItemsForTurns(history []*defs.Item, turns []defs.TurnRecord, includeOrphans bool) []*defs.Item {
+	if len(turns) == 0 && !includeOrphans {
+		return []*defs.Item{}
+	}
+	included := make(map[defs.TurnID]struct{}, len(turns))
+	for _, t := range turns {
+		included[t.TurnID] = struct{}{}
+	}
+	out := make([]*defs.Item, 0, len(turns)*4)
+	for _, item := range history {
+		if item.TurnID == "" {
+			if includeOrphans {
+				out = append(out, cloneItem(item))
+			}
+			continue
+		}
+		if _, ok := included[item.TurnID]; ok {
+			out = append(out, cloneItem(item))
+		}
+	}
+	return out
+}
+
+func (s *sessionImpl) buildSnapshot(turnLimit int) Snapshot {
+	totalTurns := len(s.turns)
+	var turnsCopy []defs.TurnRecord
+	var itemsCopy []*defs.Item
+	hasMore := false
+	if turnLimit > 0 && totalTurns > turnLimit {
+		startIdx := totalTurns - turnLimit
+		turnsCopy = slices.Clone(s.turns[startIdx:])
+		itemsCopy = filterItemsForTurns(s.history, turnsCopy, false)
+		hasMore = true
+	} else {
+		turnsCopy = slices.Clone(s.turns)
+		itemsCopy = cloneItems(s.history)
+	}
 	drafts := make([]*defs.Item, 0, len(s.draftOrder))
 	for _, id := range s.draftOrder {
 		if d, ok := s.drafts[id]; ok {
@@ -1480,7 +1586,9 @@ func (s *sessionImpl) buildSnapshot() Snapshot {
 		PendingInputs:    s.snapshotPendingInputs(),
 		Items:            itemsCopy,
 		DraftItems:       drafts,
-		Turns:            slices.Clone(s.turns),
+		Turns:            turnsCopy,
+		HasMoreHistory:   hasMore,
+		TotalTurns:       totalTurns,
 		PendingApprovals: approvals,
 		MCPServers:       s.snapshotMCPStatuses(),
 	}

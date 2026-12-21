@@ -78,7 +78,7 @@ func TestRuntimeLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateConversation: %v", err)
 	}
-	sub, err := rt.Subscribe(context.Background(), conv.ID)
+	sub, err := rt.Subscribe(context.Background(), conv.ID, 0)
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -130,7 +130,7 @@ func TestRuntimeRestoreAndApproval(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateConversation: %v", err)
 	}
-	sub, err := rt1.Subscribe(context.Background(), conv.ID)
+	sub, err := rt1.Subscribe(context.Background(), conv.ID, 0)
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -313,7 +313,7 @@ func TestRuntimeExternalHarnessAndThreadPersist(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateConversationWithHarness: %v", err)
 	}
-	sub, err := rt1.Subscribe(context.Background(), conv.ID)
+	sub, err := rt1.Subscribe(context.Background(), conv.ID, 0)
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
@@ -391,7 +391,7 @@ func TestExternalThreadWriteRetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sub, err := rt.Subscribe(ctx, conv.ID)
+	sub, err := rt.Subscribe(ctx, conv.ID, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -653,7 +653,7 @@ func TestConversationExecutionSwitch(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			sub, err := rt.Subscribe(ctx, c.ID)
+			sub, err := rt.Subscribe(ctx, c.ID, 0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -694,7 +694,7 @@ func TestConversationExecutionSwitch(t *testing.T) {
 			sub.Unsubscribe()
 			stop()
 			rt, stop = start()
-			sub, err = rt.Subscribe(ctx, c.ID)
+			sub, err = rt.Subscribe(ctx, c.ID, 0)
 			if err != nil {
 				t.Fatal(err)
 			}

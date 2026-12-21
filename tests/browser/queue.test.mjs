@@ -1233,3 +1233,110 @@ test('P1：消息幂等重试（含附件防重）与服务重启后队列恢复
   assert.equal(keepBody, 'KEEP_AFTER_RESTART');
   assert.deepEqual(errors, []);
 });
+
+test('P1：长会话首帧分页、按需加载更早轮次、压缩与分支及重连滚动保持', { timeout: 30000 }, async t => {
+  const model = await startControlledOpenAI(t);
+  t.after(() => model.releaseAll());
+  const { url, dir, browser, restart } = await launchQueueHost(t, model.url);
+
+  // 预置 45 轮长会话（第 15 轮包含上下文压缩摘要），随后重启让服务端恢复该会话。
+  const convID = 'conv_paged_long';
+  const sessID = 'sess_paged_long';
+  const convDir = path.join(dir, '.aura', 'conversations', convID);
+  await mkdir(convDir, { recursive: true });
+  const baseTime = Date.now() - 45 * 60000;
+  await writeFile(path.join(convDir, 'metadata.jsonl'), JSON.stringify({
+    ordinal: 1,
+    payload: { id: convID, title: '长会话分页', root_session_id: sessID, harness_id: 'builtin', created_at: baseTime, updated_at: baseTime + 45 * 60000 },
+  }) + '\n');
+  const itemLines = [];
+  const turnLines = [];
+  let itemOrd = 1;
+  let turnOrd = 1;
+  for (let i = 1; i <= 45; i++) {
+    const turnID = `turn_${String(i).padStart(2, '0')}`;
+    const t0 = baseTime + i * 60000;
+    turnLines.push(JSON.stringify({
+      ordinal: turnOrd++,
+      payload: { compaction: i === 15, turn_id: turnID, status: 'completed', started_at: t0, updated_at: t0 + 1000 },
+    }));
+    if (i === 15) {
+      itemLines.push(JSON.stringify({
+        ordinal: itemOrd++,
+        payload: { id: 'item_15_sum', turn_id: turnID, kind: 'context_summary', created_at: t0 + 500, context_summary: { through_item_id: 'item_14_a', text: '第 15 轮压缩摘要内容' } },
+      }));
+    } else {
+      itemLines.push(JSON.stringify({
+        ordinal: itemOrd++,
+        payload: { id: `item_${i}_u`, turn_id: turnID, kind: 'message', created_at: t0, message: { role: 'user', text: `第 ${i} 轮提问` } },
+      }));
+      itemLines.push(JSON.stringify({
+        ordinal: itemOrd++,
+        payload: { id: `item_${i}_a`, turn_id: turnID, kind: 'message', created_at: t0 + 800, message: { role: 'assistant', text: `第 ${i} 轮详细回复\n` + '补充分析内容。'.repeat(20) } },
+      }));
+    }
+  }
+  await writeFile(path.join(convDir, `${sessID}.jsonl`), itemLines.join('\n') + '\n');
+  await writeFile(path.join(convDir, `${sessID}_turns.jsonl`), turnLines.join('\n') + '\n');
+  await restart();
+
+  const page = await browser.newPage({ serviceWorkers: 'block', viewport: { width: 1280, height: 830 } });
+  const errors = [];
+  page.on('pageerror', err => errors.push(err.message));
+  page.setDefaultTimeout(6000);
+
+  await page.goto(url);
+  await page.waitForFunction(() => document.querySelector('#crumb').textContent === '长会话分页');
+  await page.waitForFunction(() => window.auraGetSessionContext()?.queueSynced);
+
+  // 1. 首帧仅渲染最近 20 轮（turn_26..turn_45），展示加载更早对话入口。
+  assert.equal(await page.locator('#timeline .chat-turn').count(), 20);
+  await page.locator('#loadOlderHistoryBtn').getByText('已显示 20 / 45 轮').waitFor();
+  assert.equal(await page.locator('#chat-turn-turn_15').count(), 0);
+  await page.locator('#chat-turn-turn_45').waitFor();
+
+  // 2. 滚到顶部点击「加载更早对话」：加载 turn_06..turn_25（含第 15 轮压缩摘要），保持阅读位置不跳回底部。
+  await page.evaluate(() => { document.querySelector('#conversation').scrollTop = 0; });
+  await page.locator('#loadOlderHistoryBtn').click();
+  await page.locator('#loadOlderHistoryBtn').getByText('已显示 40 / 45 轮').waitFor();
+  assert.equal(await page.locator('#timeline .chat-turn').count(), 40);
+  await page.locator('#chat-turn-turn_15').getByText('第 15 轮压缩摘要内容').waitFor({ state: 'attached' });
+  const scrollStateAfterLoad = await page.evaluate(() => {
+    const c = document.querySelector('#conversation');
+    return { top: c.scrollTop, bottomDist: c.scrollHeight - c.clientHeight - c.scrollTop, jumpHidden: document.querySelector('#jumpLatest').hidden };
+  });
+  assert.ok(scrollStateAfterLoad.top > 500, 'scrollTop must shift down by prepended height');
+  assert.ok(scrollStateAfterLoad.bottomDist > 100, 'must not jump to bottom when loading older turns');
+  assert.equal(scrollStateAfterLoad.jumpHidden, false);
+
+  // 3. 在已展开 40 轮且停留在中部阅读时重连 WebSocket：保持 40 轮窗口与当前阅读位置。
+  const savedTop = scrollStateAfterLoad.top;
+  await page.evaluate(() => window.auraResyncSession('conv_paged_long'));
+  await page.waitForFunction(() => window.auraGetSessionContext()?.queueSynced);
+  assert.equal(await page.locator('#timeline .chat-turn').count(), 40);
+  const topAfterResync = await page.evaluate(() => document.querySelector('#conversation').scrollTop);
+  assert.ok(Math.abs(topAfterResync - savedTop) < 40, `expected scrollTop near ${savedTop}, got ${topAfterResync}`);
+
+  // 4. 在分页加载出的旧轮次（第 14 轮）上发起「从此处分支」，验证新分支成功打开且截止到第 14 轮。
+  await page.locator('#chat-turn-turn_14').getByRole('button', { name: '从此处分支' }).click();
+  await page.waitForFunction(() => window.auraGetSessionContext()?.convId !== 'conv_paged_long' && window.auraGetSessionContext()?.queueSynced);
+  await page.locator('#timeline').getByText('第 14 轮提问').waitFor();
+  assert.equal(await page.locator('#timeline').getByText('第 16 轮提问').count(), 0);
+
+  // 5. 切回原长会话，连续加载直至全部 45 轮加载完成，入口消失，点击「回到最新消息」回到底部。
+  await page.locator('#history').getByRole('button', { name: '长会话分页', exact: true }).click();
+  await page.waitForFunction(() => window.auraGetSessionContext()?.convId === 'conv_paged_long' && window.auraGetSessionContext()?.queueSynced);
+  assert.equal(await page.locator('#timeline .chat-turn').count(), 20);
+  await page.locator('#loadOlderHistoryBtn').click();
+  await page.locator('#loadOlderHistoryBtn').getByText('已显示 40 / 45 轮').waitFor();
+  await page.locator('#loadOlderHistoryBtn').click();
+  await page.waitForFunction(() => document.querySelectorAll('#timeline .chat-turn').length === 45);
+  assert.equal(await page.locator('#historyLoader').count(), 0);
+  await page.locator('#chat-turn-turn_01').getByText('第 1 轮提问').waitFor({ state: 'attached' });
+  await page.getByRole('button', { name: '回到最新消息' }).click();
+  assert.ok(await page.evaluate(() => {
+    const c = document.querySelector('#conversation');
+    return c.scrollHeight - c.clientHeight - c.scrollTop < 10;
+  }));
+  assert.deepEqual(errors, []);
+});

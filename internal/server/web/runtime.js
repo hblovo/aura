@@ -441,7 +441,18 @@ $("jumpLatest").onclick = () => {
 
 new ResizeObserver(scrollToLatestIfFollowing).observe(chatPane);
 
+const INITIAL_HISTORY_TURNS = 20;
+const HISTORY_PAGE_SIZE = 20;
+let hasMoreHistory = false;
+let totalTurnsCount = 0;
+let oldestLoadedTurnID = "";
+let loadedTurnsCount = 0;
+let loadingOlderHistory = false;
+let lastRenderedConvID = "";
+const draftElMap = new Map();
+
 const rawMarkdownMap = new WeakMap();
+const renderedMarkdownMap = new WeakMap();
 const pendingRenderFrames = new WeakMap();
 
 function renderMarkdownInto(el, rawText, immediate = false) {
@@ -450,6 +461,8 @@ function renderMarkdownInto(el, rawText, immediate = false) {
   const paint = () => {
     pendingRenderFrames.delete(el);
     const latest = rawMarkdownMap.get(el) || "";
+    if (renderedMarkdownMap.get(el) === latest) return;
+    renderedMarkdownMap.set(el, latest);
     if (!latest) {
       el.textContent = "";
       return;
@@ -519,22 +532,24 @@ function ensureThinkingBlock(div, openByDefault, live) {
   return details;
 }
 
-function getChatTurn(turnID) {
-  if (!turnID) return $("timeline");
+function getChatTurn(turnID, container = $("timeline"), turnMap = null) {
+  if (!turnID) return container;
+  if (turnMap && turnMap.has(turnID)) return turnMap.get(turnID);
   const id = "chat-turn-" + turnID;
-  let group = $(id);
+  let group = turnMap ? null : $(id);
   if (!group) {
     group = document.createElement("div");
     group.id = id;
     group.className = "chat-turn";
-    $("timeline").append(group);
+    container.append(group);
   }
+  if (turnMap) turnMap.set(turnID, group);
   return group;
 }
 
-function renderTurnActions(turn) {
+function renderTurnActions(turn, container = $("timeline"), turnMap = null) {
   if (!turn.turn_id || turn.status === "running") return;
-  const group = getChatTurn(turn.turn_id);
+  const group = getChatTurn(turn.turn_id, container, turnMap);
   if (group.querySelector(".turn-actions")) return;
   const actions = document.createElement("div");
   actions.className = "turn-actions";
@@ -628,15 +643,23 @@ function renderTurnActions(turn) {
 
 function renderDelta(timeline, itemId, delta, deltaKind) {
   if (!itemId || !delta) return;
-  let div = timeline.querySelector(`[data-item-id="${CSS.escape(itemId)}"]`);
+  let div = draftElMap.get(itemId);
+  if (div && !div.isConnected) {
+    draftElMap.delete(itemId);
+    div = null;
+  }
+  if (!div) div = timeline.querySelector(`[data-item-id="${CSS.escape(itemId)}"]`);
   if (!div) {
     div = document.createElement("div");
     div.className = "msg assistant";
     div.dataset.itemId = itemId;
     div.dataset.draft = "true";
     timeline.appendChild(div);
+    draftElMap.set(itemId, div);
   } else if (!div.dataset.draft) {
     return;
+  } else {
+    draftElMap.set(itemId, div);
   }
 
   if (deltaKind === "reasoning") {
@@ -657,9 +680,10 @@ function renderDelta(timeline, itemId, delta, deltaKind) {
   }
 }
 
-function renderItem(item) {
-  const timeline = getChatTurn(item.turn_id);
-  const existing = item.id ? timeline.querySelector(`[data-item-id="${CSS.escape(item.id)}"]`) : null;
+function renderItem(item, container = $("timeline"), turnMap = null, bulk = false) {
+  const timeline = getChatTurn(item.turn_id, container, turnMap);
+  const existing = bulk ? null : (item.id ? (draftElMap.get(item.id) || timeline.querySelector(`[data-item-id="${CSS.escape(item.id)}"]`)) : null);
+  const draftAnchor = bulk ? null : timeline.querySelector("[data-draft]");
   if (item.kind === "message" && item.message) {
     let div = existing;
     if (!div) {
@@ -668,12 +692,17 @@ function renderItem(item) {
     }
     const isUser = item.message.role === "user";
     div.className = "msg " + (isUser ? "user" : "assistant");
-    if (!existing || div.dataset.draft) timeline.insertBefore(div, timeline.querySelector("[data-draft]"));
+    if (bulk) {
+      timeline.append(div);
+    } else if (!existing || div.dataset.draft) {
+      timeline.insertBefore(div, draftAnchor);
+    }
     delete div.dataset.draft;
+    if (item.id) draftElMap.delete(item.id);
     if (isUser) {
       div.textContent = item.message.text || "";
     } else {
-      const prevThinking = div.querySelector(":scope > .thinking");
+      const prevThinking = bulk ? null : div.querySelector(":scope > .thinking");
       const preserveOpen = prevThinking?.dataset.userToggled === "true" && prevThinking.open;
       div.replaceChildren();
       if (item.message.reasoning) {
@@ -684,7 +713,7 @@ function renderItem(item) {
       const { body } = ensureAssistantParts(div);
       renderMarkdownInto(body, item.message.text || "", true);
     }
-    renderAttachments(div,activeConvId,item.message.attachments);
+    renderAttachments(div, activeConvId, item.message.attachments);
   } else if (existing) {
     return;
   } else if (item.kind === "context_summary" && item.context_summary) {
@@ -706,8 +735,9 @@ function renderItem(item) {
     const pre = document.createElement("pre");
     pre.textContent = JSON.stringify(item.tool_call.arguments, null, 2);
     details.append(summary, pre);
-    timeline.insertBefore(details, timeline.querySelector("[data-draft]"));
-    if (currentStatus === "running") setPhase(`正在执行工具 ${item.tool_call.name}…`);
+    if (bulk) timeline.append(details);
+    else timeline.insertBefore(details, draftAnchor);
+    if (!bulk && currentStatus === "running") setPhase(`正在执行工具 ${item.tool_call.name}…`);
   } else if (item.kind === "tool_result" && item.tool_result) {
     const details = document.createElement("details");
     details.className = "tool";
@@ -718,14 +748,111 @@ function renderItem(item) {
     const pre = document.createElement("pre");
     pre.textContent = item.tool_result.output;
     details.append(summary, pre);
-    timeline.insertBefore(details, timeline.querySelector("[data-draft]"));
-    if (currentStatus === "running") setPhase("正在汇总工具结果…");
+    if (bulk) timeline.append(details);
+    else timeline.insertBefore(details, draftAnchor);
+    if (!bulk && currentStatus === "running") setPhase("正在汇总工具结果…");
   } else if (item.kind === "error" && item.error) {
     const div = document.createElement("div");
     div.className = "msg error";
     if (item.id) div.dataset.itemId = item.id;
     div.textContent = "Error: " + item.error.message;
-    timeline.insertBefore(div, timeline.querySelector("[data-draft]"));
+    if (bulk) timeline.append(div);
+    else timeline.insertBefore(div, draftAnchor);
+  }
+}
+
+function buildHistoryLoaderEl(errText = "") {
+  const wrap = document.createElement("div");
+  wrap.id = "historyLoader";
+  wrap.className = "history-loader";
+  const button = document.createElement("button");
+  button.type = "button";
+  button.id = "loadOlderHistoryBtn";
+  button.setAttribute("aria-label", "加载更早对话");
+  button.disabled = loadingOlderHistory;
+  button.textContent = loadingOlderHistory
+    ? "正在加载更早对话…"
+    : `加载更早对话（已显示 ${loadedTurnsCount} / ${totalTurnsCount} 轮）`;
+  button.onclick = () => loadOlderHistory();
+  wrap.append(button);
+  if (errText) {
+    const err = document.createElement("span");
+    err.className = "history-loader-err";
+    err.textContent = errText;
+    wrap.append(err);
+  }
+  return wrap;
+}
+
+function syncHistoryLoader(errText = "") {
+  const timeline = $("timeline");
+  const existing = $("historyLoader");
+  if (!hasMoreHistory) {
+    existing?.remove();
+    return;
+  }
+  const next = buildHistoryLoaderEl(errText);
+  if (existing) existing.replaceWith(next);
+  else timeline.prepend(next);
+}
+
+function renderBatchIntoFragment(turns, items) {
+  const frag = document.createDocumentFragment();
+  const turnMap = new Map();
+  for (const item of items || []) {
+    renderItem(item, frag, turnMap, true);
+  }
+  for (const turn of turns || []) {
+    renderTurnActions(turn, frag, turnMap);
+  }
+  return frag;
+}
+
+async function loadOlderHistory() {
+  if (!activeConvId || !hasMoreHistory || !oldestLoadedTurnID || loadingOlderHistory) return;
+  const convId = activeConvId;
+  const beforeTurn = oldestLoadedTurnID;
+  const gen = selectionVersion;
+  loadingOlderHistory = true;
+  syncHistoryLoader();
+  try {
+    const page = await api(
+      `/api/v1/conversations/${encodeURIComponent(convId)}/history?before_turn=${encodeURIComponent(beforeTurn)}&limit=${HISTORY_PAGE_SIZE}`,
+    );
+    if (activeConvId !== convId || gen !== selectionVersion) return;
+    const turns = page.turns || [];
+    const items = page.items || [];
+    const prevScrollHeight = chatPane.scrollHeight;
+    const prevScrollTop = chatPane.scrollTop;
+    trajectory.prepend(turns, items);
+    const frag = renderBatchIntoFragment(turns, items);
+    const loader = $("historyLoader");
+    const timeline = $("timeline");
+    if (loader && loader.parentNode === timeline) {
+      timeline.insertBefore(frag, loader.nextSibling);
+    } else {
+      timeline.prepend(frag);
+    }
+    hasMoreHistory = Boolean(page.has_more_history);
+    if (Number.isInteger(page.total_turns) && page.total_turns > totalTurnsCount) {
+      totalTurnsCount = page.total_turns;
+    }
+    if (turns.length > 0 && turns[0].turn_id) {
+      oldestLoadedTurnID = turns[0].turn_id;
+      loadedTurnsCount += turns.length;
+    }
+    loadingOlderHistory = false;
+    syncHistoryLoader();
+    const deltaH = chatPane.scrollHeight - prevScrollHeight;
+    chatPane.scrollTop = prevScrollTop + deltaH;
+    if (chatPane.scrollHeight - chatPane.clientHeight - chatPane.scrollTop > 36) {
+      $("jumpLatest").hidden = false;
+    }
+    trajectory.render();
+  } catch (err) {
+    if (activeConvId !== convId || gen !== selectionVersion) return;
+    loadingOlderHistory = false;
+    syncHistoryLoader("加载失败：" + (err?.message || "请重试"));
   }
 }
 
@@ -740,10 +867,18 @@ function applySnapshot(snap) {
   queuePaused = snap.status === "idle" && activePendingInputs.length > 0;
   queueSynced = true;
   runTrace = [];
-  $("timeline").replaceChildren();
-  (snap.items || []).forEach(renderItem);
+  draftElMap.clear();
+  hasMoreHistory = Boolean(snap.has_more_history);
+  totalTurnsCount = Number.isInteger(snap.total_turns) && snap.total_turns >= turns.length ? snap.total_turns : turns.length;
+  loadedTurnsCount = turns.length;
+  oldestLoadedTurnID = turns[0]?.turn_id || "";
+  loadingOlderHistory = false;
+  lastRenderedConvID = snap.conversation_id || activeConvId;
+
   trajectory.replace(turns, snap.items || []);
-  turns.forEach(renderTurnActions);
+  const frag = renderBatchIntoFragment(turns, snap.items || []);
+  if (hasMoreHistory) frag.prepend(buildHistoryLoaderEl());
+  $("timeline").replaceChildren(frag);
   let draftHasReasoning = false;
   let draftHasText = false;
   for (const item of snap.draft_items || []) {
@@ -776,7 +911,7 @@ function applySnapshot(snap) {
   notifySessionState();
   chatPane.scrollTop = readingTop;
   scrollToLatestIfFollowing();
-  pushTrace("snapshot", `已同步快照 (${(snap.items || []).length} 条记录, ${turns.length} 轮)`);
+  pushTrace("snapshot", `已同步快照 (${(snap.items || []).length} 条记录, ${turns.length}/${totalTurnsCount} 轮)`);
 }
 
 function teardownWS() {
@@ -823,7 +958,10 @@ function scheduleReconnect(convId, delayMs = 1200) {
 function connectWS(convId) {
   teardownWS();
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  const socket = new WebSocket(`${proto}//${location.host}/api/v1/ws?conversation_id=${encodeURIComponent(convId)}&token=${encodeURIComponent(token)}`);
+  const turnLimit = convId === lastRenderedConvID && loadedTurnsCount > INITIAL_HISTORY_TURNS
+    ? Math.min(200, loadedTurnsCount)
+    : INITIAL_HISTORY_TURNS;
+  const socket = new WebSocket(`${proto}//${location.host}/api/v1/ws?conversation_id=${encodeURIComponent(convId)}&token=${encodeURIComponent(token)}&turn_limit=${turnLimit}`);
   ws = socket;
   // 网络半开时可能既收不到首帧，也收不到关闭事件。
   reconnectTimer = setTimeout(() => scheduleReconnect(convId), 10000);
@@ -867,7 +1005,16 @@ function connectWS(convId) {
       queuePaused = false;
       activeTurnId = data.turn_id || "";
       activeTurnCompacting = Boolean(data.turn?.compaction);
-      if (data.turn) trajectory.recordTurn(data.turn);
+      if (data.turn) {
+        const existed = trajectory.turns.has(data.turn.turn_id);
+        trajectory.recordTurn(data.turn);
+        if (!existed) {
+          loadedTurnsCount++;
+          totalTurnsCount++;
+          if (!oldestLoadedTurnID) oldestLoadedTurnID = data.turn.turn_id;
+          if (hasMoreHistory) syncHistoryLoader();
+        }
+      }
       activeTurnStartedAt = data.turn?.started_at || Date.now();
       activePhase = data.turn?.compaction ? "正在压缩上下文…" : "正在等待模型响应…";
       pushTrace("turn_started", `开始轮次 ${String(data.turn_id || "").slice(0, 14)}`);
@@ -946,6 +1093,7 @@ function connectWS(convId) {
         activeMCPServers = activeMCPServers.map((s) => ({ ...s, live: false }));
       }
       for (const draft of $("timeline").querySelectorAll("[data-draft]")) draft.remove();
+      draftElMap.clear();
       scrollToLatestIfFollowing();
       pendingApprovals.clear();
       renderApprovals();
@@ -980,6 +1128,13 @@ function selectConversation(convId, rows) {
     contextBudget = undefined;
     lastBottom = 0;
     $("jumpLatest").hidden = true;
+    hasMoreHistory = false;
+    totalTurnsCount = 0;
+    oldestLoadedTurnID = "";
+    loadedTurnsCount = 0;
+    loadingOlderHistory = false;
+    lastRenderedConvID = "";
+    draftElMap.clear();
   }
   activeConvId = convId;
   try { sessionStorage.setItem("aura.selected", convId); } catch {}
