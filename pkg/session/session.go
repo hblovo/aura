@@ -1007,14 +1007,14 @@ func (s *sessionImpl) handleRequest(ctx context.Context, req sessionRequest, sto
 					r.reply <- submitReply{err: err}
 					return
 				}
+				s.handleTurnEvent(ctx, turnItemEvent{turnID: item.TurnID, item: item}, stopping)
 				if r.clientRequestID != "" {
+					s.seenClientRequests[r.clientRequestID] = struct{}{}
 					if err := s.persistInputRecord(ctx, inputLogRecord{Kind: inputLogConsumed, ClientRequestID: r.clientRequestID, TurnID: s.activeTurnID}); err != nil {
 						r.reply <- submitReply{err: err}
 						return
 					}
-					s.seenClientRequests[r.clientRequestID] = struct{}{}
 				}
-				s.handleTurnEvent(ctx, turnItemEvent{turnID: item.TurnID, item: item}, stopping)
 				r.reply <- submitReply{}
 				return
 			}

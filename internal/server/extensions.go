@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
 	"maps"
 	"net/http"
@@ -195,6 +196,14 @@ func (s *serverImpl) writePluginMutationError(w http.ResponseWriter, err error, 
 	}
 }
 
+func decodeStrictJSON(w http.ResponseWriter, r *http.Request, limit int64, dst any) error {
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, dst)
+}
+
 func (s *serverImpl) handleSetPluginEnabled(w http.ResponseWriter, r *http.Request) {
 	dir, _, ok := s.getExtensionPaths(w)
 	if !ok {
@@ -204,7 +213,7 @@ func (s *serverImpl) handleSetPluginEnabled(w http.ResponseWriter, r *http.Reque
 		Enabled *bool  `json:"enabled"`
 		Version string `json:"version"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil || body.Enabled == nil {
+	if err := decodeStrictJSON(w, r, 4096, &body); err != nil || body.Enabled == nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "缺少有效的插件启停参数"})
 		return
 	}
@@ -228,7 +237,7 @@ func (s *serverImpl) handleUpdatePlugin(w http.ResponseWriter, r *http.Request) 
 	var body struct {
 		Version string `json:"version"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil {
+	if err := decodeStrictJSON(w, r, 4096, &body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "无效的请求体"})
 		return
 	}

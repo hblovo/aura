@@ -555,16 +555,35 @@ func TestPluginUpdateAndUninstallHTTP(t *testing.T) {
 
 	var cat extensionCatalog
 	_ = json.Unmarshal(doReq(http.MethodGet, "/api/v1/extensions", nil).Body.Bytes(), &cat)
-	if len(cat.Plugins) != 1 || cat.Plugins[0].Source == nil || cat.Plugins[0].Source.Type != "local" {
-		t.Fatalf("expected plugin source metadata in extensions response: %+v", cat.Plugins)
+	if len(cat.Plugins) != 1 || cat.Plugins[0].Source == nil || cat.Plugins[0].Source.Type != "local" || cat.Plugins[0].Source.Location != "" {
+		t.Fatalf("expected sanitized local plugin source in extensions response: %+v", cat.Plugins)
 	}
 
-	// 缺少版本返回 400；过期版本返回 409。
+	// 缺少版本返回 400；多份 JSON 垃圾返回 400；过期版本返回 409。
 	if r := doReq(http.MethodPost, "/api/v1/extensions/plugins/helper/update", map[string]any{}); r.Code != http.StatusBadRequest {
 		t.Fatalf("update missing version = %d, want 400", r.Code)
 	}
+	junkReq := httptest.NewRequest(http.MethodPost, "/api/v1/extensions/plugins/helper/update", strings.NewReader(`{"version":"v1"}{"extra":true}`))
+	junkReq.Header.Set("Authorization", "Bearer secret")
+	junkRec := httptest.NewRecorder()
+	handler.ServeHTTP(junkRec, junkReq)
+	if junkRec.Code != http.StatusBadRequest {
+		t.Fatalf("update trailing json = %d, want 400", junkRec.Code)
+	}
 	if r := doReq(http.MethodPost, "/api/v1/extensions/plugins/helper/update", map[string]any{"version": "stale"}); r.Code != http.StatusConflict {
 		t.Fatalf("update stale version = %d, want 409", r.Code)
+	}
+
+	// 无变更更新返回 200 且 updated=false；损坏清单返回 422（不是 500）。
+	noopRec := doReq(http.MethodPost, "/api/v1/extensions/plugins/helper/update", map[string]any{"version": cat.Version})
+	var noopUpd extension.PluginUpdateResult
+	_ = json.Unmarshal(noopRec.Body.Bytes(), &noopUpd)
+	if noopRec.Code != http.StatusOK || noopUpd.Updated || noopUpd.CatalogVersion != cat.Version {
+		t.Fatalf("noop update = (%d, %+v)", noopRec.Code, noopUpd)
+	}
+	putFile(filepath.Join(src, ".aura-plugin", "plugin.yaml"), "name: [invalid")
+	if r := doReq(http.MethodPost, "/api/v1/extensions/plugins/helper/update", map[string]any{"version": cat.Version}); r.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("broken manifest update status = %d, want 422 (body=%s)", r.Code, r.Body.String())
 	}
 
 	// 本地插件升级到 1.1 后调用 HTTP update 成功。

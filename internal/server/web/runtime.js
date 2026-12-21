@@ -791,9 +791,29 @@ function syncHistoryLoader(errText = "") {
     existing?.remove();
     return;
   }
-  const next = buildHistoryLoaderEl(errText);
-  if (existing) existing.replaceWith(next);
-  else timeline.prepend(next);
+  if (!existing) {
+    timeline.prepend(buildHistoryLoaderEl(errText));
+    return;
+  }
+  // 原位更新按钮文本和禁用状态，避免新轮次开始时替换节点导致键盘焦点丢失。
+  const button = existing.querySelector("#loadOlderHistoryBtn");
+  if (button) {
+    button.disabled = loadingOlderHistory;
+    button.textContent = loadingOlderHistory
+      ? "正在加载更早对话…"
+      : `加载更早对话（已显示 ${loadedTurnsCount} / ${totalTurnsCount} 轮）`;
+  }
+  let err = existing.querySelector(".history-loader-err");
+  if (errText) {
+    if (!err) {
+      err = document.createElement("span");
+      err.className = "history-loader-err";
+      existing.append(err);
+    }
+    err.textContent = errText;
+  } else {
+    err?.remove();
+  }
 }
 
 function renderBatchIntoFragment(turns, items) {

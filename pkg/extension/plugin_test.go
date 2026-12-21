@@ -434,3 +434,72 @@ func TestPluginProvenanceSubpathUpdateRollbackAndUninstall(t *testing.T) {
 		t.Fatalf("double uninstall err = %v, want ErrPluginNotFound", err)
 	}
 }
+
+func TestPluginSecurityIdempotentUpdateAndReinstallState(t *testing.T) {
+	cfg := t.TempDir()
+
+	// 1. 拒绝以连字符或空白开头的 Git ref（防参数注入）。
+	for _, badRef := range []string{"--orphan", "-f", "main branch", "bad\nref"} {
+		if _, err := InstallPluginWithOptions(t.Context(), cfg, InstallPluginOpt{
+			Source: "https://example.com/repo.git",
+			Ref:    badRef,
+		}); err == nil {
+			t.Fatalf("expected invalid git ref error for %q", badRef)
+		}
+	}
+
+	// 2. 克隆失败错误不得泄露 URL 中的凭据或查询参数。
+	_, cloneErr := InstallPluginWithOptions(t.Context(), cfg, InstallPluginOpt{
+		Source: "https://alice:PRIVATE_SECRET@127.0.0.1:1/repo.git?token=PRIVATE_TOKEN",
+	})
+	if cloneErr == nil {
+		t.Fatal("expected clone error against unreachable port")
+	}
+	if strings.Contains(cloneErr.Error(), "PRIVATE_SECRET") || strings.Contains(cloneErr.Error(), "PRIVATE_TOKEN") {
+		t.Fatalf("git clone error leaked credentials: %v", cloneErr)
+	}
+
+	// 3. 本机插件安装后对外视图隐藏宿主机绝对路径；无变更更新返回 Updated=false 且目录版本不变。
+	src := t.TempDir()
+	writeTestFile(t, filepath.Join(src, ".aura-plugin", "plugin.yaml"), "name: localp\nversion: \"1.0\"\n")
+	writeTestFile(t, filepath.Join(src, "skills", "ping", "SKILL.md"), "---\nname: ping\ndescription: ping\n---\nPING\n")
+	if _, err := InstallPlugin(t.Context(), cfg, src); err != nil {
+		t.Fatal(err)
+	}
+	list, ver1, err := ListInstalledPlugins(cfg)
+	if err != nil || len(list) != 1 || list[0].Source == nil {
+		t.Fatalf("ListInstalledPlugins = (%+v, %v)", list, err)
+	}
+	if list[0].Source.Type != "local" || list[0].Source.Location != "" {
+		t.Fatalf("local plugin view must omit host path: %+v", list[0].Source)
+	}
+	noopUpd, err := UpdatePlugin(t.Context(), cfg, "localp", ver1)
+	if err != nil {
+		t.Fatalf("noop UpdatePlugin: %v", err)
+	}
+	if noopUpd.Updated || noopUpd.CatalogVersion != ver1 {
+		t.Fatalf("expected noop update (Updated=false, same version), got %+v (want ver %s)", noopUpd, ver1)
+	}
+
+	// 4. 上游清单损坏时 UpdatePlugin 返回 ErrInvalidCatalog（HTTP 422）并保留原文件。
+	writeTestFile(t, filepath.Join(src, ".aura-plugin", "plugin.yaml"), "name: [broken")
+	if _, err := UpdatePlugin(t.Context(), cfg, "localp", ver1); !errors.Is(err, ErrInvalidCatalog) {
+		t.Fatalf("broken manifest update err = %v, want ErrInvalidCatalog", err)
+	}
+	writeTestFile(t, filepath.Join(src, ".aura-plugin", "plugin.yaml"), "name: localp\nversion: \"1.0\"\n")
+
+	// 5. 停用后目录被外部删除，重新安装时必须清理残留 disabled 标记，默认处于启用态。
+	if _, err := SetPluginEnabled(cfg, "localp", false, ver1); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(cfg, "plugins", "localp")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := InstallPlugin(t.Context(), cfg, src); err != nil {
+		t.Fatalf("reinstall after manual removal: %v", err)
+	}
+	reinstalled, _, err := ListInstalledPlugins(cfg)
+	if err != nil || len(reinstalled) != 1 || !reinstalled[0].Enabled {
+		t.Fatalf("reinstalled plugin should start enabled, got %+v err=%v", reinstalled, err)
+	}
+}
