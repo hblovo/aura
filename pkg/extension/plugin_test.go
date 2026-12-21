@@ -3,8 +3,10 @@ package extension
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -309,4 +311,126 @@ func TestPluginToggleWriteFailureAndConcurrentSnapshotConsistency(t *testing.T) 
 			t.Fatal(err)
 		}
 	})
+}
+
+func runGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=Aura Test",
+		"GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=Aura Test",
+		"GIT_COMMITTER_EMAIL=test@example.com",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v failed: %v: %s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func TestPluginProvenanceSubpathUpdateRollbackAndUninstall(t *testing.T) {
+	cfg := t.TempDir()
+	repo := t.TempDir()
+
+	// 创建本地 Git 仓库，插件放在 plugins/tools 子目录，并在 v1 分支上提交。
+	runGit(t, repo, "init", "-b", "main")
+	pluginDir := filepath.Join(repo, "plugins", "tools")
+	writeTestFile(t, filepath.Join(pluginDir, ".aura-plugin", "plugin.yaml"), "name: tools\nversion: \"1.0.0\"\nskills: skills\n")
+	writeTestFile(t, filepath.Join(pluginDir, "skills", "check", "SKILL.md"), "---\nname: check\ndescription: v1 check\n---\nV1_BODY\n")
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "v1")
+	commitV1 := runGit(t, repo, "rev-parse", "HEAD")
+
+	// 1. 非法子路径必须被拒绝。
+	if _, err := InstallPluginWithOptions(t.Context(), cfg, InstallPluginOpt{
+		Source:  "file://" + repo,
+		Ref:     "main",
+		Subpath: "../escape",
+	}); err == nil {
+		t.Fatal("expected subpath traversal error")
+	}
+
+	// 2. 通过 ref + subpath 安装并记录完整来源元数据。
+	name, err := InstallPluginWithOptions(t.Context(), cfg, InstallPluginOpt{
+		Source:  "file://" + repo,
+		Ref:     "main",
+		Subpath: "plugins/tools",
+	})
+	if err != nil || name != "tools" {
+		t.Fatalf("InstallPluginWithOptions = (%q, %v), want tools", name, err)
+	}
+
+	installed, ver1, err := ListInstalledPlugins(cfg)
+	if err != nil || len(installed) != 1 {
+		t.Fatalf("ListInstalledPlugins = (%+v, %v)", installed, err)
+	}
+	src := installed[0].Source
+	if src == nil || src.Type != "git" || src.Ref != "main" || src.Subpath != "plugins/tools" || src.Commit != commitV1 {
+		t.Fatalf("unexpected plugin source: %+v", src)
+	}
+
+	// 3. 在仓库提交 v2（正常版本），更新应成功并更新版本与提交指纹，且保留插件停用状态。
+	if _, err := SetPluginEnabled(cfg, "tools", false, ver1); err != nil {
+		t.Fatal(err)
+	}
+	_, verDisabled, _ := ListInstalledPlugins(cfg)
+
+	writeTestFile(t, filepath.Join(pluginDir, ".aura-plugin", "plugin.yaml"), "name: tools\nversion: \"2.0.0\"\nskills: skills\n")
+	writeTestFile(t, filepath.Join(pluginDir, "skills", "check", "SKILL.md"), "---\nname: check\ndescription: v2 check\n---\nV2_BODY\n")
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "v2")
+	commitV2 := runGit(t, repo, "rev-parse", "HEAD")
+
+	upd, err := UpdatePlugin(t.Context(), cfg, "tools", verDisabled)
+	if err != nil {
+		t.Fatalf("UpdatePlugin v2: %v", err)
+	}
+	if !upd.Updated || upd.PreviousVersion != "1.0.0" || upd.Version != "2.0.0" || upd.PreviousCommit != commitV1 || upd.Commit != commitV2 {
+		t.Fatalf("unexpected update result: %+v", upd)
+	}
+	afterV2, _, _ := ListInstalledPlugins(cfg)
+	if afterV2[0].Enabled || afterV2[0].Version != "2.0.0" || afterV2[0].Source.Commit != commitV2 {
+		t.Fatalf("expected disabled state and v2 metadata preserved: %+v", afterV2[0])
+	}
+
+	// 重新启用后提交一个破坏性的 v3（无效 MCP 传输类型），更新必须失败并完整回滚到 v2。
+	if _, err := SetPluginEnabled(cfg, "tools", true, upd.CatalogVersion); err != nil {
+		t.Fatal(err)
+	}
+	_, verEnabled, _ := ListInstalledPlugins(cfg)
+	writeTestFile(t, filepath.Join(pluginDir, ".aura-plugin", "plugin.yaml"), "name: tools\nversion: \"3.0.0\"\nmcp_servers: [{id: bad, type: tcp}]\n")
+	runGit(t, repo, "add", ".")
+	runGit(t, repo, "commit", "-m", "v3 broken")
+
+	if _, err := UpdatePlugin(t.Context(), cfg, "tools", verEnabled); !errors.Is(err, ErrInvalidCatalog) {
+		t.Fatalf("expected ErrInvalidCatalog on broken v3, got %v", err)
+	}
+	afterRollback, verAfterRollback, _ := ListInstalledPlugins(cfg)
+	if afterRollback[0].Version != "2.0.0" || afterRollback[0].Source.Commit != commitV2 || !afterRollback[0].Enabled {
+		t.Fatalf("rollback failed: %+v", afterRollback[0])
+	}
+	body, err := os.ReadFile(filepath.Join(cfg, "plugins", "tools", "skills", "check", "SKILL.md"))
+	if err != nil || !strings.Contains(string(body), "V2_BODY") {
+		t.Fatalf("v2 file should remain intact after failed update: %q err=%v", string(body), err)
+	}
+
+	// 4. 卸载版本冲突返回 ErrVersionConflict；版本一致时清理目录和状态记录。
+	if _, err := UninstallPlugin(cfg, "tools", "stale-version"); !errors.Is(err, ErrVersionConflict) {
+		t.Fatalf("stale uninstall err = %v, want ErrVersionConflict", err)
+	}
+	if _, err := UninstallPlugin(cfg, "tools", verAfterRollback); err != nil {
+		t.Fatalf("UninstallPlugin: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(cfg, "plugins", "tools")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("plugin dir should be removed, stat err = %v", err)
+	}
+	remaining, _, err := ListInstalledPlugins(cfg)
+	if err != nil || len(remaining) != 0 {
+		t.Fatalf("expected 0 plugins after uninstall, got %+v err=%v", remaining, err)
+	}
+	if _, err := UninstallPlugin(cfg, "tools", ""); !errors.Is(err, ErrPluginNotFound) {
+		t.Fatalf("double uninstall err = %v, want ErrPluginNotFound", err)
+	}
 }

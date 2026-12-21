@@ -14,6 +14,8 @@ import (
 var (
 	// ErrPluginNotFound 表示目标插件未安装在用户插件目录中。
 	ErrPluginNotFound = errors.New("plugin not found")
+	// ErrPluginSourceMissing 表示插件缺少来源记录，无法自动更新。
+	ErrPluginSourceMissing = errors.New("plugin source metadata is missing")
 	// ErrVersionConflict 表示客户端提交的扩展目录版本已过期。
 	ErrVersionConflict = errors.New("extension catalog version conflict")
 	// ErrInvalidCatalog 表示候选扩展目录未通过校验。
@@ -99,19 +101,49 @@ type PluginInfo struct {
 	Description string `json:"description,omitempty"`
 }
 
-// InstalledPlugin 描述已安装插件的独立清单视图，包含状态、错误与所含能力摘要。
+// PluginSource 记录已安装插件的来源类型、引用与提交指纹，供可回滚更新使用。
+type PluginSource struct {
+	Type        string `json:"type"`
+	Location    string `json:"location,omitempty"`
+	Ref         string `json:"ref,omitempty"`
+	Subpath     string `json:"subpath,omitempty"`
+	Commit      string `json:"commit,omitempty"`
+	InstalledAt int64  `json:"installed_at,omitempty"`
+	UpdatedAt   int64  `json:"updated_at,omitempty"`
+}
+
+// InstallPluginOpt 描述插件安装源及可选的 Git 引用和子路径。
+type InstallPluginOpt struct {
+	Source  string
+	Ref     string
+	Subpath string
+}
+
+// PluginUpdateResult 描述一次插件更新前后的版本、提交与最新目录版本。
+type PluginUpdateResult struct {
+	ID              string `json:"id"`
+	PreviousVersion string `json:"previous_version,omitempty"`
+	Version         string `json:"version,omitempty"`
+	PreviousCommit  string `json:"previous_commit,omitempty"`
+	Commit          string `json:"commit,omitempty"`
+	Updated         bool   `json:"updated"`
+	CatalogVersion  string `json:"catalog_version"`
+}
+
+// InstalledPlugin 描述已安装插件的独立清单视图，包含状态、错误、来源与所含能力摘要。
 type InstalledPlugin struct {
-	ID                string   `json:"id"`
-	Name              string   `json:"name"`
-	Version           string   `json:"version,omitempty"`
-	Description       string   `json:"description,omitempty"`
-	Enabled           bool     `json:"enabled"`
-	Status            string   `json:"status"`
-	Error             string   `json:"error,omitempty"`
-	Skills            []string `json:"skills,omitempty"`
-	Hooks             []string `json:"hooks,omitempty"`
-	Servers           []string `json:"servers,omitempty"`
-	OverriddenServers []string `json:"overridden_servers,omitempty"`
+	ID                string        `json:"id"`
+	Name              string        `json:"name"`
+	Version           string        `json:"version,omitempty"`
+	Description       string        `json:"description,omitempty"`
+	Enabled           bool          `json:"enabled"`
+	Status            string        `json:"status"`
+	Error             string        `json:"error,omitempty"`
+	Source            *PluginSource `json:"source,omitempty"`
+	Skills            []string      `json:"skills,omitempty"`
+	Hooks             []string      `json:"hooks,omitempty"`
+	Servers           []string      `json:"servers,omitempty"`
+	OverriddenServers []string      `json:"overridden_servers,omitempty"`
 }
 
 // PluginToggleResult 表示插件启停完成后的生效状态与最新目录版本。

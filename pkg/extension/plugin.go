@@ -11,18 +11,21 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 )
 
 const pluginStateFileName = "plugins.json"
 
 type pluginStateFile struct {
-	Disabled []string `json:"disabled"`
+	Disabled []string                `json:"disabled"`
+	Sources  map[string]PluginSource `json:"sources,omitempty"`
 }
 
 func readManifest(dir string) (pluginManifest, error) {
@@ -74,8 +77,175 @@ func readManifest(dir string) (pluginManifest, error) {
 	return m, fmt.Errorf("%s: missing plugin manifest", dir)
 }
 
+func normalizePluginSubpath(raw string) (string, error) {
+	sub := strings.TrimSpace(raw)
+	if sub == "" || sub == "." {
+		return "", nil
+	}
+	clean := filepath.Clean(filepath.FromSlash(sub))
+	if !filepath.IsLocal(clean) || clean == "." {
+		return "", fmt.Errorf("invalid plugin subpath %q", raw)
+	}
+	return filepath.ToSlash(clean), nil
+}
+
+func sanitizeSourceForView(src PluginSource) *PluginSource {
+	cp := src
+	if cp.Type == "git" && cp.Location != "" {
+		if u, err := url.Parse(cp.Location); err == nil {
+			u.User = nil
+			u.RawQuery = ""
+			u.Fragment = ""
+			cp.Location = u.String()
+		}
+	}
+	return &cp
+}
+
+func isGitSource(raw string) bool {
+	return strings.HasPrefix(raw, "https://") || strings.HasPrefix(raw, "file://")
+}
+
+func resolvePluginSubdir(root, subpath string) (string, error) {
+	if subpath == "" {
+		return root, nil
+	}
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", err
+	}
+	candidate := filepath.Join(realRoot, filepath.FromSlash(subpath))
+	realCandidate, err := filepath.EvalSymlinks(candidate)
+	if err != nil {
+		return "", fmt.Errorf("plugin subpath %q: %w", subpath, err)
+	}
+	rel, err := filepath.Rel(realRoot, realCandidate)
+	if err != nil || !filepath.IsLocal(rel) {
+		return "", fmt.Errorf("plugin subpath %q escapes source root", subpath)
+	}
+	return realCandidate, nil
+}
+
+func copyPluginTree(ctx context.Context, src, dest, skipDir string) error {
+	return filepath.WalkDir(src, func(path string, e fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if e.IsDir() && (skipDir != "" && path == skipDir || e.Name() == ".git") {
+			return filepath.SkipDir
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		out := filepath.Join(dest, rel)
+		if e.IsDir() {
+			return os.Mkdir(out, 0700)
+		}
+		if !e.Type().IsRegular() {
+			return fmt.Errorf("unsupported plugin file %s", path)
+		}
+		return copyPluginFile(path, out)
+	})
+}
+
+func fetchPluginContent(ctx context.Context, stage, skipDir string, opt InstallPluginOpt) (string, PluginSource, error) {
+	source := strings.TrimSpace(opt.Source)
+	if source == "" {
+		return "", PluginSource{}, errors.New("plugin source is required")
+	}
+	ref := strings.TrimSpace(opt.Ref)
+	subpath, err := normalizePluginSubpath(opt.Subpath)
+	if err != nil {
+		return "", PluginSource{}, err
+	}
+	dest := filepath.Join(stage, "contents")
+
+	if isGitSource(source) {
+		repoDir := filepath.Join(stage, "repo")
+		cloneArgs := []string{"clone", "--depth", "1"}
+		if ref != "" {
+			cloneArgs = append(cloneArgs, "--branch", ref)
+		}
+		cloneArgs = append(cloneArgs, "--", source, repoDir)
+		cmd := exec.CommandContext(ctx, "git", cloneArgs...)
+		if output, err := cmd.CombinedOutput(); err != nil {
+			if ref == "" {
+				return "", PluginSource{}, fmt.Errorf("clone plugin: %w: %s", err, output)
+			}
+			// ref 为提交 SHA 时 --branch 不可用，回退为完整克隆后检出。
+			_ = os.RemoveAll(repoDir)
+			fullClone := exec.CommandContext(ctx, "git", "clone", "--", source, repoDir)
+			if out2, err2 := fullClone.CombinedOutput(); err2 != nil {
+				return "", PluginSource{}, fmt.Errorf("clone plugin: %w: %s", err2, out2)
+			}
+			checkout := exec.CommandContext(ctx, "git", "-C", repoDir, "checkout", "--detach", ref)
+			if out3, err3 := checkout.CombinedOutput(); err3 != nil {
+				return "", PluginSource{}, fmt.Errorf("checkout plugin ref %q: %w: %s", ref, err3, out3)
+			}
+		}
+		revOut, err := exec.CommandContext(ctx, "git", "-C", repoDir, "rev-parse", "HEAD").Output()
+		if err != nil {
+			return "", PluginSource{}, fmt.Errorf("read plugin commit: %w", err)
+		}
+		commit := strings.TrimSpace(string(revOut))
+		srcDir, err := resolvePluginSubdir(repoDir, subpath)
+		if err != nil {
+			return "", PluginSource{}, err
+		}
+		if _, err := readManifest(srcDir); err != nil {
+			return "", PluginSource{}, err
+		}
+		if err := copyPluginTree(ctx, srcDir, dest, ""); err != nil {
+			return "", PluginSource{}, err
+		}
+		return dest, PluginSource{
+			Type:     "git",
+			Location: source,
+			Ref:      ref,
+			Subpath:  subpath,
+			Commit:   commit,
+		}, nil
+	}
+
+	if ref != "" {
+		return "", PluginSource{}, errors.New("--ref is only supported for git plugin sources")
+	}
+	absSrc, err := filepath.Abs(source)
+	if err != nil {
+		return "", PluginSource{}, err
+	}
+	realSrc, err := filepath.EvalSymlinks(absSrc)
+	if err != nil {
+		return "", PluginSource{}, err
+	}
+	srcDir, err := resolvePluginSubdir(realSrc, subpath)
+	if err != nil {
+		return "", PluginSource{}, err
+	}
+	if _, err := readManifest(srcDir); err != nil {
+		return "", PluginSource{}, err
+	}
+	if err := copyPluginTree(ctx, srcDir, dest, skipDir); err != nil {
+		return "", PluginSource{}, err
+	}
+	return dest, PluginSource{
+		Type:     "local",
+		Location: realSrc,
+		Subpath:  subpath,
+	}, nil
+}
+
 // InstallPlugin 从本机目录或 HTTPS Git 仓库获取插件，校验后一次发布到用户插件目录。
 func InstallPlugin(ctx context.Context, dir, source string) (string, error) {
+	return InstallPluginWithOptions(ctx, dir, InstallPluginOpt{Source: source})
+}
+
+// InstallPluginWithOptions 支持指定 Git ref 和仓库子路径，并记录来源元数据以便更新。
+func InstallPluginWithOptions(ctx context.Context, dir string, opt InstallPluginOpt) (string, error) {
 	plugins := filepath.Join(dir, "plugins")
 	if err := os.MkdirAll(plugins, 0700); err != nil {
 		return "", err
@@ -85,62 +255,19 @@ func InstallPlugin(ctx context.Context, dir, source string) (string, error) {
 		return "", err
 	}
 	defer os.RemoveAll(stage)
-	dest := filepath.Join(stage, "contents")
-	if strings.HasPrefix(source, "https://") || strings.HasPrefix(source, "file://") {
-		cmd := exec.CommandContext(ctx, "git", "clone", "--depth", "1", "--", source, dest)
-		if output, err := cmd.CombinedOutput(); err != nil {
-			return "", fmt.Errorf("clone plugin: %w: %s", err, output)
-		}
-		if err := os.RemoveAll(filepath.Join(dest, ".git")); err != nil {
-			return "", err
-		}
-	} else {
-		src, err := filepath.Abs(source)
-		if err != nil {
-			return "", err
-		}
-		src, err = filepath.EvalSymlinks(src)
-		if err != nil {
-			return "", err
-		}
-		if _, err := readManifest(src); err != nil {
-			return "", err
-		}
-		realStage, err := filepath.EvalSymlinks(stage)
-		if err != nil {
-			return "", err
-		}
-		if err := filepath.WalkDir(src, func(path string, e fs.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if e.IsDir() && (path == realStage || e.Name() == ".git") {
-				return filepath.SkipDir
-			}
-			rel, err := filepath.Rel(src, path)
-			if err != nil {
-				return err
-			}
-			out := filepath.Join(dest, rel)
-			if e.IsDir() {
-				return os.Mkdir(out, 0700)
-			}
-			if !e.Type().IsRegular() {
-				return fmt.Errorf("unsupported plugin file %s", path)
-			}
-			return copyPluginFile(path, out)
-		}); err != nil {
-			return "", err
-		}
+	realStage, err := filepath.EvalSymlinks(stage)
+	if err != nil {
+		return "", err
+	}
+	dest, srcMeta, err := fetchPluginContent(ctx, stage, realStage, opt)
+	if err != nil {
+		return "", err
 	}
 	m, err := readManifest(dest)
 	if err != nil {
 		return "", err
 	}
-	// 同一配置目录上的安装、启停和目录快照共用文件锁，避免并发冲突或不一致窗口。
+	// 同一配置目录上的安装、更新、卸载、启停和目录快照共用文件锁，避免并发冲突或不一致窗口。
 	unlock, err := lockConfigDirectory(dir)
 	if err != nil {
 		return "", err
@@ -159,7 +286,19 @@ func InstallPlugin(ctx context.Context, dir, source string) (string, error) {
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return "", err
 	}
+	state, err := readPluginState(dir)
+	if err != nil {
+		return "", err
+	}
+	now := time.Now().UnixMilli()
+	srcMeta.InstalledAt = now
+	srcMeta.UpdatedAt = now
+	state.Sources[m.Name] = srcMeta
 	if err := os.Rename(dest, target); err != nil {
+		return "", err
+	}
+	if err := writePluginStateAtomic(dir, state); err != nil {
+		_ = os.RemoveAll(target)
 		return "", err
 	}
 	return m.Name, nil
@@ -183,36 +322,53 @@ func copyPluginFile(path, out string) error {
 	return errors.Join(err, dst.Close())
 }
 
-func readDisabledPlugins(dir string) (map[string]bool, error) {
-	out := map[string]bool{}
+type parsedPluginState struct {
+	Disabled map[string]bool
+	Sources  map[string]PluginSource
+}
+
+func readPluginState(dir string) (parsedPluginState, error) {
+	out := parsedPluginState{
+		Disabled: map[string]bool{},
+		Sources:  map[string]PluginSource{},
+	}
 	data, err := os.ReadFile(filepath.Join(dir, pluginStateFileName))
 	if errors.Is(err, fs.ErrNotExist) {
 		return out, nil
 	}
 	if err != nil {
-		return nil, err
+		return out, err
 	}
 	var state pluginStateFile
 	if err := json.Unmarshal(data, &state); err != nil {
-		return nil, fmt.Errorf("%s: %w", pluginStateFileName, err)
+		return out, fmt.Errorf("%s: %w", pluginStateFileName, err)
 	}
 	for _, id := range state.Disabled {
 		if id != "" {
-			out[id] = true
+			out.Disabled[id] = true
+		}
+	}
+	for id, src := range state.Sources {
+		if id != "" {
+			out.Sources[id] = src
 		}
 	}
 	return out, nil
 }
 
-func writeDisabledPluginsAtomic(dir string, disabled map[string]bool) error {
+func writePluginStateAtomic(dir string, state parsedPluginState) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
 	}
-	ids := slices.Sorted(maps.Keys(disabled))
+	ids := slices.Sorted(maps.Keys(state.Disabled))
 	if ids == nil {
 		ids = []string{}
 	}
-	data, err := json.MarshalIndent(pluginStateFile{Disabled: ids}, "", "  ")
+	var sources map[string]PluginSource
+	if len(state.Sources) > 0 {
+		sources = state.Sources
+	}
+	data, err := json.MarshalIndent(pluginStateFile{Disabled: ids, Sources: sources}, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -307,22 +463,19 @@ func LoadCatalogSnapshot(dir, workspace, home string) (*CatalogSnapshot, error) 
 	if err != nil {
 		return nil, err
 	}
-	disabled, disabledErr := readDisabledPlugins(dir)
-	if disabled == nil {
-		disabled = map[string]bool{}
-	}
-	plugins, listErr := listInstalledPluginsLocked(dir, disabled)
+	state, stateErr := readPluginState(dir)
+	plugins, listErr := listInstalledPluginsLocked(dir, state)
 	if listErr != nil {
 		return nil, listErr
 	}
-	if disabledErr != nil {
+	if stateErr != nil {
 		return &CatalogSnapshot{
 			Version: version,
 			Plugins: plugins,
-			Err:     disabledErr,
+			Err:     stateErr,
 		}, nil
 	}
-	cat, catErr := loadCatalogWithDisabled(dir, workspace, home, version, disabled)
+	cat, catErr := loadCatalogWithDisabled(dir, workspace, home, version, state.Disabled)
 	return &CatalogSnapshot{
 		Version: version,
 		Plugins: plugins,
@@ -399,15 +552,15 @@ func ListInstalledPlugins(dir string) ([]InstalledPlugin, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	disabled, err := readDisabledPlugins(dir)
+	state, err := readPluginState(dir)
 	if err != nil {
 		return nil, version, err
 	}
-	plugins, err := listInstalledPluginsLocked(dir, disabled)
+	plugins, err := listInstalledPluginsLocked(dir, state)
 	return plugins, version, err
 }
 
-func listInstalledPluginsLocked(dir string, disabled map[string]bool) ([]InstalledPlugin, error) {
+func listInstalledPluginsLocked(dir string, state parsedPluginState) ([]InstalledPlugin, error) {
 	standaloneServers := map[string]bool{}
 	if files, err := entries(filepath.Join(dir, "mcp_servers")); err == nil {
 		for _, entry := range files {
@@ -435,12 +588,15 @@ func listInstalledPluginsLocked(dir string, disabled map[string]bool) ([]Install
 		}
 		id := entry.Name()
 		pdir := filepath.Join(dir, "plugins", id)
-		enabled := !disabled[id]
+		enabled := !state.Disabled[id]
 		item := InstalledPlugin{
 			ID:      id,
 			Name:    id,
 			Enabled: enabled,
 			Status:  "disabled",
+		}
+		if src, ok := state.Sources[id]; ok {
+			item.Source = sanitizeSourceForView(src)
 		}
 		if enabled {
 			item.Status = "enabled"
@@ -520,15 +676,15 @@ func SetPluginEnabled(dir, id string, enabled bool, expectedVersion string) (Plu
 		return PluginToggleResult{}, ErrVersionConflict
 	}
 
-	disabled, err := readDisabledPlugins(dir)
+	state, err := readPluginState(dir)
 	if err != nil {
 		return PluginToggleResult{}, err
 	}
-	if (!disabled[id]) == enabled {
+	if (!state.Disabled[id]) == enabled {
 		return PluginToggleResult{ID: id, Enabled: enabled, Version: currentVersion}, nil
 	}
 
-	candidateDisabled := maps.Clone(disabled)
+	candidateDisabled := maps.Clone(state.Disabled)
 	if enabled {
 		delete(candidateDisabled, id)
 		candidate := &Catalog{Skills: map[string]Skill{}, Hooks: map[string][]Hook{}}
@@ -538,8 +694,9 @@ func SetPluginEnabled(dir, id string, enabled bool, expectedVersion string) (Plu
 	} else {
 		candidateDisabled[id] = true
 	}
+	state.Disabled = candidateDisabled
 
-	if err := writeDisabledPluginsAtomic(dir, candidateDisabled); err != nil {
+	if err := writePluginStateAtomic(dir, state); err != nil {
 		return PluginToggleResult{}, err
 	}
 	nextVersion, err := GetCatalogVersion(dir)
@@ -547,6 +704,199 @@ func SetPluginEnabled(dir, id string, enabled bool, expectedVersion string) (Plu
 		return PluginToggleResult{}, err
 	}
 	return PluginToggleResult{ID: id, Enabled: enabled, Version: nextVersion}, nil
+}
+
+// UpdatePlugin 按已记录的来源重新获取插件，校验通过后原子替换，任意失败自动回滚。
+func UpdatePlugin(ctx context.Context, dir, id, expectedVersion string) (PluginUpdateResult, error) {
+	if id == "" || strings.HasPrefix(id, ".") || strings.ContainsAny(id, "/\\") {
+		return PluginUpdateResult{}, ErrPluginNotFound
+	}
+	pluginsDir := filepath.Join(dir, "plugins")
+	target := filepath.Join(pluginsDir, id)
+
+	// 先在锁下读取来源和版本，避免网络拉取期间长期占用目录写锁。
+	unlockRead, err := lockConfigDirectoryShared(dir)
+	if err != nil {
+		return PluginUpdateResult{}, err
+	}
+	info, statErr := os.Stat(target)
+	if errors.Is(statErr, fs.ErrNotExist) || (statErr == nil && !info.IsDir()) {
+		unlockRead()
+		return PluginUpdateResult{}, ErrPluginNotFound
+	}
+	if statErr != nil {
+		unlockRead()
+		return PluginUpdateResult{}, statErr
+	}
+	initialVersion, err := GetCatalogVersion(dir)
+	if err != nil {
+		unlockRead()
+		return PluginUpdateResult{}, err
+	}
+	if expectedVersion != "" && expectedVersion != initialVersion {
+		unlockRead()
+		return PluginUpdateResult{}, ErrVersionConflict
+	}
+	state, err := readPluginState(dir)
+	if err != nil {
+		unlockRead()
+		return PluginUpdateResult{}, err
+	}
+	src, ok := state.Sources[id]
+	if !ok || strings.TrimSpace(src.Location) == "" {
+		unlockRead()
+		return PluginUpdateResult{}, ErrPluginSourceMissing
+	}
+	prevManifest, _ := readManifest(target)
+	unlockRead()
+
+	stage, err := os.MkdirTemp(pluginsDir, ".update-")
+	if err != nil {
+		return PluginUpdateResult{}, err
+	}
+	defer os.RemoveAll(stage)
+	realStage, err := filepath.EvalSymlinks(stage)
+	if err != nil {
+		return PluginUpdateResult{}, err
+	}
+	dest, nextSrc, err := fetchPluginContent(ctx, stage, realStage, InstallPluginOpt{
+		Source:  src.Location,
+		Ref:     src.Ref,
+		Subpath: src.Subpath,
+	})
+	if err != nil {
+		return PluginUpdateResult{}, err
+	}
+	nextManifest, err := readManifest(dest)
+	if err != nil {
+		return PluginUpdateResult{}, err
+	}
+	if nextManifest.Name != id {
+		return PluginUpdateResult{}, fmt.Errorf("%w: updated plugin name %q does not match %q", ErrInvalidCatalog, nextManifest.Name, id)
+	}
+
+	unlock, err := lockConfigDirectory(dir)
+	if err != nil {
+		return PluginUpdateResult{}, err
+	}
+	defer unlock()
+	currentVersion, err := GetCatalogVersion(dir)
+	if err != nil {
+		return PluginUpdateResult{}, err
+	}
+	if expectedVersion != "" && expectedVersion != currentVersion {
+		return PluginUpdateResult{}, ErrVersionConflict
+	}
+	if currentVersion != initialVersion {
+		return PluginUpdateResult{}, ErrVersionConflict
+	}
+	latestState, err := readPluginState(dir)
+	if err != nil {
+		return PluginUpdateResult{}, err
+	}
+	if _, err := os.Stat(target); errors.Is(err, fs.ErrNotExist) {
+		return PluginUpdateResult{}, ErrPluginNotFound
+	} else if err != nil {
+		return PluginUpdateResult{}, err
+	}
+
+	// 校验候选新版本：先单独加载新插件，若当前处于启用态再验证与其他已启用插件无冲突。
+	probe := &Catalog{Skills: map[string]Skill{}, Hooks: map[string][]Hook{}}
+	if err := probe.loadPlugin(dest, nextManifest); err != nil {
+		return PluginUpdateResult{}, fmt.Errorf("%w: %s", ErrInvalidCatalog, sanitizePluginError(err))
+	}
+	if !latestState.Disabled[id] {
+		withoutTarget := maps.Clone(latestState.Disabled)
+		withoutTarget[id] = true
+		candidate := &Catalog{Skills: map[string]Skill{}, Hooks: map[string][]Hook{}}
+		if err := candidate.loadDefinitionsWithDisabled(dir, withoutTarget); err != nil {
+			return PluginUpdateResult{}, fmt.Errorf("%w: %s", ErrInvalidCatalog, sanitizePluginError(err))
+		}
+		if err := candidate.loadPlugin(dest, nextManifest); err != nil {
+			return PluginUpdateResult{}, fmt.Errorf("%w: %s", ErrInvalidCatalog, sanitizePluginError(err))
+		}
+	}
+
+	backup := filepath.Join(stage, "backup")
+	if err := os.Rename(target, backup); err != nil {
+		return PluginUpdateResult{}, err
+	}
+	if err := os.Rename(dest, target); err != nil {
+		_ = os.Rename(backup, target)
+		return PluginUpdateResult{}, err
+	}
+	nextSrc.InstalledAt = src.InstalledAt
+	nextSrc.UpdatedAt = time.Now().UnixMilli()
+	latestState.Sources[id] = nextSrc
+	if err := writePluginStateAtomic(dir, latestState); err != nil {
+		_ = os.RemoveAll(target)
+		_ = os.Rename(backup, target)
+		return PluginUpdateResult{}, err
+	}
+	nextVersion, err := GetCatalogVersion(dir)
+	if err != nil {
+		return PluginUpdateResult{}, err
+	}
+	updated := src.Commit == "" || nextSrc.Commit == "" || src.Commit != nextSrc.Commit || prevManifest.Version != nextManifest.Version
+	return PluginUpdateResult{
+		ID:              id,
+		PreviousVersion: prevManifest.Version,
+		Version:         nextManifest.Version,
+		PreviousCommit:  src.Commit,
+		Commit:          nextSrc.Commit,
+		Updated:         updated,
+		CatalogVersion:  nextVersion,
+	}, nil
+}
+
+// UninstallPlugin 移除已安装插件目录及其停用/来源记录，写入状态失败时回滚目录。
+func UninstallPlugin(dir, id, expectedVersion string) (string, error) {
+	if id == "" || strings.HasPrefix(id, ".") || strings.ContainsAny(id, "/\\") {
+		return "", ErrPluginNotFound
+	}
+	unlock, err := lockConfigDirectory(dir)
+	if err != nil {
+		return "", err
+	}
+	defer unlock()
+
+	pluginsDir := filepath.Join(dir, "plugins")
+	target := filepath.Join(pluginsDir, id)
+	info, err := os.Stat(target)
+	if errors.Is(err, fs.ErrNotExist) || (err == nil && !info.IsDir()) {
+		return "", ErrPluginNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	currentVersion, err := GetCatalogVersion(dir)
+	if err != nil {
+		return "", err
+	}
+	if expectedVersion != "" && expectedVersion != currentVersion {
+		return "", ErrVersionConflict
+	}
+	state, err := readPluginState(dir)
+	if err != nil {
+		return "", err
+	}
+
+	stage, err := os.MkdirTemp(pluginsDir, ".uninstall-")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(stage)
+	backup := filepath.Join(stage, "backup")
+	if err := os.Rename(target, backup); err != nil {
+		return "", err
+	}
+	delete(state.Disabled, id)
+	delete(state.Sources, id)
+	if err := writePluginStateAtomic(dir, state); err != nil {
+		_ = os.Rename(backup, target)
+		return "", err
+	}
+	return GetCatalogVersion(dir)
 }
 
 func sanitizePluginError(err error) string {

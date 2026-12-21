@@ -176,6 +176,25 @@ func (s *serverImpl) handleExtensions(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, info)
 }
 
+func (s *serverImpl) writePluginMutationError(w http.ResponseWriter, err error, fallback string) {
+	switch {
+	case errors.Is(err, extension.ErrPluginNotFound):
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "插件未安装或标识无效"})
+	case errors.Is(err, extension.ErrPluginSourceMissing):
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "插件缺少来源记录，无法自动更新"})
+	case errors.Is(err, extension.ErrVersionConflict):
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "扩展目录已在其他位置变更，已需要刷新后重试"})
+	case errors.Is(err, extension.ErrInvalidCatalog):
+		reason := strings.TrimPrefix(err.Error(), extension.ErrInvalidCatalog.Error()+": ")
+		if reason == "" || reason == err.Error() {
+			reason = "扩展配置无法通过校验，已保留原配置"
+		}
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": reason})
+	default:
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": fallback})
+	}
+}
+
 func (s *serverImpl) handleSetPluginEnabled(w http.ResponseWriter, r *http.Request) {
 	dir, _, ok := s.getExtensionPaths(w)
 	if !ok {
@@ -195,23 +214,52 @@ func (s *serverImpl) handleSetPluginEnabled(w http.ResponseWriter, r *http.Reque
 	}
 	res, err := extension.SetPluginEnabled(dir, r.PathValue("id"), *body.Enabled, body.Version)
 	if err != nil {
-		switch {
-		case errors.Is(err, extension.ErrPluginNotFound):
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": "插件未安装或标识无效"})
-		case errors.Is(err, extension.ErrVersionConflict):
-			writeJSON(w, http.StatusConflict, map[string]string{"error": "扩展目录已在其他位置变更，已需要刷新后重试"})
-		case errors.Is(err, extension.ErrInvalidCatalog):
-			reason := strings.TrimPrefix(err.Error(), extension.ErrInvalidCatalog.Error()+": ")
-			if reason == "" || reason == err.Error() {
-				reason = "启用该插件后扩展配置无法通过校验，已保留原配置"
-			}
-			writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": reason})
-		default:
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "保存插件启停配置失败，已保留原配置"})
-		}
+		s.writePluginMutationError(w, err, "保存插件启停配置失败，已保留原配置")
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *serverImpl) handleUpdatePlugin(w http.ResponseWriter, r *http.Request) {
+	dir, _, ok := s.getExtensionPaths(w)
+	if !ok {
+		return
+	}
+	var body struct {
+		Version string `json:"version"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "无效的请求体"})
+		return
+	}
+	if strings.TrimSpace(body.Version) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "缺少扩展目录版本，请刷新后重试"})
+		return
+	}
+	res, err := extension.UpdatePlugin(r.Context(), dir, r.PathValue("id"), body.Version)
+	if err != nil {
+		s.writePluginMutationError(w, err, "更新插件失败，已回滚到原版本")
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *serverImpl) handleUninstallPlugin(w http.ResponseWriter, r *http.Request) {
+	dir, _, ok := s.getExtensionPaths(w)
+	if !ok {
+		return
+	}
+	version := strings.TrimSpace(r.URL.Query().Get("version"))
+	if version == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "缺少扩展目录版本，请刷新后重试"})
+		return
+	}
+	nextVersion, err := extension.UninstallPlugin(dir, r.PathValue("id"), version)
+	if err != nil {
+		s.writePluginMutationError(w, err, "卸载插件失败，已保留原配置")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"id": r.PathValue("id"), "version": nextVersion})
 }
 
 func (s *serverImpl) handleDiscoverMCP(w http.ResponseWriter, r *http.Request) {

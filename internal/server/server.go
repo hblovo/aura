@@ -137,6 +137,8 @@ func (s *serverImpl) buildRouter() http.Handler {
 	mux.HandleFunc("GET /api/v1/extensions/skills/{name}", s.withAuth(s.handleExtensions))
 	mux.HandleFunc("GET /api/v1/extensions/context", s.withAuth(s.handleExtensionContext))
 	mux.HandleFunc("PUT /api/v1/extensions/plugins/{id}/enabled", s.withAuth(s.handleSetPluginEnabled))
+	mux.HandleFunc("POST /api/v1/extensions/plugins/{id}/update", s.withAuth(s.handleUpdatePlugin))
+	mux.HandleFunc("DELETE /api/v1/extensions/plugins/{id}", s.withAuth(s.handleUninstallPlugin))
 	mux.HandleFunc("POST /api/v1/conversations/{id}/mcp/{server}/discover", s.withAuth(s.handleDiscoverMCP))
 	mux.HandleFunc("GET /api/v1/harnesses", s.withAuth(s.handleListHarnesses))
 	mux.HandleFunc("GET /api/v1/conversations", s.withAuth(s.handleListConversations))

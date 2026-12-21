@@ -16,6 +16,7 @@ import (
 
 	"github.com/hblovo/aura/pkg/agent"
 	"github.com/hblovo/aura/pkg/defs"
+	"github.com/hblovo/aura/pkg/extension"
 	"github.com/hblovo/aura/pkg/harness"
 	"github.com/hblovo/aura/pkg/runtime"
 	"github.com/hblovo/aura/pkg/session"
@@ -497,5 +498,95 @@ func TestRunningTurnPluginDisableAndConflictEndpoints(t *testing.T) {
 	snapConv2 := waitIdleTurns(conv2.ID, 1)
 	if strings.Contains(snapConv2.Items[0].Message.InputContext, "PLUGIN_SKILL_BODY") {
 		t.Fatalf("second conversation sharing config dir must also see disabled plugin: %+v", snapConv2.Items[0].Message)
+	}
+}
+
+func TestPluginUpdateAndUninstallHTTP(t *testing.T) {
+	cfg := t.TempDir()
+	t.Setenv("AURA_CONFIG_DIR", cfg)
+	wsDir := t.TempDir()
+	ws, err := workspace.NewLocalWorkspace(workspace.NewLocalWorkspaceOpt(wsDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := file.NewFileLogStorage(file.NewFileLogStorageOpt(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, err := runtime.NewRuntime(runtime.NewRuntimeOpt(&blockingTurnModel{started: make(chan struct{}), release: make(chan struct{})}, ws, store))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvOpt := NewServerOpt("127.0.0.1:0", "secret", rt)
+	srvOpt.Workspace = ws
+	srv, err := NewServer(srvOpt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := srv.Handler()
+
+	// 安装一个本地来源插件。
+	src := t.TempDir()
+	putFile := func(path, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	putFile(filepath.Join(src, ".aura-plugin", "plugin.yaml"), "name: helper\nversion: \"1.0\"\n")
+	if _, err := extension.InstallPlugin(t.Context(), cfg, src); err != nil {
+		t.Fatal(err)
+	}
+	doReq := func(method, path string, body any) *httptest.ResponseRecorder {
+		var raw []byte
+		if body != nil {
+			raw, _ = json.Marshal(body)
+		}
+		req := httptest.NewRequest(method, path, bytes.NewReader(raw))
+		req.Header.Set("Authorization", "Bearer secret")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	var cat extensionCatalog
+	_ = json.Unmarshal(doReq(http.MethodGet, "/api/v1/extensions", nil).Body.Bytes(), &cat)
+	if len(cat.Plugins) != 1 || cat.Plugins[0].Source == nil || cat.Plugins[0].Source.Type != "local" {
+		t.Fatalf("expected plugin source metadata in extensions response: %+v", cat.Plugins)
+	}
+
+	// 缺少版本返回 400；过期版本返回 409。
+	if r := doReq(http.MethodPost, "/api/v1/extensions/plugins/helper/update", map[string]any{}); r.Code != http.StatusBadRequest {
+		t.Fatalf("update missing version = %d, want 400", r.Code)
+	}
+	if r := doReq(http.MethodPost, "/api/v1/extensions/plugins/helper/update", map[string]any{"version": "stale"}); r.Code != http.StatusConflict {
+		t.Fatalf("update stale version = %d, want 409", r.Code)
+	}
+
+	// 本地插件升级到 1.1 后调用 HTTP update 成功。
+	putFile(filepath.Join(src, ".aura-plugin", "plugin.yaml"), "name: helper\nversion: \"1.1\"\n")
+	updRec := doReq(http.MethodPost, "/api/v1/extensions/plugins/helper/update", map[string]any{"version": cat.Version})
+	if updRec.Code != http.StatusOK {
+		t.Fatalf("update status=%d body=%s", updRec.Code, updRec.Body.String())
+	}
+	var upd extension.PluginUpdateResult
+	_ = json.Unmarshal(updRec.Body.Bytes(), &upd)
+	if !upd.Updated || upd.Version != "1.1" {
+		t.Fatalf("unexpected update response: %+v", upd)
+	}
+
+	// 卸载接口：缺版本 400、过期版本 409、正确版本 200。
+	if r := doReq(http.MethodDelete, "/api/v1/extensions/plugins/helper", nil); r.Code != http.StatusBadRequest {
+		t.Fatalf("uninstall missing version = %d, want 400", r.Code)
+	}
+	if r := doReq(http.MethodDelete, "/api/v1/extensions/plugins/helper?version=stale", nil); r.Code != http.StatusConflict {
+		t.Fatalf("uninstall stale version = %d, want 409", r.Code)
+	}
+	if r := doReq(http.MethodDelete, "/api/v1/extensions/plugins/helper?version="+upd.CatalogVersion, nil); r.Code != http.StatusOK {
+		t.Fatalf("uninstall status=%d body=%s", r.Code, r.Body.String())
 	}
 }

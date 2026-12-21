@@ -77,11 +77,11 @@ func LoadCatalog(dir, workspace, home string) (*Catalog, error) {
 	if err != nil {
 		return nil, err
 	}
-	disabled, err := readDisabledPlugins(dir)
+	state, err := readPluginState(dir)
 	if err != nil {
 		return nil, err
 	}
-	return loadCatalogWithDisabled(dir, workspace, home, version, disabled)
+	return loadCatalogWithDisabled(dir, workspace, home, version, state.Disabled)
 }
 
 func loadCatalogWithDisabled(dir, workspace, home, version string, disabled map[string]bool) (*Catalog, error) {
@@ -103,11 +103,11 @@ func loadCatalogWithDisabled(dir, workspace, home, version string, disabled map[
 }
 
 func (c *Catalog) loadDefinitions(dir string) error {
-	disabled, err := readDisabledPlugins(dir)
+	state, err := readPluginState(dir)
 	if err != nil {
 		return err
 	}
-	return c.loadDefinitionsWithDisabled(dir, disabled)
+	return c.loadDefinitionsWithDisabled(dir, state.Disabled)
 }
 
 func (c *Catalog) loadDefinitionsWithDisabled(dir string, disabled map[string]bool) error {

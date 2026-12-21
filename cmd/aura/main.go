@@ -65,16 +65,18 @@ func main() {
 func printUsage() {
 	fmt.Println("Aura — One Agent. Any Device. Anywhere.")
 	fmt.Println("  aura serve [--addr 127.0.0.1:8790] [--token <secret> | --no-local-auth]   Start runtime server with embedded mobile PWA")
-	fmt.Println("  aura plugin install <directory|https-git-url>              Install a native agent plugin")
-	fmt.Println("  aura plugin <enable|disable> <plugin-id>                  Enable or disable an installed plugin")
-	fmt.Println("  aura plugin list                                          List installed plugins and their status")
+	fmt.Println("  aura plugin install [--ref <ref>] [--path <subdir>] <dir|git-url>  Install a native agent plugin")
+	fmt.Println("  aura plugin update <plugin-id>                                     Update an installed plugin with rollback")
+	fmt.Println("  aura plugin uninstall <plugin-id>                                  Uninstall an installed plugin")
+	fmt.Println("  aura plugin <enable|disable> <plugin-id>                           Enable or disable an installed plugin")
+	fmt.Println("  aura plugin list                                                   List installed plugins and their status")
 	fmt.Println("  aura demo                                               Run a zero-key end-to-end tool loop demo")
 	fmt.Println("  aura run \"<prompt>\"                                     Run once against an OpenAI-compatible API")
 }
 
 func runPluginCommand(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: aura plugin <install|enable|disable|list> [arg]")
+		return errors.New("usage: aura plugin <install|update|uninstall|enable|disable|list> [arg]")
 	}
 	dir, err := extension.GetDirectory()
 	if err != nil {
@@ -82,16 +84,51 @@ func runPluginCommand(args []string) error {
 	}
 	switch args[0] {
 	case "install":
-		if len(args) != 2 {
-			return errors.New("usage: aura plugin install <directory|https-git-url>")
+		fs := flag.NewFlagSet("plugin install", flag.ContinueOnError)
+		ref := fs.String("ref", "", "git branch, tag, or commit to install")
+		subpath := fs.String("path", "", "subdirectory inside the source repository or directory")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if fs.NArg() != 1 {
+			return errors.New("usage: aura plugin install [--ref <ref>] [--path <subdir>] <directory|https-git-url>")
 		}
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
-		name, err := extension.InstallPlugin(ctx, dir, args[1])
+		name, err := extension.InstallPluginWithOptions(ctx, dir, extension.InstallPluginOpt{
+			Source:  fs.Arg(0),
+			Ref:     *ref,
+			Subpath: *subpath,
+		})
 		if err != nil {
 			return err
 		}
 		fmt.Println("Installed plugin", name)
+		return nil
+	case "update":
+		if len(args) != 2 {
+			return errors.New("usage: aura plugin update <plugin-id>")
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		res, err := extension.UpdatePlugin(ctx, dir, args[1], "")
+		if err != nil {
+			return err
+		}
+		if res.Updated {
+			fmt.Printf("Updated plugin %s (%s -> %s)\n", res.ID, shortCommit(res.PreviousCommit, res.PreviousVersion), shortCommit(res.Commit, res.Version))
+		} else {
+			fmt.Printf("Plugin %s is already up to date (%s)\n", res.ID, shortCommit(res.Commit, res.Version))
+		}
+		return nil
+	case "uninstall":
+		if len(args) != 2 {
+			return errors.New("usage: aura plugin uninstall <plugin-id>")
+		}
+		if _, err := extension.UninstallPlugin(dir, args[1], ""); err != nil {
+			return err
+		}
+		fmt.Println("Uninstalled plugin", args[1])
 		return nil
 	case "enable", "disable":
 		if len(args) != 2 {
@@ -117,16 +154,42 @@ func runPluginCommand(args []string) error {
 			return err
 		}
 		for _, p := range plugins {
+			detail := p.Version
 			if p.Error != "" {
-				fmt.Printf("%s\t%s\t%s\n", p.ID, p.Status, p.Error)
-			} else {
-				fmt.Printf("%s\t%s\t%s\n", p.ID, p.Status, p.Version)
+				detail = p.Error
+			} else if p.Source != nil {
+				src := p.Source.Type
+				if p.Source.Ref != "" {
+					src += "@" + p.Source.Ref
+				}
+				if p.Source.Commit != "" {
+					src += "#" + p.Source.Commit[:min(7, len(p.Source.Commit))]
+				}
+				if p.Source.Subpath != "" {
+					src += ":" + p.Source.Subpath
+				}
+				if detail != "" {
+					detail += "\t" + src
+				} else {
+					detail = src
+				}
 			}
+			fmt.Printf("%s\t%s\t%s\n", p.ID, p.Status, detail)
 		}
 		return nil
 	default:
-		return errors.New("usage: aura plugin <install|enable|disable|list> [arg]")
+		return errors.New("usage: aura plugin <install|update|uninstall|enable|disable|list> [arg]")
 	}
+}
+
+func shortCommit(commit, version string) string {
+	if commit != "" {
+		return commit[:min(7, len(commit))]
+	}
+	if version != "" {
+		return version
+	}
+	return "unknown"
 }
 
 func runServe(args []string) error {
