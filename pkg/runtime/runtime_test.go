@@ -84,7 +84,7 @@ func TestRuntimeLifecycle(t *testing.T) {
 	}
 	defer sub.Unsubscribe()
 
-	if err := rt.SubmitInput(context.Background(), conv.ID, "hello runtime", session.InputModeNormal, ""); err != nil {
+	if _, err := rt.SubmitInput(context.Background(), conv.ID, SubmitInputRequest{Text: "hello runtime", Mode: session.InputModeNormal}); err != nil {
 		t.Fatalf("SubmitInput: %v", err)
 	}
 
@@ -134,7 +134,7 @@ func TestRuntimeRestoreAndApproval(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
-	if err := rt1.SubmitInput(context.Background(), conv.ID, "delete temp", session.InputModeNormal, ""); err != nil {
+	if _, err := rt1.SubmitInput(context.Background(), conv.ID, SubmitInputRequest{Text: "delete temp", Mode: session.InputModeNormal}); err != nil {
 		t.Fatalf("SubmitInput: %v", err)
 	}
 
@@ -236,7 +236,8 @@ func TestRuntimeConcurrentListAndFirstSubmit(t *testing.T) {
 		errCh <- nil
 	}()
 	go func() {
-		errCh <- rt.SubmitInput(context.Background(), conv.ID, "first title message", session.InputModeNormal, "")
+		_, err := rt.SubmitInput(context.Background(), conv.ID, SubmitInputRequest{Text: "first title message", Mode: session.InputModeNormal})
+		errCh <- err
 	}()
 
 	for range 2 {
@@ -316,7 +317,7 @@ func TestRuntimeExternalHarnessAndThreadPersist(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Subscribe: %v", err)
 	}
-	if err := rt1.SubmitInput(context.Background(), conv.ID, "inspect repo", session.InputModeNormal, ""); err != nil {
+	if _, err := rt1.SubmitInput(context.Background(), conv.ID, SubmitInputRequest{Text: "inspect repo", Mode: session.InputModeNormal}); err != nil {
 		t.Fatalf("SubmitInput: %v", err)
 	}
 
@@ -418,7 +419,7 @@ func TestExternalThreadWriteRetry(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if err := rt.SubmitInput(ctx, conv.ID, tc.text, session.InputModeNormal, ""); err != nil {
+		if _, err := rt.SubmitInput(ctx, conv.ID, SubmitInputRequest{Text: tc.text, Mode: session.InputModeNormal}); err != nil {
 			t.Fatal(err)
 		}
 		for ev := range sub.Events {
@@ -673,7 +674,7 @@ func TestConversationExecutionSwitch(t *testing.T) {
 				}
 			}
 			send := func(text string) {
-				if err := rt.SubmitInput(ctx, c.ID, text, session.InputModeNormal, ""); err != nil {
+				if _, err := rt.SubmitInput(ctx, c.ID, SubmitInputRequest{Text: text, Mode: session.InputModeNormal}); err != nil {
 					t.Fatal(err)
 				}
 			}

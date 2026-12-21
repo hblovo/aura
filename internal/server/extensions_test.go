@@ -437,7 +437,7 @@ func TestRunningTurnPluginDisableAndConflictEndpoints(t *testing.T) {
 	}
 
 	// 启动 conv1 第 1 轮（携带 /docs:check），阻塞在模型调用期间。
-	if err := rt.SubmitInput(ctx, conv1.ID, "/docs:check turn1", session.InputModeNormal, ""); err != nil {
+	if _, err := rt.SubmitInput(ctx, conv1.ID, runtime.SubmitInputRequest{Text: "/docs:check turn1", Mode: session.InputModeNormal}); err != nil {
 		t.Fatal(err)
 	}
 	<-model.started
@@ -477,7 +477,7 @@ func TestRunningTurnPluginDisableAndConflictEndpoints(t *testing.T) {
 	}
 
 	// 第 2 轮（以及共享配置目录的 conv2）立即生效：不再注入 PLUGIN_SKILL_BODY。
-	if err := rt.SubmitInput(ctx, conv1.ID, "/docs:check turn2", session.InputModeNormal, ""); err != nil {
+	if _, err := rt.SubmitInput(ctx, conv1.ID, runtime.SubmitInputRequest{Text: "/docs:check turn2", Mode: session.InputModeNormal}); err != nil {
 		t.Fatal(err)
 	}
 	snap2 := waitIdleTurns(conv1.ID, 2)
@@ -491,7 +491,7 @@ func TestRunningTurnPluginDisableAndConflictEndpoints(t *testing.T) {
 		t.Fatalf("turn 2 should not see disabled plugin skill: %+v", turn2User)
 	}
 
-	if err := rt.SubmitInput(ctx, conv2.ID, "/docs:check conv2", session.InputModeNormal, ""); err != nil {
+	if _, err := rt.SubmitInput(ctx, conv2.ID, runtime.SubmitInputRequest{Text: "/docs:check conv2", Mode: session.InputModeNormal}); err != nil {
 		t.Fatal(err)
 	}
 	snapConv2 := waitIdleTurns(conv2.ID, 1)

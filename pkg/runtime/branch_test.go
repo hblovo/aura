@@ -57,7 +57,7 @@ func TestForkConversationExternalContext(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer sub.Unsubscribe()
-				if err := rt.SubmitInput(ctx, id, text, session.InputModeNormal, ""); err != nil {
+				if _, err := rt.SubmitInput(ctx, id, SubmitInputRequest{Text: text, Mode: session.InputModeNormal}); err != nil {
 					t.Fatal(err)
 				}
 				for {

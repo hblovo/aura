@@ -37,7 +37,7 @@ function renderAttachmentDraft() {
     name.textContent = file.name;
     const remove = attachmentButton("×", () => {
       const latest = getComposerDraft(activeConvId);
-      saveComposerDraft(activeConvId, {...latest, files: latest.files.filter(f => f !== file)});
+      saveComposerDraft(activeConvId, {...latest, files: latest.files.filter(f => f !== file), requestId: "", unconfirmed: false, error: ""});
       renderAttachmentDraft();
       document.getElementById("promptInput").focus();
     });
@@ -71,7 +71,15 @@ attachmentPicker.onchange = () => {
     alert("每条消息最多附 4 个文件，单文件最多 8 MiB，合计最多 16 MiB。");
     return;
   }
-  saveComposerDraft(id, {...draft, files, missing: Math.max(0, draft.missing - added.length)});
+  const replacingMissing = draft.missing > 0;
+  saveComposerDraft(id, {
+    ...draft,
+    files,
+    missing: Math.max(0, draft.missing - added.length),
+    requestId: replacingMissing ? draft.requestId : "",
+    unconfirmed: replacingMissing ? draft.unconfirmed : false,
+    error: replacingMissing ? draft.error : "",
+  });
   renderAttachmentDraft();
 };
 

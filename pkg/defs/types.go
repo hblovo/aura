@@ -103,13 +103,15 @@ const (
 
 // TurnRecord 记录轮次的启动、首字与终态，供重启恢复与运行记录展示。
 type TurnRecord struct {
-	Compaction   bool       `json:"compaction,omitempty"`
-	TurnID       TurnID     `json:"turn_id"`
-	Status       TurnStatus `json:"status"`
-	Error        string     `json:"error,omitempty"`
-	StartedAt    int64      `json:"started_at,omitempty"`
-	FirstTokenAt int64      `json:"first_token_at,omitempty"`
-	UpdatedAt    int64      `json:"updated_at"`
+	Compaction      bool       `json:"compaction,omitempty"`
+	TurnID          TurnID     `json:"turn_id"`
+	InputID         string     `json:"input_id,omitempty"`
+	ClientRequestID string     `json:"client_request_id,omitempty"`
+	Status          TurnStatus `json:"status"`
+	Error           string     `json:"error,omitempty"`
+	StartedAt       int64      `json:"started_at,omitempty"`
+	FirstTokenAt    int64      `json:"first_token_at,omitempty"`
+	UpdatedAt       int64      `json:"updated_at"`
 }
 
 // Attachment 是消息引用的文件快照。正文日志只保存元信息。

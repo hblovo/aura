@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -144,26 +144,38 @@ async function launchQueueHost(t, openAIUrl) {
   const addr = '127.0.0.1:' + listener.address().port;
   await new Promise(resolve => listener.close(resolve));
   const url = 'http://' + addr;
-  host = spawn(bin, ['serve', '--addr', addr, ...(openAIUrl ? ['--no-local-auth'] : [])], {
-    cwd: dir,
-    env: {
-      ...process.env,
-      HOME: dir,
-      AURA_CONFIG_DIR: path.join(dir, 'config'),
-      XDG_CONFIG_HOME: dir,
-      AURA_API_KEY: openAIUrl ? 'test-queue-key' : '',
-      AURA_BASE_URL: openAIUrl,
-      AURA_MODEL: 'mock-queue-model',
-    },
-    stdio: 'ignore',
-  });
-  for (let retry = 0; retry < 100; retry++) {
-    if ((await fetch(url + '/api/v1/health').catch(() => null))?.ok) break;
-    await delay(50);
+  async function startHost() {
+    host = spawn(bin, ['serve', '--addr', addr, ...(openAIUrl ? ['--no-local-auth'] : [])], {
+      cwd: dir,
+      env: {
+        ...process.env,
+        HOME: dir,
+        AURA_CONFIG_DIR: path.join(dir, 'config'),
+        XDG_CONFIG_HOME: dir,
+        AURA_API_KEY: openAIUrl ? 'test-queue-key' : '',
+        AURA_BASE_URL: openAIUrl,
+        AURA_MODEL: 'mock-queue-model',
+      },
+      stdio: 'ignore',
+    });
+    for (let retry = 0; retry < 100; retry++) {
+      if ((await fetch(url + '/api/v1/health').catch(() => null))?.ok) return;
+      await delay(50);
+    }
+    throw new Error('aura serve failed to become healthy');
   }
+  async function restart(signal = 'SIGTERM') {
+    if (host && host.exitCode === null && host.signalCode === null) {
+      const exited = once(host, 'exit');
+      host.kill(signal);
+      await exited;
+    }
+    await startHost();
+  }
+  await startHost();
   browser = process.env.AURA_BROWSER === 'webkit' ? await webkit.launch()
     : await chromium.launch({ executablePath: process.env.AURA_CHROMIUM_PATH });
-  return { url, dir, browser };
+  return { url, dir, browser, restart };
 }
 
 test('一期：双端队列编辑、撤回、草稿与附件独立保留及刷新同步', async t => {
@@ -1069,4 +1081,155 @@ test('首次使用：默认鉴权、演示模型、首条消息与刷新续聊',
   await page.locator('#sendBtn').tap();
   await reply.nth(1).waitFor();
   assert.equal(await page.locator('#history .hist').count(), 1);
+});
+
+test('P1：消息幂等重试（含附件防重）与服务重启后队列恢复', { timeout: 30000 }, async t => {
+  const model = await startControlledOpenAI(t);
+  t.after(() => model.releaseAll());
+  const { url, dir, browser, restart } = await launchQueueHost(t, model.url);
+  const base = url + '/api/v1/conversations';
+  const post = (p, data) => fetch(p, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data),
+  });
+  const conv = await (await post(base, { title: 'P1可靠性' })).json();
+  const messages = base + '/' + conv.id + '/messages';
+
+  const page = await browser.newPage({ serviceWorkers: 'block', viewport: { width: 1280, height: 830 } });
+  const errors = [];
+  page.on('pageerror', err => errors.push(err.message));
+  page.setDefaultTimeout(6000);
+  await page.goto(url);
+  await page.waitForFunction(() => document.querySelector('#crumb').textContent === 'P1可靠性');
+  await page.waitForFunction(() => window.auraGetSessionContext()?.queueSynced);
+
+  // 1. 丢回执后刷新并重试同一草稿：复用 client_request_id，服务端去重，不重复启动第二轮。
+  const seenReqIDs = [];
+  await page.route(messages, async route => {
+    const body = route.request().postDataJSON();
+    seenReqIDs.push(body.client_request_id);
+    const resp = await route.fetch();
+    assert.equal(resp.status(), 202);
+    await route.abort('failed');
+  }, { times: 1 });
+
+  const input = page.locator('#promptInput');
+  await input.fill('幂等首轮');
+  await input.press('Enter');
+  await page.getByText(/发送结果未知/).waitFor();
+  await page.locator('#timeline').getByText('reply-#1', { exact: true }).waitFor();
+
+  await page.reload();
+  await page.waitForFunction(() => window.auraGetSessionContext()?.queueSynced);
+  assert.equal(await input.inputValue(), '幂等首轮');
+
+  let retryRespBody = null;
+  await page.route(messages, async route => {
+    const body = route.request().postDataJSON();
+    seenReqIDs.push(body.client_request_id);
+    const resp = await route.fetch();
+    retryRespBody = await resp.json();
+    await route.fulfill({ response: resp });
+  }, { times: 1 });
+  await page.locator('#sendBtn').click();
+  await page.waitForFunction(() => document.querySelector('#promptInput').value === '');
+  assert.equal(seenReqIDs.length, 2);
+  assert.ok(seenReqIDs[0], 'must generate non-empty client_request_id');
+  assert.equal(seenReqIDs[0], seenReqIDs[1], 'retry after reload must reuse client_request_id');
+  assert.equal(retryRespBody?.duplicate, true);
+  assert.equal(model.getRequests().length, 1);
+
+  // 2. 运行中带附件提交丢回执后重试：队列只有 1 条且磁盘附件仅 1 份。
+  const turn2Entered = model.hold(2);
+  await input.fill('阻塞第二轮');
+  await input.press('Enter');
+  await turn2Entered;
+
+  await page.locator('#attachmentPicker').setInputFiles({
+    name: 'spec.txt',
+    mimeType: 'text/plain',
+    buffer: Buffer.from('IDEM_FILE_BYTES'),
+  });
+  await input.fill('带附件幂等');
+  await page.route(messages, async route => {
+    assert.equal((await route.fetch()).status(), 202);
+    await route.abort('failed');
+  }, { times: 1 });
+  await page.locator('#sendBtn').click();
+  await page.getByText(/发送结果未知/).waitFor();
+  await page.locator('#pendingQueueToggle').getByText('待处理 1').waitFor();
+
+  // 用户手动再次点击发送：复用同一 client_request_id，不增加第二条队列项，磁盘仍只有 1 份附件。
+  await page.locator('#sendBtn').click();
+  await page.waitForFunction(() => document.querySelector('#promptInput').value === '');
+  await page.locator('#pendingQueueToggle').getByText('待处理 1').waitFor();
+  const attDir = path.join(dir, '.aura', 'conversations', conv.id, 'attachments');
+  assert.equal((await readdir(attDir)).length, 1);
+
+  // 3. 排队更多消息（含附件、编辑、置顶、撤回与未消费本轮补充），重启真实 aura serve 后恢复且不自动执行工具。
+  await page.locator('#attachmentPicker').setInputFiles({
+    name: 'keep.txt',
+    mimeType: 'text/plain',
+    buffer: Buffer.from('KEEP_AFTER_RESTART'),
+  });
+  await input.fill('保留附件 C');
+  await page.locator('#sendBtn').click();
+  await page.waitForFunction(() => document.querySelector('#promptInput').value === '');
+
+  await input.fill('将被撤回 B');
+  await input.press('Enter');
+  await page.waitForFunction(() => document.querySelector('#promptInput').value === '');
+
+  await page.locator('#pendingQueueToggle').click();
+  // 撤回 B，置顶 C，编辑 C。
+  await page.locator('.pq-item', { hasText: '将被撤回 B' }).getByRole('button', { name: '撤回此待处理消息' }).click();
+  await page.locator('.pq-item', { hasText: '将被撤回 B' }).getByRole('button', { name: '确认撤回此待处理消息' }).click();
+  await page.locator('.pq-item', { hasText: '保留附件 C' }).getByRole('button', { name: '将此消息移到队首' }).click();
+  await page.locator('.pq-item', { hasText: '保留附件 C' }).getByRole('button', { name: '编辑此待处理消息' }).click();
+  await page.locator('.pq-edit-input').fill('保留附件 C-已改');
+  await page.getByRole('button', { name: '保存修改' }).click();
+  await page.locator('.pq-item', { hasText: '保留附件 C-已改' }).waitFor();
+
+  // 提交一条未消费的本轮补充 S。
+  await page.locator('#mode').selectOption('steer');
+  await input.fill('未消费补充 S');
+  await input.press('Enter');
+  await page.locator('#pendingQueueToggle').getByText('待处理 3').waitFor();
+
+  // 重启真实 aura serve（使用 SIGKILL 模拟进程强退）。
+  const reqCountBeforeRestart = model.getRequests().length;
+  await restart('SIGKILL');
+  model.releaseAll();
+
+  // 重启后不应自动触发模型请求。
+  await delay(200);
+  assert.equal(model.getRequests().length, reqCountBeforeRestart);
+
+  await page.reload();
+  await page.waitForFunction(() => window.auraGetSessionContext()?.queueSynced);
+  await page.locator('#pendingQueueToggle').getByText('待处理 3').waitFor();
+  await page.locator('#pendingQueueToggle').getByText('队列暂停').waitFor();
+  await page.locator('#pendingQueueToggle').click();
+
+  const restoredTexts = await page.locator('.pq-item .pq-text').allTextContents();
+  assert.deepEqual(restoredTexts, ['未消费补充 S', '保留附件 C-已改', '带附件幂等']);
+
+  // 重启后撤回「带附件幂等」，验证其附件从磁盘删除（仅剩 keep.txt 的 1 个目录）。
+  await page.locator('.pq-item', { hasText: '带附件幂等' }).getByRole('button', { name: '撤回此待处理消息' }).click();
+  await page.locator('.pq-item', { hasText: '带附件幂等' }).getByRole('button', { name: '确认撤回此待处理消息' }).click();
+  await page.locator('#pendingQueueToggle').getByText('待处理 2').waitFor();
+  assert.equal((await readdir(attDir)).length, 1);
+
+  // 点击「继续执行」，依次执行「未消费补充 S」与「保留附件 C-已改」，且 keep.txt 可下载完整字节。
+  await page.getByRole('button', { name: '继续执行待处理队列' }).click();
+  await page.locator('#timeline').getByText('reply-#4', { exact: true }).waitFor();
+  await page.waitForFunction(() => document.querySelector('#pendingQueue').hidden);
+
+  const snap = await (await fetch(base + '/' + conv.id)).json();
+  const userMsgs = snap.items.filter(i => i.message?.role === 'user');
+  assert.deepEqual(userMsgs.map(i => i.message.text), ['幂等首轮', '阻塞第二轮', '未消费补充 S', '保留附件 C-已改']);
+  const keepAtt = userMsgs.at(-1).message.attachments?.[0];
+  assert.ok(keepAtt?.id, 'restored message must retain attachment');
+  const keepBody = await (await fetch(`${base}/${conv.id}/attachments/${keepAtt.id}`)).text();
+  assert.equal(keepBody, 'KEEP_AFTER_RESTART');
+  assert.deepEqual(errors, []);
 });

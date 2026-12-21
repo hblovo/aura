@@ -149,6 +149,7 @@ func (s *serverImpl) buildRouter() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/conversations/{id}", s.withAuth(s.handleDeleteConversation))
 	mux.HandleFunc("GET /api/v1/conversations/{id}/attachments/{file}", s.withAuth(s.handleAttachment))
 	mux.HandleFunc("POST /api/v1/conversations/{id}/messages", s.withAuth(s.handleSubmitMessage))
+	mux.HandleFunc("POST /api/v1/conversations/{id}/pending-inputs/resume", s.withAuth(s.handleResumePendingInputs))
 	mux.HandleFunc("PATCH /api/v1/conversations/{id}/pending-inputs/{input}", s.withAuth(s.handlePendingInput))
 	mux.HandleFunc("DELETE /api/v1/conversations/{id}/pending-inputs/{input}", s.withAuth(s.handlePendingInput))
 	mux.HandleFunc("POST /api/v1/conversations/{id}/pending-inputs/{input}/move-to-front", s.withAuth(s.handlePendingInput))
@@ -266,6 +267,7 @@ func (s *serverImpl) handleGetConversation(w http.ResponseWriter, r *http.Reques
 func (s *serverImpl) handleSubmitMessage(w http.ResponseWriter, r *http.Request) {
 	id := defs.ConversationID(r.PathValue("id"))
 	var body struct {
+		ClientRequestID string               `json:"client_request_id"`
 		Text            string               `json:"text"`
 		Mode            session.InputMode    `json:"mode"`
 		ReasoningEffort defs.ReasoningEffort `json:"reasoning_effort"`
@@ -278,6 +280,7 @@ func (s *serverImpl) handleSubmitMessage(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		defer r.MultipartForm.RemoveAll()
+		body.ClientRequestID = r.PostFormValue("client_request_id")
 		body.Text = r.PostFormValue("text")
 		body.Mode = session.InputMode(r.PostFormValue("mode"))
 		body.ReasoningEffort = defs.ReasoningEffort(r.PostFormValue("reasoning_effort"))
@@ -308,11 +311,30 @@ func (s *serverImpl) handleSubmitMessage(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 		return
 	}
-	if err := s.opt.Runtime.SubmitInput(r.Context(), id, body.Text, body.Mode, body.ReasoningEffort, files...); err != nil {
+	if strings.TrimSpace(body.ClientRequestID) == "" {
+		body.ClientRequestID = r.Header.Get("Idempotency-Key")
+	}
+	res, err := s.opt.Runtime.SubmitInput(r.Context(), id, runtime.SubmitInputRequest{
+		ClientRequestID: body.ClientRequestID,
+		Text:            body.Text,
+		Mode:            body.Mode,
+		Effort:          body.ReasoningEffort,
+		Files:           files,
+	})
+	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusAccepted, map[string]bool{"ok": true})
+	writeJSON(w, http.StatusAccepted, map[string]bool{"ok": true, "duplicate": res.Duplicate})
+}
+
+func (s *serverImpl) handleResumePendingInputs(w http.ResponseWriter, r *http.Request) {
+	id := defs.ConversationID(r.PathValue("id"))
+	if err := s.opt.Runtime.ResumePendingInputs(r.Context(), id); err != nil {
+		writePendingInputError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func parseIfMatchRevision(r *http.Request) (uint64, int, string) {

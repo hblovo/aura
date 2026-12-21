@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/hblovo/aura/pkg/agent"
 	"github.com/hblovo/aura/pkg/attachment"
@@ -141,6 +142,20 @@ type Subscription struct {
 	Unsubscribe func()
 }
 
+// SubmitInput 是提交给 Session 的一条用户输入。
+type SubmitInput struct {
+	ClientRequestID string
+	Text            string
+	Mode            InputMode
+	Effort          defs.ReasoningEffort
+	Files           []defs.Attachment
+}
+
+// SubmitResult 描述一次消息提交的受理结果。
+type SubmitResult struct {
+	Duplicate bool
+}
+
 // Session 接收用户输入、串行调度 Turn 并广播实时进度。
 type Session interface {
 	// CompactContext 在空闲时启动可中断的手动压缩。
@@ -151,8 +166,12 @@ type Session interface {
 	GetID() defs.SessionID
 	// Run 启动单 goroutine 事件循环，直到 ctx 取消并等待活动 Turn 退出后返回。
 	Run(ctx context.Context) error
-	// Submit 按指定模式与可选推理强度提交一条用户输入。
-	Submit(ctx context.Context, text string, mode InputMode, effort defs.ReasoningEffort, files ...defs.Attachment) error
+	// HasClientRequest 判断指定客户端请求标识是否已被本会话受理。
+	HasClientRequest(ctx context.Context, clientRequestID string) (bool, error)
+	// Submit 按指定模式、可选幂等标识与推理强度提交一条用户输入。
+	Submit(ctx context.Context, input SubmitInput) (SubmitResult, error)
+	// ResumePendingInputs 在空闲且存在待处理消息时显式启动队首轮次。
+	ResumePendingInputs(ctx context.Context) error
 	// UpdatePendingInput 按版本条件原位编辑待处理消息正文，保留位置、附件与推理强度。
 	UpdatePendingInput(ctx context.Context, inputID string, expectedRevision uint64, text string) error
 	// DeletePendingInput 按版本条件撤回待处理消息，成功时返回该条独占的附件引用交由上层清理。
@@ -183,21 +202,70 @@ type sessionRequest interface {
 	isSessionRequest()
 }
 
-type submitRequest struct {
-	files  []defs.Attachment
-	text   string
-	mode   InputMode
-	effort defs.ReasoningEffort
-	reply  chan error
+type submitReply struct {
+	result SubmitResult
+	err    error
 }
 
+type submitRequest struct {
+	clientRequestID string
+	files           []defs.Attachment
+	text            string
+	mode            InputMode
+	effort          defs.ReasoningEffort
+	reply           chan submitReply
+}
+
+// hasClientRequestQuery 在上传附件落盘前向事件循环查询该客户端请求是否已受理。
+type hasClientRequestQuery struct {
+	clientRequestID string
+	reply           chan bool
+}
+
+func (hasClientRequestQuery) isSessionRequest() {}
+
+// resumePendingInputsRequest 在重启恢复或暂停后显式启动队首待处理消息。
+type resumePendingInputsRequest struct {
+	reply chan error
+}
+
+func (resumePendingInputsRequest) isSessionRequest() {}
+
 type queuedTurnInput struct {
-	id       string
-	revision uint64
-	turnID   defs.TurnID
-	files    []defs.Attachment
-	text     string
-	effort   defs.ReasoningEffort
+	id              string
+	clientRequestID string
+	revision        uint64
+	turnID          defs.TurnID
+	files           []defs.Attachment
+	text            string
+	effort          defs.ReasoningEffort
+}
+
+type inputLogKind string
+
+const (
+	inputLogEnqueued   inputLogKind = "enqueued"
+	inputLogEdited     inputLogKind = "edited"
+	inputLogDeleted    inputLogKind = "deleted"
+	inputLogMovedFront inputLogKind = "moved_front"
+	inputLogSteered    inputLogKind = "steered"
+	inputLogRolledOver inputLogKind = "rolled_over"
+	inputLogConsumed   inputLogKind = "consumed"
+)
+
+// inputLogRecord 持久化待处理队列状态变更与消息幂等消费记录。
+type inputLogRecord struct {
+	Kind            inputLogKind         `json:"kind"`
+	InputID         string               `json:"input_id,omitempty"`
+	InputIDs        []string             `json:"input_ids,omitempty"`
+	ClientRequestID string               `json:"client_request_id,omitempty"`
+	Revision        uint64               `json:"revision,omitempty"`
+	Text            string               `json:"text,omitempty"`
+	Effort          defs.ReasoningEffort `json:"effort,omitempty"`
+	Files           []defs.Attachment    `json:"files,omitempty"`
+	QueueKind       PendingInputKind     `json:"queue_kind,omitempty"`
+	Front           bool                 `json:"front,omitempty"`
+	TurnID          defs.TurnID          `json:"turn_id,omitempty"`
 }
 
 func (submitRequest) isSessionRequest() {}
@@ -286,9 +354,10 @@ type unsubscribeRequest struct {
 
 func (unsubscribeRequest) isSessionRequest() {}
 
-// drainSteerRequest 由原生轮次在模型调用前发起，取消时保留尚未交付的补充。
+// drainSteerRequest 由原生轮次在模型调用前发起；先通过 ack 确认未取消，再在消费记录落盘后通过 reply 交付文本。
 type drainSteerRequest struct {
 	canceled <-chan struct{}
+	ack      chan struct{}
 	reply    chan []string
 }
 
@@ -455,6 +524,7 @@ type sessionImpl struct {
 	drafts               map[defs.ItemID]*streamingDraft
 	queuedInputs         []queuedTurnInput
 	unreadSteers         []queuedTurnInput
+	seenClientRequests   map[string]struct{}
 	activeTurnID         defs.TurnID
 	activeTurnCompacting bool
 	cancelActiveTurn     context.CancelFunc
@@ -502,6 +572,7 @@ func NewSession(opt SessionOpt) (Session, error) {
 		runStarted:           make(chan struct{}, 1),
 		stopped:              make(chan struct{}),
 		drafts:               make(map[defs.ItemID]*streamingDraft),
+		seenClientRequests:   make(map[string]struct{}),
 		pendingApprovals:     make(map[string]*pendingApproval),
 		activeMCPDiscoveries: make(map[string]*activeMCPDiscovery),
 		mcpStatuses:          make(map[string]agent.MCPServerStatus),
@@ -628,26 +699,76 @@ func (s *sessionImpl) Run(ctx context.Context) error {
 	}
 }
 
-func (s *sessionImpl) Submit(ctx context.Context, text string, mode InputMode, effort defs.ReasoningEffort, files ...defs.Attachment) error {
-	if strings.TrimSpace(text) == "" {
-		return errors.New("input text is required")
+func validateClientRequestID(raw string) (string, error) {
+	id := strings.TrimSpace(raw)
+	if id == "" {
+		return "", nil
 	}
+	if len(id) > 128 || strings.IndexFunc(id, unicode.IsControl) >= 0 {
+		return "", errors.New("invalid client_request_id")
+	}
+	return id, nil
+}
+
+func (s *sessionImpl) HasClientRequest(ctx context.Context, clientRequestID string) (bool, error) {
+	reqID, err := validateClientRequestID(clientRequestID)
+	if err != nil {
+		return false, err
+	}
+	if reqID == "" {
+		return false, nil
+	}
+	reply := make(chan bool, 1)
+	if err := s.sendRequest(ctx, hasClientRequestQuery{clientRequestID: reqID, reply: reply}); err != nil {
+		return false, err
+	}
+	return waitForSessionReply(ctx, reply, s.stopped)
+}
+
+func (s *sessionImpl) Submit(ctx context.Context, input SubmitInput) (SubmitResult, error) {
+	reqID, err := validateClientRequestID(input.ClientRequestID)
+	if err != nil {
+		return SubmitResult{}, err
+	}
+	if strings.TrimSpace(input.Text) == "" {
+		return SubmitResult{}, errors.New("input text is required")
+	}
+	mode := input.Mode
 	if mode == "" {
 		mode = InputModeNormal
 	}
 	switch mode {
 	case InputModeNormal, InputModeSteer, InputModeInterrupt:
 	default:
-		return fmt.Errorf("invalid input mode %q", mode)
+		return SubmitResult{}, fmt.Errorf("invalid input mode %q", mode)
 	}
-	if !defs.IsValidReasoningEffort(effort) {
-		return fmt.Errorf("invalid reasoning effort %q", effort)
+	if !defs.IsValidReasoningEffort(input.Effort) {
+		return SubmitResult{}, fmt.Errorf("invalid reasoning effort %q", input.Effort)
 	}
-	if len(files) > 0 && mode == InputModeSteer {
+	if len(input.Files) > 0 && mode == InputModeSteer {
 		mode = InputModeNormal
 	}
+	reply := make(chan submitReply, 1)
+	if err := s.sendRequest(ctx, submitRequest{
+		clientRequestID: reqID,
+		files:           slices.Clone(input.Files),
+		text:            input.Text,
+		mode:            mode,
+		effort:          input.Effort,
+		reply:           reply,
+	}); err != nil {
+		return SubmitResult{}, err
+	}
+	res, err := waitForSessionReply(ctx, reply, s.stopped)
+	if err != nil {
+		return SubmitResult{}, err
+	}
+	return res.result, res.err
+}
+
+func (s *sessionImpl) ResumePendingInputs(ctx context.Context) error {
 	reply := make(chan error, 1)
-	if err := s.sendRequest(ctx, submitRequest{files: slices.Clone(files), text: text, mode: mode, effort: effort, reply: reply}); err != nil {
+	if err := s.sendRequest(ctx, resumePendingInputsRequest{reply: reply}); err != nil {
 		return err
 	}
 	return s.waitForCommand(ctx, reply)
@@ -796,20 +917,34 @@ func (s *sessionImpl) sendRequest(ctx context.Context, req sessionRequest) error
 
 func (s *sessionImpl) handleRequest(ctx context.Context, req sessionRequest, stopping bool) {
 	switch r := req.(type) {
+	case hasClientRequestQuery:
+		_, seen := s.seenClientRequests[r.clientRequestID]
+		r.reply <- seen
+
 	case submitRequest:
 		if stopping {
-			r.reply <- errors.New("session is stopping")
+			r.reply <- submitReply{err: errors.New("session is stopping")}
 			return
+		}
+		if r.clientRequestID != "" {
+			if _, dup := s.seenClientRequests[r.clientRequestID]; dup {
+				r.reply <- submitReply{result: SubmitResult{Duplicate: true}}
+				return
+			}
 		}
 		if s.activeTurnID == "" {
 			if len(s.queuedInputs) == 0 || r.mode == InputModeInterrupt {
-				r.reply <- s.startTurn(ctx, r.text, r.effort, r.files, false)
+				err := s.startTurn(ctx, "", r.clientRequestID, r.text, r.effort, r.files, false)
+				if err == nil && r.clientRequestID != "" {
+					s.seenClientRequests[r.clientRequestID] = struct{}{}
+				}
+				r.reply <- submitReply{err: err}
 				return
 			}
-			// 日志恢复后先重试原队首。空闲时发来的补充不能误入刚启动的轮次。
+			// 日志恢复或重启暂停后先重试原队首。空闲时发来的补充不能误入刚启动的轮次。
 			r.mode = InputModeNormal
 			if err := s.scheduleNextTurn(ctx); err != nil {
-				r.reply <- err
+				r.reply <- submitReply{err: err}
 				return
 			}
 		}
@@ -825,34 +960,85 @@ func (s *sessionImpl) handleRequest(ctx context.Context, req sessionRequest, sto
 				}
 				// 事件循环自身直接消费已落盘的消息，避免向已满的 turnEvents 回写而阻塞。
 				if err := s.persistItem(ctx, item); err != nil {
-					r.reply <- err
+					r.reply <- submitReply{err: err}
 					return
 				}
+				if r.clientRequestID != "" {
+					if err := s.persistInputRecord(ctx, inputLogRecord{Kind: inputLogConsumed, ClientRequestID: r.clientRequestID, TurnID: s.activeTurnID}); err != nil {
+						r.reply <- submitReply{err: err}
+						return
+					}
+					s.seenClientRequests[r.clientRequestID] = struct{}{}
+				}
 				s.handleTurnEvent(ctx, turnItemEvent{turnID: item.TurnID, item: item}, stopping)
-				r.reply <- nil
+				r.reply <- submitReply{}
 				return
 			}
 		}
-		entry := queuedTurnInput{id: defs.NewID("qin"), revision: 1, files: r.files, text: r.text, effort: r.effort}
+		entry := queuedTurnInput{
+			id:              defs.NewID("qin"),
+			clientRequestID: r.clientRequestID,
+			revision:        1,
+			files:           r.files,
+			text:            r.text,
+			effort:          r.effort,
+		}
+		queueKind := PendingInputNextTurn
+		front := false
 		switch {
 		case r.mode == InputModeInterrupt:
+			front = true
+		case r.mode == InputModeSteer && s.external == nil && !s.activeTurnCompacting:
+			queueKind = PendingInputCurrentTurn
+			entry.turnID = s.activeTurnID
+		}
+		if err := s.persistInputRecord(ctx, inputLogRecord{
+			Kind:            inputLogEnqueued,
+			InputID:         entry.id,
+			ClientRequestID: entry.clientRequestID,
+			Revision:        entry.revision,
+			QueueKind:       queueKind,
+			Front:           front,
+			TurnID:          entry.turnID,
+			Text:            entry.text,
+			Effort:          entry.effort,
+			Files:           entry.files,
+		}); err != nil {
+			r.reply <- submitReply{err: fmt.Errorf("保存待处理消息失败: %w", err)}
+			return
+		}
+		if entry.clientRequestID != "" {
+			s.seenClientRequests[entry.clientRequestID] = struct{}{}
+		}
+		switch {
+		case front:
 			s.queuedInputs = slices.Insert(s.queuedInputs, 0, entry)
 			s.cancelActiveTurn()
-		case r.mode == InputModeSteer && s.external == nil && !s.activeTurnCompacting:
-			entry.turnID = s.activeTurnID
+		case queueKind == PendingInputCurrentTurn:
 			s.unreadSteers = append(s.unreadSteers, entry)
 		default:
 			s.queuedInputs = append(s.queuedInputs, entry)
 		}
 		s.broadcastQueueUpdated()
-		r.reply <- nil
+		r.reply <- submitReply{}
+
+	case resumePendingInputsRequest:
+		if stopping {
+			r.reply <- errors.New("session is stopping")
+			return
+		}
+		if s.activeTurnID != "" || len(s.queuedInputs) == 0 {
+			r.reply <- nil
+			return
+		}
+		r.reply <- s.scheduleNextTurn(ctx)
 
 	case pendingInputRequest:
 		if stopping {
 			r.reply <- pendingInputResult{err: errors.New("session is stopping")}
 			return
 		}
-		r.reply <- s.handlePendingInput(r)
+		r.reply <- s.handlePendingInput(ctx, r)
 
 	case compactRequest:
 		switch {
@@ -863,7 +1049,7 @@ func (s *sessionImpl) handleRequest(ctx context.Context, req sessionRequest, sto
 		case !s.getContextBudget().CanCompact:
 			r.reply <- errors.New("没有可压缩的新历史")
 		default:
-			r.reply <- s.startTurn(ctx, "", "", nil, true)
+			r.reply <- s.startTurn(ctx, "", "", "", "", nil, true)
 		}
 	case interruptRequest:
 		if s.cancelActiveTurn != nil {
@@ -940,18 +1126,36 @@ func (s *sessionImpl) handleRequest(ctx context.Context, req sessionRequest, sto
 		}
 
 	case drainSteerRequest:
-		out := make([]string, len(s.unreadSteers))
-		for i, st := range s.unreadSteers {
-			out[i] = st.text
+		if len(s.unreadSteers) == 0 {
+			select {
+			case r.ack <- struct{}{}:
+				r.reply <- nil
+			case <-r.canceled:
+			}
+			return
 		}
 		select {
-		case r.reply <- out:
-			if len(out) > 0 {
-				s.unreadSteers = nil
-				s.broadcastQueueUpdated()
-			}
+		case r.ack <- struct{}{}:
 		case <-r.canceled:
+			return
 		}
+		out := make([]string, len(s.unreadSteers))
+		ids := make([]string, len(s.unreadSteers))
+		for i, st := range s.unreadSteers {
+			out[i] = st.text
+			ids[i] = st.id
+		}
+		// 消费记录落盘后再交给 Agent，避免崩溃后把已执行补充还原回队列。
+		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		err := s.persistInputRecord(saveCtx, inputLogRecord{Kind: inputLogConsumed, InputIDs: ids, TurnID: s.activeTurnID})
+		cancel()
+		if err != nil {
+			r.reply <- nil
+			return
+		}
+		s.unreadSteers = nil
+		s.broadcastQueueUpdated()
+		r.reply <- out
 
 	case approvalAskRequest:
 		s.pendingApprovals[r.req.ID] = &pendingApproval{req: r.req, reply: r.reply}
@@ -1052,7 +1256,7 @@ func (s *sessionImpl) handleRequest(ctx context.Context, req sessionRequest, sto
 	}
 }
 
-func (s *sessionImpl) handlePendingInput(r pendingInputRequest) pendingInputResult {
+func (s *sessionImpl) handlePendingInput(ctx context.Context, r pendingInputRequest) pendingInputResult {
 	matches := func(item queuedTurnInput) bool { return item.id == r.id }
 	queue := &s.queuedInputs
 	index := slices.IndexFunc(*queue, matches)
@@ -1081,13 +1285,34 @@ func (s *sessionImpl) handlePendingInput(r pendingInputRequest) pendingInputResu
 			item.text = "请查看附件"
 		}
 		item.revision++
+		if err := s.persistInputRecord(ctx, inputLogRecord{
+			Kind:     inputLogEdited,
+			InputID:  item.id,
+			Revision: item.revision,
+			Text:     item.text,
+		}); err != nil {
+			return pendingInputResult{err: fmt.Errorf("保存待处理消息修改失败: %w", err)}
+		}
 		(*queue)[index] = item
 	case deleteInput:
+		if err := s.persistInputRecord(ctx, inputLogRecord{
+			Kind:     inputLogDeleted,
+			InputID:  item.id,
+			Revision: item.revision,
+		}); err != nil {
+			return pendingInputResult{err: fmt.Errorf("保存待处理消息撤回失败: %w", err)}
+		}
 		result.files = item.files
 		*queue = slices.Delete(*queue, index, index+1)
 	case moveInputToFront:
 		if index == 0 {
 			return result
+		}
+		if err := s.persistInputRecord(ctx, inputLogRecord{
+			Kind:    inputLogMovedFront,
+			InputID: item.id,
+		}); err != nil {
+			return pendingInputResult{err: fmt.Errorf("保存待处理消息顺序失败: %w", err)}
 		}
 		copy(s.queuedInputs[1:index+1], s.queuedInputs[:index])
 		s.queuedInputs[0] = item
@@ -1107,9 +1332,17 @@ func (s *sessionImpl) handlePendingInput(r pendingInputRequest) pendingInputResu
 		if result.err != nil {
 			return result
 		}
-		s.queuedInputs = slices.Delete(s.queuedInputs, index, index+1)
 		item.revision++
 		item.turnID = s.activeTurnID
+		if err := s.persistInputRecord(ctx, inputLogRecord{
+			Kind:     inputLogSteered,
+			InputID:  item.id,
+			Revision: item.revision,
+			TurnID:   item.turnID,
+		}); err != nil {
+			return pendingInputResult{err: fmt.Errorf("保存本轮补充状态失败: %w", err)}
+		}
+		s.queuedInputs = slices.Delete(s.queuedInputs, index, index+1)
 		s.unreadSteers = append(s.unreadSteers, item)
 	}
 	s.broadcastQueueUpdated()
@@ -1354,10 +1587,15 @@ func (s *sessionImpl) handleTurnEvent(ctx context.Context, ev turnEvent, stoppin
 		// 本轮未能消费的补充输入按原顺序回滚到普通队首，沿用原 ID 并递增版本。
 		rolledOver := len(s.unreadSteers) > 0
 		if rolledOver {
+			ids := make([]string, len(s.unreadSteers))
 			for i := range s.unreadSteers {
+				ids[i] = s.unreadSteers[i].id
 				s.unreadSteers[i].revision++
 				s.unreadSteers[i].turnID = ""
 			}
+			rolloverCtx, cancelRollover := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			_ = s.persistInputRecord(rolloverCtx, inputLogRecord{Kind: inputLogRolledOver, InputIDs: ids})
+			cancelRollover()
 			s.queuedInputs = append(s.unreadSteers, s.queuedInputs...)
 			s.unreadSteers = nil
 		}
@@ -1407,7 +1645,7 @@ func (s *sessionImpl) handleTurnEvent(ctx context.Context, ev turnEvent, stoppin
 // scheduleNextTurn 在启动记录落盘后才移除队首，失败时保留原版本及附件。
 func (s *sessionImpl) scheduleNextTurn(ctx context.Context) error {
 	next := s.queuedInputs[0]
-	if err := s.startTurn(ctx, next.text, next.effort, next.files, false); err != nil {
+	if err := s.startTurn(ctx, next.id, next.clientRequestID, next.text, next.effort, next.files, false); err != nil {
 		return err
 	}
 	s.queuedInputs[0] = queuedTurnInput{}
@@ -1416,15 +1654,17 @@ func (s *sessionImpl) scheduleNextTurn(ctx context.Context) error {
 	return nil
 }
 
-func (s *sessionImpl) startTurn(ctx context.Context, prompt string, effort defs.ReasoningEffort, files []defs.Attachment, compactOnly bool) error {
+func (s *sessionImpl) startTurn(ctx context.Context, inputID, clientRequestID, prompt string, effort defs.ReasoningEffort, files []defs.Attachment, compactOnly bool) error {
 	turnID := defs.TurnID(defs.NewID("turn"))
 	now := time.Now().UnixMilli()
 	turnRec := defs.TurnRecord{
-		Compaction: compactOnly,
-		TurnID:     turnID,
-		Status:     defs.TurnStatusRunning,
-		StartedAt:  now,
-		UpdatedAt:  now,
+		Compaction:      compactOnly,
+		TurnID:          turnID,
+		InputID:         inputID,
+		ClientRequestID: clientRequestID,
+		Status:          defs.TurnStatusRunning,
+		StartedAt:       now,
+		UpdatedAt:       now,
 	}
 	if err := s.persistTurnRecord(ctx, turnRec); err != nil {
 		return fmt.Errorf("保存轮次启动记录失败: %w", err)
@@ -1582,9 +1822,17 @@ func (s *sessionImpl) startTurn(ctx context.Context, prompt string, effort defs.
 	opt.CompactOnly = compactOnly
 	opt.ContextBudgetTokens = s.getContextLimit(modelLimit)
 	opt.DrainSteer = func() []string {
-		reply := make(chan []string)
+		ack := make(chan struct{})
+		reply := make(chan []string, 1)
 		select {
-		case s.requests <- drainSteerRequest{reply: reply, canceled: turnCtx.Done()}:
+		case s.requests <- drainSteerRequest{canceled: turnCtx.Done(), ack: ack, reply: reply}:
+		case <-turnCtx.Done():
+			return nil
+		case <-s.stopped:
+			return nil
+		}
+		select {
+		case <-ack:
 		case <-turnCtx.Done():
 			return nil
 		case <-s.stopped:
@@ -1664,6 +1912,19 @@ func (s *sessionImpl) persistItem(ctx context.Context, item *defs.Item) error {
 
 func (s *sessionImpl) turnsStreamID() storage.StreamID {
 	return storage.StreamID(string(s.opt.SessionID) + "_turns")
+}
+
+func (s *sessionImpl) inputsStreamID() storage.StreamID {
+	return storage.StreamID(string(s.opt.SessionID) + "_inputs")
+}
+
+func (s *sessionImpl) persistInputRecord(ctx context.Context, rec inputLogRecord) error {
+	payload, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	_, err = s.opt.LogStorage.Append(ctx, storage.StreamPath(s.opt.ConversationID), s.inputsStreamID(), payload)
+	return err
 }
 
 func (s *sessionImpl) markTurnFirstToken() {
@@ -1759,6 +2020,12 @@ func (s *sessionImpl) loadHistory(ctx context.Context) error {
 				rec.StartedAt = rec.UpdatedAt
 			}
 		} else {
+			if rec.InputID == "" {
+				rec.InputID = prev.InputID
+			}
+			if rec.ClientRequestID == "" {
+				rec.ClientRequestID = prev.ClientRequestID
+			}
 			if rec.StartedAt == 0 {
 				rec.StartedAt = prev.StartedAt
 			}
@@ -1772,10 +2039,170 @@ func (s *sessionImpl) loadHistory(ctx context.Context) error {
 	if err := s.repairInterruptedState(ctx, turnOrder, latestTurns); err != nil {
 		return err
 	}
+	consumedInputs := make(map[string]struct{})
 	s.turns = make([]defs.TurnRecord, 0, len(turnOrder))
 	for _, turnID := range turnOrder {
-		s.turns = append(s.turns, latestTurns[turnID])
+		rec := latestTurns[turnID]
+		s.turns = append(s.turns, rec)
+		if rec.InputID != "" {
+			consumedInputs[rec.InputID] = struct{}{}
+		}
+		if rec.ClientRequestID != "" {
+			s.seenClientRequests[rec.ClientRequestID] = struct{}{}
+		}
 	}
+	return s.loadInputLog(ctx, consumedInputs)
+}
+
+// loadInputLog 重放持久化队列与幂等日志，只恢复确认尚未开始执行的待处理消息。
+func (s *sessionImpl) loadInputLog(ctx context.Context, consumedInputs map[string]struct{}) error {
+	var queued []queuedTurnInput
+	var steers []queuedTurnInput
+	req := storage.ListLogEntriesRequest{Path: storage.StreamPath(s.opt.ConversationID), StreamID: s.inputsStreamID(), Limit: 128}
+	for {
+		page, err := s.opt.LogStorage.List(ctx, req)
+		if err != nil {
+			return err
+		}
+		for _, entry := range page.Items {
+			var rec inputLogRecord
+			if err := json.Unmarshal(entry.Payload, &rec); err != nil {
+				return fmt.Errorf("corrupt input log record: %w", err)
+			}
+			if rec.ClientRequestID != "" {
+				s.seenClientRequests[rec.ClientRequestID] = struct{}{}
+			}
+			switch rec.Kind {
+			case inputLogEnqueued:
+				if rec.InputID == "" || rec.Revision == 0 || !defs.IsValidReasoningEffort(rec.Effort) {
+					return fmt.Errorf("待处理队列日志第 %d 条的入队记录无效", entry.Ordinal)
+				}
+				if rec.QueueKind != PendingInputNextTurn && rec.QueueKind != PendingInputCurrentTurn {
+					return fmt.Errorf("待处理队列日志第 %d 条的队列类型 %q 无效", entry.Ordinal, rec.QueueKind)
+				}
+				item := queuedTurnInput{
+					id:              rec.InputID,
+					clientRequestID: rec.ClientRequestID,
+					revision:        rec.Revision,
+					turnID:          rec.TurnID,
+					files:           slices.Clone(rec.Files),
+					text:            rec.Text,
+					effort:          rec.Effort,
+				}
+				switch {
+				case rec.QueueKind == PendingInputCurrentTurn:
+					steers = append(steers, item)
+				case rec.Front:
+					queued = slices.Insert(queued, 0, item)
+				default:
+					queued = append(queued, item)
+				}
+			case inputLogEdited:
+				if rec.InputID == "" || rec.Revision == 0 {
+					return fmt.Errorf("待处理队列日志第 %d 条的编辑记录无效", entry.Ordinal)
+				}
+				if idx := slices.IndexFunc(queued, func(it queuedTurnInput) bool { return it.id == rec.InputID }); idx >= 0 {
+					queued[idx].text = rec.Text
+					queued[idx].revision = rec.Revision
+				} else if idx := slices.IndexFunc(steers, func(it queuedTurnInput) bool { return it.id == rec.InputID }); idx >= 0 {
+					steers[idx].text = rec.Text
+					steers[idx].revision = rec.Revision
+				}
+			case inputLogDeleted:
+				if rec.InputID == "" {
+					return fmt.Errorf("待处理队列日志第 %d 条缺少撤回消息 ID", entry.Ordinal)
+				}
+				queued = slices.DeleteFunc(queued, func(it queuedTurnInput) bool { return it.id == rec.InputID })
+				steers = slices.DeleteFunc(steers, func(it queuedTurnInput) bool { return it.id == rec.InputID })
+			case inputLogMovedFront:
+				if rec.InputID == "" {
+					return fmt.Errorf("待处理队列日志第 %d 条缺少置顶消息 ID", entry.Ordinal)
+				}
+				if idx := slices.IndexFunc(queued, func(it queuedTurnInput) bool { return it.id == rec.InputID }); idx > 0 {
+					item := queued[idx]
+					copy(queued[1:idx+1], queued[:idx])
+					queued[0] = item
+				}
+			case inputLogSteered:
+				if rec.InputID == "" || rec.Revision == 0 {
+					return fmt.Errorf("待处理队列日志第 %d 条的补充记录无效", entry.Ordinal)
+				}
+				if idx := slices.IndexFunc(queued, func(it queuedTurnInput) bool { return it.id == rec.InputID }); idx >= 0 {
+					item := queued[idx]
+					queued = slices.Delete(queued, idx, idx+1)
+					item.revision = rec.Revision
+					item.turnID = rec.TurnID
+					steers = append(steers, item)
+				}
+			case inputLogRolledOver:
+				if len(rec.InputIDs) == 0 {
+					return fmt.Errorf("待处理队列日志第 %d 条缺少回滚消息 ID", entry.Ordinal)
+				}
+				var moved []queuedTurnInput
+				for _, id := range rec.InputIDs {
+					idx := slices.IndexFunc(steers, func(it queuedTurnInput) bool { return it.id == id })
+					if idx < 0 {
+						continue
+					}
+					item := steers[idx]
+					steers = slices.Delete(steers, idx, idx+1)
+					item.revision++
+					item.turnID = ""
+					moved = append(moved, item)
+				}
+				if len(moved) > 0 {
+					queued = append(moved, queued...)
+				}
+			case inputLogConsumed:
+				if rec.InputID == "" && len(rec.InputIDs) == 0 && rec.ClientRequestID == "" {
+					return fmt.Errorf("待处理队列日志第 %d 条的消费记录无效", entry.Ordinal)
+				}
+				if rec.InputID != "" {
+					consumedInputs[rec.InputID] = struct{}{}
+					queued = slices.DeleteFunc(queued, func(it queuedTurnInput) bool { return it.id == rec.InputID })
+					steers = slices.DeleteFunc(steers, func(it queuedTurnInput) bool { return it.id == rec.InputID })
+				}
+				for _, id := range rec.InputIDs {
+					consumedInputs[id] = struct{}{}
+					queued = slices.DeleteFunc(queued, func(it queuedTurnInput) bool { return it.id == id })
+					steers = slices.DeleteFunc(steers, func(it queuedTurnInput) bool { return it.id == id })
+				}
+			default:
+				return fmt.Errorf("待处理队列日志第 %d 条的操作类型 %q 无效", entry.Ordinal, rec.Kind)
+			}
+		}
+		if page.Next == 0 {
+			break
+		}
+		if page.Next <= req.Cursor {
+			return errors.New("待处理队列日志分页游标未前进")
+		}
+		req.Cursor = page.Next
+	}
+
+	queued = slices.DeleteFunc(queued, func(it queuedTurnInput) bool {
+		_, consumed := consumedInputs[it.id]
+		return consumed
+	})
+	steers = slices.DeleteFunc(steers, func(it queuedTurnInput) bool {
+		_, consumed := consumedInputs[it.id]
+		return consumed
+	})
+	// 重启后无运行中的轮次，未消费的本轮补充按原顺序回滚到普通队首并落盘，确保再次重启幂等。
+	if len(steers) > 0 {
+		ids := make([]string, len(steers))
+		for i := range steers {
+			ids[i] = steers[i].id
+			steers[i].revision++
+			steers[i].turnID = ""
+		}
+		if err := s.persistInputRecord(ctx, inputLogRecord{Kind: inputLogRolledOver, InputIDs: ids}); err != nil {
+			return err
+		}
+		queued = append(steers, queued...)
+	}
+	s.queuedInputs = queued
+	s.unreadSteers = nil
 	return nil
 }
 
@@ -1850,13 +2277,15 @@ func (s *sessionImpl) repairInterruptedState(ctx context.Context, turnOrder []de
 			s.history = append(s.history, errItem)
 		}
 		repairedRec := defs.TurnRecord{
-			Compaction:   rec.Compaction,
-			TurnID:       turnID,
-			Status:       defs.TurnStatusInterrupted,
-			Error:        "runtime restarted before turn finished",
-			StartedAt:    rec.StartedAt,
-			FirstTokenAt: rec.FirstTokenAt,
-			UpdatedAt:    now,
+			Compaction:      rec.Compaction,
+			TurnID:          turnID,
+			InputID:         rec.InputID,
+			ClientRequestID: rec.ClientRequestID,
+			Status:          defs.TurnStatusInterrupted,
+			Error:           "runtime restarted before turn finished",
+			StartedAt:       rec.StartedAt,
+			FirstTokenAt:    rec.FirstTokenAt,
+			UpdatedAt:       now,
 		}
 		if err := s.persistTurnRecord(ctx, repairedRec); err != nil {
 			return err

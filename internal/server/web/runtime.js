@@ -61,13 +61,19 @@ let selectionVersion = 0;
 const conversationDrafts = new Map();
 let draftTimer;
 
+function newClientRequestID() {
+  if (globalThis.crypto?.randomUUID) return "req_" + crypto.randomUUID();
+  return "req_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 10);
+}
+
 function getComposerDraft(id) {
   if (!conversationDrafts.has(id)) {
-    const draft = { text: "", files: [], missing: 0 };
+    const draft = { text: "", files: [], missing: 0, requestId: "" };
     try {
       const saved = JSON.parse(sessionStorage.getItem("aura.draft." + id));
       draft.unconfirmed = saved?.unconfirmed === true;
       if (typeof saved?.text === "string") draft.text = saved.text;
+      if (typeof saved?.requestId === "string") draft.requestId = saved.requestId;
       if (Number.isInteger(saved?.count) && saved.count > 0) draft.missing = saved.count;
     } catch { /* 存储受限时仍可在当前页面切换会话。 */ }
     conversationDrafts.set(id, draft);
@@ -75,13 +81,18 @@ function getComposerDraft(id) {
   return conversationDrafts.get(id);
 }
 
-// 仅保存文字、附件数和待核对标记，文件内容始终留在内存中。
+// 仅保存文字、附件数、幂等请求标识和待核对标记，文件内容始终留在内存中。
 function persistComposerDraft(id) {
   const draft = conversationDrafts.get(id);
   const key = "aura.draft." + id;
   try {
     if (!draft || (!draft.text && !draft.files.length && !draft.missing)) sessionStorage.removeItem(key);
-    else sessionStorage.setItem(key, JSON.stringify({text: draft.text, count: draft.files.length + draft.missing, unconfirmed: draft.unconfirmed}));
+    else sessionStorage.setItem(key, JSON.stringify({
+      text: draft.text,
+      count: draft.files.length + draft.missing,
+      unconfirmed: draft.unconfirmed,
+      requestId: draft.requestId || "",
+    }));
   } catch {
     // 容量用尽时不要在刷新后恢复旧内容。
     try { sessionStorage.removeItem(key); } catch {}
@@ -1866,11 +1877,14 @@ async function submit(mode) {
       if (!convID || activeConvId !== convID || getComposerDraft(convID) !== draft) return;
     }
     const path = "/api/v1/conversations/" + encodeURIComponent(convID) + "/messages";
-    // 刷新或断网时可能已经送达，收到明确回执前不自动重发。
+    // 同一未确认草稿重试时复用 client_request_id，服务端去重避免重复起轮次或重复存附件。
+    const requestId = draft.requestId || newClientRequestID();
+    draft.requestId = requestId;
     draft.unconfirmed = true;
     persistComposerDraft(convID);
     if (files.length) {
       const form = new FormData();
+      form.set("client_request_id", requestId);
       form.set("text", text);
       form.set("mode", mode);
       form.set("reasoning_effort", reasoningEffort);
@@ -1879,13 +1893,20 @@ async function submit(mode) {
       if (res.status === 401) { authOverlay.style.display="flex"; throw Error("unauthorized"); }
       if (!res.ok) throw Error((await res.json()).error || "上传失败");
     } else {
-      await api(path, {method:"POST", signal:AbortSignal.timeout(30000), body:JSON.stringify({text,mode,reasoning_effort:reasoningEffort})});
+      await api(path, {method:"POST", signal:AbortSignal.timeout(30000), body:JSON.stringify({client_request_id:requestId,text,mode,reasoning_effort:reasoningEffort})});
     }
     // 回执只消费提交时的草稿。发送期间重新输入相同文字也属于新草稿。
     const latest = conversationDrafts.get(convID);
     if (!latest) return;
     const remaining = latest.files.filter(file => !files.includes(file));
-    saveComposerDraft(convID, {...latest, unconfirmed: false, error: "", text: latest === draft ? "" : latest.text, files: remaining});
+    saveComposerDraft(convID, {
+      ...latest,
+      requestId: latest === draft ? "" : latest.requestId,
+      unconfirmed: latest === draft ? false : latest.unconfirmed,
+      error: latest === draft ? "" : latest.error,
+      text: latest === draft ? "" : latest.text,
+      files: remaining,
+    });
     if (activeConvId === convID && latest === draft) {
       input.value = "";
       input.dispatchEvent(new Event("input", { bubbles: true }));
@@ -1894,9 +1915,9 @@ async function submit(mode) {
     window.dispatchEvent(new CustomEvent("aura:submit-failed"));
     const latest = conversationDrafts.get(convID);
     const unknown = !!draft.unconfirmed && (e instanceof TypeError || e instanceof SyntaxError || e.name === "TimeoutError");
-    if (latest) {
+    if (latest === draft) {
       const error = e.message === "unauthorized" ? "" : "发送失败，草稿已保留。" + String(e.message).slice(0, 160);
-      saveComposerDraft(convID, {...latest, unconfirmed: unknown, error});
+      saveComposerDraft(convID, {...latest, unconfirmed: unknown, requestId: unknown ? (draft.requestId || "") : "", error});
     }
     if (unknown) window.auraResyncSession(convID);
   } finally {
@@ -2050,7 +2071,7 @@ if (window.visualViewport) {
 $("promptInput").addEventListener("input", event => {
   syncPromptHeight();
   const draft = getComposerDraft(activeConvId);
-  conversationDrafts.set(activeConvId, {...draft, text: event.target.value, unconfirmed: false, error: ""});
+  conversationDrafts.set(activeConvId, {...draft, text: event.target.value, requestId: "", unconfirmed: false, error: ""});
   if (draft.error || draft.unconfirmed) syncSendButton();
   clearTimeout(draftTimer);
   draftTimer = setTimeout(flushComposerDraft, 180);

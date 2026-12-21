@@ -8,6 +8,8 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -153,7 +155,7 @@ func TestPendingInputsHTTPAPIAndAttachmentCleanup(t *testing.T) {
 	}
 
 	// 启动 convA 第 1 轮并阻塞。
-	if err := rt.SubmitInput(ctx, convA.ID, "running", session.InputModeNormal, ""); err != nil {
+	if _, err := rt.SubmitInput(ctx, convA.ID, runtime.SubmitInputRequest{Text: "running", Mode: session.InputModeNormal}); err != nil {
 		t.Fatal(err)
 	}
 	<-model.startedCh
@@ -176,7 +178,7 @@ func TestPendingInputsHTTPAPIAndAttachmentCleanup(t *testing.T) {
 	// 两条队列消息分别上传同名文件 notes.txt（内容不同），另排一条纯文本。
 	uploadMessage(convA.ID, "msg1", "notes.txt", "CONTENT_ONE")
 	uploadMessage(convA.ID, "msg2", "notes.txt", "CONTENT_TWO")
-	if err := rt.SubmitInput(ctx, convA.ID, "plain3", session.InputModeNormal, ""); err != nil {
+	if _, err := rt.SubmitInput(ctx, convA.ID, runtime.SubmitInputRequest{Text: "plain3", Mode: session.InputModeNormal}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -277,5 +279,143 @@ func TestPendingInputsHTTPAPIAndAttachmentCleanup(t *testing.T) {
 	rAtt2Again.Body.Close()
 	if rAtt2Again.StatusCode != http.StatusOK {
 		t.Fatalf("attachment after failed late delete status=%d, want 200", rAtt2Again.StatusCode)
+	}
+}
+
+func TestMessageSubmitIdempotencyAndAttachmentDedup(t *testing.T) {
+	wsDir := t.TempDir()
+	ws, err := workspace.NewLocalWorkspace(workspace.NewLocalWorkspaceOpt(wsDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := file.NewFileLogStorage(file.NewFileLogStorageOpt(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	model := &queueBlockingModel{startedCh: make(chan int, 8), release1: make(chan struct{})}
+	rt, err := runtime.NewRuntime(runtime.NewRuntimeOpt(model, ws, store))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	rtDone := make(chan error, 1)
+	go func() { rtDone <- rt.Run(ctx) }()
+	defer func() {
+		select {
+		case <-model.release1:
+		default:
+			close(model.release1)
+		}
+		cancel()
+		<-rtDone
+	}()
+
+	srvOpt := NewServerOpt("127.0.0.1:0", "secret", rt)
+	srvOpt.Workspace = ws
+	srv, err := NewServer(srvOpt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	conv, err := rt.CreateConversation(ctx, "Idem")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	postJSON := func(path string, body any, idempotencyKey string) (int, map[string]any) {
+		t.Helper()
+		raw, _ := json.Marshal(body)
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+path, bytes.NewReader(raw))
+		req.Header.Set("Authorization", "Bearer secret")
+		req.Header.Set("Content-Type", "application/json")
+		if idempotencyKey != "" {
+			req.Header.Set("Idempotency-Key", idempotencyKey)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+
+	postMultipart := func(reqID, text, filename, content string) (int, map[string]any) {
+		t.Helper()
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		_ = mw.WriteField("client_request_id", reqID)
+		_ = mw.WriteField("text", text)
+		_ = mw.WriteField("mode", "normal")
+		fw, _ := mw.CreateFormFile("files", filename)
+		_, _ = fw.Write([]byte(content))
+		mw.Close()
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/conversations/"+string(conv.ID)+"/messages", &buf)
+		req.Header.Set("Authorization", "Bearer secret")
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+
+	// 1. 空闲直启 JSON 幂等：重试返回 duplicate=true，不启动第二轮。
+	msgPath := "/api/v1/conversations/" + string(conv.ID) + "/messages"
+	if code, out := postJSON(msgPath, map[string]any{"client_request_id": "req_turn_1", "text": "first"}, ""); code != http.StatusAccepted || out["duplicate"] != false {
+		t.Fatalf("first submit = (%d, %+v)", code, out)
+	}
+	<-model.startedCh
+	if code, out := postJSON(msgPath, map[string]any{"client_request_id": "req_turn_1", "text": "first"}, ""); code != http.StatusAccepted || out["duplicate"] != true {
+		t.Fatalf("duplicate idle submit = (%d, %+v)", code, out)
+	}
+
+	// 2. 运行中带附件上传幂等：重试返回 duplicate=true，队列只有 1 条且磁盘附件目录只有 1 份。
+	if code, out := postMultipart("req_upload_1", "with file", "spec.txt", "SPEC_BYTES"); code != http.StatusAccepted || out["duplicate"] != false {
+		t.Fatalf("first upload = (%d, %+v)", code, out)
+	}
+	if code, out := postMultipart("req_upload_1", "with file", "spec.txt", "SPEC_BYTES"); code != http.StatusAccepted || out["duplicate"] != true {
+		t.Fatalf("duplicate upload = (%d, %+v)", code, out)
+	}
+
+	// 3. Idempotency-Key 头兜底同样生效。
+	if code, out := postJSON(msgPath, map[string]any{"text": "hdr idem"}, "req_hdr_1"); code != http.StatusAccepted || out["duplicate"] != false {
+		t.Fatalf("first header idem = (%d, %+v)", code, out)
+	}
+	if code, out := postJSON(msgPath, map[string]any{"text": "hdr idem"}, "req_hdr_1"); code != http.StatusAccepted || out["duplicate"] != true {
+		t.Fatalf("dup header idem = (%d, %+v)", code, out)
+	}
+
+	snap, err := rt.GetSnapshot(ctx, conv.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.PendingInputs) != 2 {
+		t.Fatalf("pending inputs = %+v, want 2", snap.PendingInputs)
+	}
+	attDir := filepath.Join(wsDir, ".aura", "conversations", string(conv.ID), "attachments")
+	entries, err := os.ReadDir(attDir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("attachment dirs = %d (err=%v), want exactly 1", len(entries), err)
+	}
+
+	// 4. ResumePendingInputs HTTP 端点校验（未鉴权 401、未知会话 404、合法会话 204）。
+	reqNoAuth, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/conversations/"+string(conv.ID)+"/pending-inputs/resume", nil)
+	rNoAuth, _ := http.DefaultClient.Do(reqNoAuth)
+	rNoAuth.Body.Close()
+	if rNoAuth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("resume no-auth = %d, want 401", rNoAuth.StatusCode)
+	}
+	if code, _ := postJSON("/api/v1/conversations/conv_missing/pending-inputs/resume", nil, ""); code != http.StatusNotFound {
+		t.Fatalf("resume missing conv = %d, want 404", code)
+	}
+	if code, _ := postJSON("/api/v1/conversations/"+string(conv.ID)+"/pending-inputs/resume", nil, ""); code != http.StatusNoContent {
+		t.Fatalf("resume valid conv = %d, want 204", code)
 	}
 }

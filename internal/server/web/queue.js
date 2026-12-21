@@ -9,6 +9,7 @@
   let confirmDeleteState = null; // { id, revision }
   let rowError = null; // { id, message }
   let panelNotice = "";
+  let resumingQueue = false;
   const resyncPending = [];
   const parkedDrafts = new Map();
   const busyIDs = new Set();
@@ -60,6 +61,7 @@
       confirmDeleteState = null;
       rowError = null;
       panelNotice = "";
+      resumingQueue = false;
       resyncPending.length = 0;
       parkedDrafts.clear();
       busyIDs.clear();
@@ -170,6 +172,44 @@
       if (data?.error) error = data.error;
     } catch {}
     return { status: res.status, error };
+  }
+
+  async function resumePausedQueue() {
+    const ctx = getCtx();
+    if (!ctx.convId || !ctx.queueSynced || resumingQueue) return;
+    const convId = ctx.convId;
+    const gen = conversationGeneration;
+    resumingQueue = true;
+    panelNotice = "";
+    render();
+    try {
+      const res = await fetch(`/api/v1/conversations/${encodeURIComponent(convId)}/pending-inputs/resume`, {
+        method: "POST",
+        headers: headers(),
+      });
+      if (gen !== conversationGeneration) return;
+      if (res.status === 401) {
+        authOverlay.style.display = "flex";
+        return;
+      }
+      if (!res.ok) {
+        let error = `HTTP ${res.status}`;
+        try {
+          const data = await res.json();
+          if (data?.error) error = data.error;
+        } catch {}
+        panelNotice = "继续执行队列失败：" + error;
+      }
+    } catch {
+      if (gen !== conversationGeneration) return;
+      panelNotice = "网络异常，正在重新核对队列状态…";
+      window.auraResyncSession?.(convId);
+    } finally {
+      if (gen === conversationGeneration) {
+        resumingQueue = false;
+        render();
+      }
+    }
   }
 
   function startEdit(item) {
@@ -660,7 +700,11 @@
     }
 
     if (paused) {
-      body.append(el("div", "队首消息未能启动，已保留在队列中。检查日志存储后，下次发送会先重试队首。", "pq-sync-note"));
+      const pausedBar = el("div", "队列已暂停（服务重启或队首消息未能启动），已保留待处理消息。可编辑、撤回或调整顺序，点击「继续执行」或发送新消息将先执行队首。", "pq-sync-note");
+      const resumeBtn = btn(resumingQueue ? "启动中…" : "继续执行", "继续执行待处理队列", "is-primary", resumePausedQueue);
+      resumeBtn.disabled = resumingQueue || !ctx.queueSynced;
+      pausedBar.append(resumeBtn);
+      body.append(pausedBar);
     }
     if (editing && editing.conflict?.type === "departed") {
       body.append(renderDepartedEditor(editing));

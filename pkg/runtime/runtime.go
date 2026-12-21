@@ -34,6 +34,15 @@ type ConversationSummary struct {
 	Status session.Status `json:"status"`
 }
 
+// SubmitInputRequest 描述一次向对话提交的消息与原始上传附件。
+type SubmitInputRequest struct {
+	ClientRequestID string
+	Text            string
+	Mode            session.InputMode
+	Effort          defs.ReasoningEffort
+	Files           []attachment.Upload
+}
+
 // Runtime 持有所有活动对话，对外提供统一的创建、恢复、查询、输入、审批与实时订阅入口。
 type Runtime interface {
 	// RewindConversation 从所选轮次提问之前创建会话。
@@ -64,8 +73,10 @@ type Runtime interface {
 	GetAttachment(context.Context, defs.ConversationID, string) (defs.Attachment, []byte, error)
 	// GetSnapshot 返回指定对话根 Session 的完整历史与状态。
 	GetSnapshot(ctx context.Context, id defs.ConversationID) (session.Snapshot, error)
-	// SubmitInput 向指定对话提交用户输入（支持 normal / steer / interrupt 与可选推理强度）。
-	SubmitInput(ctx context.Context, id defs.ConversationID, text string, mode session.InputMode, effort defs.ReasoningEffort, files ...attachment.Upload) error
+	// SubmitInput 向指定对话提交用户输入（支持幂等标识、normal / steer / interrupt、推理强度与附件）。
+	SubmitInput(ctx context.Context, id defs.ConversationID, req SubmitInputRequest) (session.SubmitResult, error)
+	// ResumePendingInputs 在重启恢复或暂停后显式启动指定会话的队首待处理消息。
+	ResumePendingInputs(ctx context.Context, id defs.ConversationID) error
 	// UpdatePendingInput 按版本条件原位编辑指定会话的待处理消息正文。
 	UpdatePendingInput(ctx context.Context, id defs.ConversationID, inputID string, expectedRevision uint64, text string) error
 	// DeletePendingInput 按版本条件撤回指定会话的待处理消息，并清理其独占附件快照。
@@ -472,32 +483,45 @@ func (r *runtimeImpl) GetAttachment(ctx context.Context, id defs.ConversationID,
 	return a, data, err
 }
 
-func (r *runtimeImpl) SubmitInput(ctx context.Context, id defs.ConversationID, text string, mode session.InputMode, effort defs.ReasoningEffort, files ...attachment.Upload) error {
+func (r *runtimeImpl) SubmitInput(ctx context.Context, id defs.ConversationID, req SubmitInputRequest) (session.SubmitResult, error) {
 	rec, err := r.getConversation(ctx, id)
 	if err != nil {
-		return err
+		return session.SubmitResult{}, err
 	}
 
 	rec.metaMu.Lock()
 	defer rec.metaMu.Unlock()
 	if rec.deleting {
-		return errors.New("conversation is being deleted")
+		return session.SubmitResult{}, errors.New("conversation is being deleted")
 	}
-	attachments, err := attachment.Save(r.opt.Workspace.GetRootDirectory(), id, files)
+	reqID := strings.TrimSpace(req.ClientRequestID)
+	// 重试已受理请求时直接去重，不重复落盘附件、不重复修改标题。
+	if reqID != "" {
+		seen, err := rec.session.HasClientRequest(ctx, reqID)
+		if err != nil {
+			return session.SubmitResult{}, err
+		}
+		if seen {
+			return session.SubmitResult{Duplicate: true}, nil
+		}
+	}
+	attachments, err := attachment.Save(r.opt.Workspace.GetRootDirectory(), id, req.Files)
 	if err != nil {
-		return err
+		return session.SubmitResult{}, err
 	}
+	text := req.Text
 	title := text
 	if len(attachments) > 0 && strings.TrimSpace(text) == "" {
 		title = attachments[0].Name
 		text = "请查看附件"
 	}
+	var result session.SubmitResult
 	defer func() {
-		if err != nil {
+		if err != nil || result.Duplicate {
 			attachment.Remove(r.opt.Workspace.GetRootDirectory(), id, attachments)
 		}
 	}()
-	if rec.meta.Title == "New Conversation" && text != "" {
+	if rec.meta.Title == "New Conversation" && strings.TrimSpace(text) != "" {
 		next := rec.meta
 		runes := []rune(title)
 		next.Title = title
@@ -507,13 +531,32 @@ func (r *runtimeImpl) SubmitInput(ctx context.Context, id defs.ConversationID, t
 		err = r.saveConversationMeta(ctx, rec, next)
 	}
 	if err != nil {
-		return err
+		return session.SubmitResult{}, err
 	}
-	if len(attachments) > 0 {
+	if len(attachments) > 0 || reqID != "" {
 		ctx = context.WithoutCancel(ctx)
 	}
-	err = rec.session.Submit(ctx, text, mode, effort, attachments...)
-	return err
+	result, err = rec.session.Submit(ctx, session.SubmitInput{
+		ClientRequestID: reqID,
+		Text:            text,
+		Mode:            req.Mode,
+		Effort:          req.Effort,
+		Files:           attachments,
+	})
+	return result, err
+}
+
+func (r *runtimeImpl) ResumePendingInputs(ctx context.Context, id defs.ConversationID) error {
+	rec, err := r.getConversation(ctx, id)
+	if err != nil {
+		return err
+	}
+	rec.metaMu.Lock()
+	defer rec.metaMu.Unlock()
+	if rec.deleting {
+		return ErrConversationNotFound
+	}
+	return rec.session.ResumePendingInputs(ctx)
 }
 
 func (r *runtimeImpl) UpdatePendingInput(ctx context.Context, id defs.ConversationID, inputID string, expectedRevision uint64, text string) error {

@@ -97,7 +97,7 @@ func TestSessionSteerAndQueue(t *testing.T) {
 	}
 	defer sub.Unsubscribe()
 
-	if err := sess.Submit(context.Background(), "start task", InputModeNormal, ""); err != nil {
+	if _, err := sess.Submit(context.Background(), SubmitInput{Text: "start task", Mode: InputModeNormal}); err != nil {
 		t.Fatalf("Submit normal: %v", err)
 	}
 
@@ -111,7 +111,7 @@ func TestSessionSteerAndQueue(t *testing.T) {
 	if second, err := sess.GetSnapshot(t.Context()); err != nil || *second.Context != before {
 		t.Fatal("client changed the cached context budget", err)
 	}
-	if err := sess.Submit(context.Background(), "please change direction", InputModeSteer, ""); err != nil {
+	if _, err := sess.Submit(context.Background(), SubmitInput{Text: "please change direction", Mode: InputModeSteer}); err != nil {
 		t.Fatalf("Submit steer: %v", err)
 	}
 	close(model.releaseCh)
@@ -203,15 +203,15 @@ func TestSessionLastMomentSteerRollover(t *testing.T) {
 	}
 	defer sub.Unsubscribe()
 
-	if err := sess.Submit(context.Background(), "bad mode check", InputMode("unknown"), ""); err == nil {
+	if _, err := sess.Submit(context.Background(), SubmitInput{Text: "bad mode check", Mode: InputMode("unknown")}); err == nil {
 		t.Fatalf("expected invalid input mode error")
 	}
 
-	if err := sess.Submit(context.Background(), "initial task", InputModeNormal, ""); err != nil {
+	if _, err := sess.Submit(context.Background(), SubmitInput{Text: "initial task", Mode: InputModeNormal}); err != nil {
 		t.Fatalf("Submit normal: %v", err)
 	}
 	<-model.startedCh
-	if err := sess.Submit(context.Background(), "last moment steer", InputModeSteer, ""); err != nil {
+	if _, err := sess.Submit(context.Background(), SubmitInput{Text: "last moment steer", Mode: InputModeSteer}); err != nil {
 		t.Fatalf("Submit steer: %v", err)
 	}
 	close(model.releaseCh)
@@ -394,7 +394,7 @@ func TestSlowSubscriptionRecoversQueuedInputs(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer slow.Unsubscribe()
-			if err := sess.Submit(ctx, "start", InputModeNormal, ""); err != nil {
+			if _, err := sess.Submit(ctx, SubmitInput{Text: "start", Mode: InputModeNormal}); err != nil {
 				t.Fatal(err)
 			}
 			select {
@@ -403,7 +403,7 @@ func TestSlowSubscriptionRecoversQueuedInputs(t *testing.T) {
 				t.Fatal(ctx.Err())
 			}
 			for range 200 {
-				if err := sess.Submit(ctx, "follow up", tc.mode, ""); err != nil {
+				if _, err := sess.Submit(ctx, SubmitInput{Text: "follow up", Mode: tc.mode}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -426,7 +426,7 @@ func TestSlowSubscriptionRecoversQueuedInputs(t *testing.T) {
 			if len(fresh.Snapshot.PendingInputs) != 200 || fresh.Snapshot.Status != StatusRunning {
 				t.Fatalf("reconnected queue = %d, status = %s", len(fresh.Snapshot.PendingInputs), fresh.Snapshot.Status)
 			}
-			if err := sess.Submit(ctx, "next", tc.mode, ""); err != nil {
+			if _, err := sess.Submit(ctx, SubmitInput{Text: "next", Mode: tc.mode}); err != nil {
 				t.Fatal(err)
 			}
 			select {
@@ -492,7 +492,7 @@ func TestTurnLogWriteFailure(t *testing.T) {
 			defer sub.Unsubscribe()
 			if phase == "start" {
 				log.blocked.Store(true)
-				if err := sess.Submit(ctx, "rejected", InputModeNormal, ""); !errors.Is(err, os.ErrPermission) {
+				if _, err := sess.Submit(ctx, SubmitInput{Text: "rejected", Mode: InputModeNormal}); !errors.Is(err, os.ErrPermission) {
 					t.Fatalf("start error: %v", err)
 				}
 				snap, err := sess.GetSnapshot(ctx)
@@ -500,13 +500,13 @@ func TestTurnLogWriteFailure(t *testing.T) {
 					t.Fatalf("phantom turn: %+v, %v", snap, err)
 				}
 				log.blocked.Store(false)
-				if err := sess.Submit(ctx, "retry", InputModeNormal, ""); err != nil {
+				if _, err := sess.Submit(ctx, SubmitInput{Text: "retry", Mode: InputModeNormal}); err != nil {
 					t.Fatal(err)
 				}
 				return
 			}
 			for _, text := range []string{"first", "queued"} {
-				if err := sess.Submit(ctx, text, InputModeNormal, ""); err != nil {
+				if _, err := sess.Submit(ctx, SubmitInput{Text: text, Mode: InputModeNormal}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -534,7 +534,7 @@ func TestTurnLogWriteFailure(t *testing.T) {
 				t.Fatalf("finish %+v, queue %+v, %v", ev, snap.PendingInputs, err)
 			}
 			log.blocked.Store(false)
-			if err := sess.Submit(ctx, "later", InputModeNormal, ""); err != nil {
+			if _, err := sess.Submit(ctx, SubmitInput{Text: "later", Mode: InputModeNormal}); err != nil {
 				t.Fatal(err)
 			}
 			waitForFinish()
@@ -708,7 +708,7 @@ func TestSessionRestartRepairsInterruptedTurnAndUnresolvedToolCall(t *testing.T)
 				}
 				defer sub.Unsubscribe()
 
-				if err := sess.Submit(ctx, "continue after crash", InputModeNormal, ""); err != nil {
+				if _, err := sess.Submit(ctx, SubmitInput{Text: "continue after crash", Mode: InputModeNormal}); err != nil {
 					t.Fatalf("Submit: %v", err)
 				}
 				for {
@@ -811,7 +811,7 @@ func TestSessionMCPDiscoveryLifecycle(t *testing.T) {
 	}
 	defer sub.Unsubscribe()
 
-	if err := sess.Submit(ctx, "hello", InputModeNormal, ""); err != nil {
+	if _, err := sess.Submit(ctx, SubmitInput{Text: "hello", Mode: InputModeNormal}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -926,7 +926,7 @@ func TestSessionRequiredMCPErrorSanitized(t *testing.T) {
 	}
 	defer sub.Unsubscribe()
 
-	if err := sess.Submit(ctx, "trigger mcp", InputModeNormal, ""); err != nil {
+	if _, err := sess.Submit(ctx, SubmitInput{Text: "trigger mcp", Mode: InputModeNormal}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1046,7 +1046,7 @@ func TestSessionMCPDiscoveryConcurrencyAndInvalidation(t *testing.T) {
 		<-entered
 
 		// 发现进行期间启动新轮次：旧发现必须被立即中止并返回冲突，不得写入快照。
-		if err := sess.Submit(ctx, "start turn", InputModeNormal, ""); err != nil {
+		if _, err := sess.Submit(ctx, SubmitInput{Text: "start turn", Mode: InputModeNormal}); err != nil {
 			t.Fatalf("Submit: %v", err)
 		}
 		if err := <-discErrCh; !errors.Is(err, ErrMCPDiscoveryConflict) {
@@ -1181,7 +1181,7 @@ func TestSessionPendingInputLifecycleAndBoundaries(t *testing.T) {
 		defer sub.Unsubscribe()
 
 		// 启动第 1 轮并阻塞。
-		if err := sess.Submit(ctx, "turn-1", InputModeNormal, ""); err != nil {
+		if _, err := sess.Submit(ctx, SubmitInput{Text: "turn-1", Mode: InputModeNormal}); err != nil {
 			t.Fatal(err)
 		}
 		<-model.enteredCh
@@ -1189,13 +1189,13 @@ func TestSessionPendingInputLifecycleAndBoundaries(t *testing.T) {
 		// 依次排队 A、B（带附件）、C（带附件）。
 		attB := defs.Attachment{ID: "file_b", Name: "b.txt", Size: 4, MediaType: "text/plain", SHA256: "deadbeef"}
 		attC := defs.Attachment{ID: "file_c", Name: "c.txt", Size: 4, MediaType: "text/plain", SHA256: "cafebabe"}
-		if err := sess.Submit(ctx, "A", InputModeNormal, ""); err != nil {
+		if _, err := sess.Submit(ctx, SubmitInput{Text: "A", Mode: InputModeNormal}); err != nil {
 			t.Fatal(err)
 		}
-		if err := sess.Submit(ctx, "B", InputModeNormal, "", attB); err != nil {
+		if _, err := sess.Submit(ctx, SubmitInput{Text: "B", Mode: InputModeNormal, Files: []defs.Attachment{attB}}); err != nil {
 			t.Fatal(err)
 		}
-		if err := sess.Submit(ctx, "C", InputModeNormal, "", attC); err != nil {
+		if _, err := sess.Submit(ctx, SubmitInput{Text: "C", Mode: InputModeNormal, Files: []defs.Attachment{attC}}); err != nil {
 			t.Fatal(err)
 		}
 
@@ -1295,15 +1295,15 @@ func TestSessionPendingInputLifecycleAndBoundaries(t *testing.T) {
 		}
 		defer sub.Unsubscribe()
 
-		if err := sess.Submit(ctx, "turn-1", InputModeNormal, ""); err != nil {
+		if _, err := sess.Submit(ctx, SubmitInput{Text: "turn-1", Mode: InputModeNormal}); err != nil {
 			t.Fatal(err)
 		}
 		<-model.enteredCh
 
 		att := defs.Attachment{ID: "file_att", Name: "doc.txt", Size: 3, MediaType: "text/plain", SHA256: "1234"}
-		_ = sess.Submit(ctx, "Q1", InputModeNormal, "")
-		_ = sess.Submit(ctx, "Q2", InputModeNormal, "", att)
-		_ = sess.Submit(ctx, "Q3", InputModeNormal, "")
+		_, _ = sess.Submit(ctx, SubmitInput{Text: "Q1", Mode: InputModeNormal})
+		_, _ = sess.Submit(ctx, SubmitInput{Text: "Q2", Mode: InputModeNormal, Files: []defs.Attachment{att}})
+		_, _ = sess.Submit(ctx, SubmitInput{Text: "Q3", Mode: InputModeNormal})
 
 		snap, _ := sess.GetSnapshot(ctx)
 		turn1ID := snap.ActiveTurnID
@@ -1343,8 +1343,8 @@ func TestSessionPendingInputLifecycleAndBoundaries(t *testing.T) {
 		}
 
 		// 在 step 2 阻塞期间再提交两条未消费补充 U1、U2，随后结束 turn 1，验证按原顺序回退到普通队首并先于 Q3 执行。
-		_ = sess.Submit(ctx, "U1", InputModeSteer, "")
-		_ = sess.Submit(ctx, "U2", InputModeSteer, "")
+		_, _ = sess.Submit(ctx, SubmitInput{Text: "U1", Mode: InputModeSteer})
+		_, _ = sess.Submit(ctx, SubmitInput{Text: "U2", Mode: InputModeSteer})
 		close(rel2)
 
 		// 等待所有后续轮次（U1、U2、Q3、Q2）全部完成。
@@ -1398,6 +1398,8 @@ func TestIncompleteHistoryRejected(t *testing.T) {
 		{"missing content", "items", `{"id":"m","kind":"message"}`},
 		{"missing turn id", "items_turns", `{"status":"running"}`},
 		{"invalid status", "items_turns", `{"turn_id":"t","status":"unknown"}`},
+		{"corrupt input record", "items_inputs", `{"kind":"unknown"}`},
+		{"missing enqueue id", "items_inputs", `{"kind":"enqueued","revision":1,"queue_kind":"next_turn"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
@@ -1541,12 +1543,12 @@ func BenchmarkSessionReadAndUpdate(b *testing.B) {
 			go func() { done <- sess.Run(ctx) }()
 			defer func() { cancel(); <-done }()
 			if tc.pending > 0 {
-				if err := sess.Submit(ctx, "hold", InputModeNormal, ""); err != nil {
+				if _, err := sess.Submit(ctx, SubmitInput{Text: "hold", Mode: InputModeNormal}); err != nil {
 					b.Fatal(err)
 				}
 				<-model.startedCh
 				for range tc.pending {
-					if err := sess.Submit(ctx, "queued", InputModeNormal, ""); err != nil {
+					if _, err := sess.Submit(ctx, SubmitInput{Text: "queued", Mode: InputModeNormal}); err != nil {
 						b.Fatal(err)
 					}
 				}
@@ -1590,5 +1592,251 @@ func BenchmarkSessionReadAndUpdate(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func TestSubmitIdempotencyAcrossRestart(t *testing.T) {
+	wsDir := t.TempDir()
+	ws, err := workspace.NewLocalWorkspace(workspace.NewLocalWorkspaceOpt(wsDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := file.NewFileLogStorage(file.NewFileLogStorageOpt(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	convID := defs.ConversationID("conv_idem")
+	sessID := defs.SessionID("sess_idem")
+
+	// 第 1 次运行：空闲直启 + 忙碌入队，各重试一次，校验只启动 1 轮且队列只有 1 条。
+	model1 := newControlledQueueModel(0)
+	_ = model1.holdCall(1)
+	sess1, err := NewSession(NewSessionOpt(convID, sessID, model1, ws, store))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	done1 := make(chan error, 1)
+	go func() { done1 <- sess1.Run(ctx1) }()
+
+	// 非法 client_request_id 返回错误，空正文不污染请求标识。
+	if _, err := sess1.Submit(ctx1, SubmitInput{ClientRequestID: "bad\nid", Text: "x"}); err == nil {
+		t.Fatal("expected control char client_request_id error")
+	}
+	if _, err := sess1.Submit(ctx1, SubmitInput{ClientRequestID: "req_idle", Text: "   "}); err == nil {
+		t.Fatal("expected empty text error")
+	}
+
+	res, err := sess1.Submit(ctx1, SubmitInput{ClientRequestID: "req_idle", Text: "first turn", Mode: InputModeNormal})
+	if err != nil || res.Duplicate {
+		t.Fatalf("first submit = (%+v, %v), want non-duplicate nil", res, err)
+	}
+	<-model1.enteredCh
+
+	// 重复提交 req_idle：去重，不入队也不启动新轮。
+	res, err = sess1.Submit(ctx1, SubmitInput{ClientRequestID: "req_idle", Text: "first turn", Mode: InputModeNormal})
+	if err != nil || !res.Duplicate {
+		t.Fatalf("duplicate idle submit = (%+v, %v), want duplicate nil", res, err)
+	}
+	// 运行中提交 req_queue 两次：队列里只出现一条。
+	res, err = sess1.Submit(ctx1, SubmitInput{ClientRequestID: "req_queue", Text: "queued turn", Mode: InputModeNormal})
+	if err != nil || res.Duplicate {
+		t.Fatalf("first queue submit = (%+v, %v)", res, err)
+	}
+	res, err = sess1.Submit(ctx1, SubmitInput{ClientRequestID: "req_queue", Text: "queued turn", Mode: InputModeNormal})
+	if err != nil || !res.Duplicate {
+		t.Fatalf("duplicate queue submit = (%+v, %v)", res, err)
+	}
+	snap, err := sess1.GetSnapshot(ctx1)
+	if err != nil || len(snap.PendingInputs) != 1 || snap.PendingInputs[0].Text != "queued turn" {
+		t.Fatalf("pending inputs = %+v err=%v", snap.PendingInputs, err)
+	}
+
+	// 优雅停止（保留未消费队列）后重启：req_idle 和 req_queue 仍保持去重。
+	cancel1()
+	<-done1
+
+	model2 := newControlledQueueModel(0)
+	sess2, err := NewSession(NewSessionOpt(convID, sessID, model2, ws, store))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	done2 := make(chan error, 1)
+	go func() { done2 <- sess2.Run(ctx2) }()
+	defer func() { cancel2(); <-done2 }()
+
+	for _, id := range []string{"req_idle", "req_queue"} {
+		seen, err := sess2.HasClientRequest(ctx2, id)
+		if err != nil || !seen {
+			t.Fatalf("HasClientRequest(%q) = (%v, %v), want true", id, seen, err)
+		}
+		dupRes, err := sess2.Submit(ctx2, SubmitInput{ClientRequestID: id, Text: "retry after restart", Mode: InputModeNormal})
+		if err != nil || !dupRes.Duplicate {
+			t.Fatalf("retry %q after restart = (%+v, %v), want duplicate", id, dupRes, err)
+		}
+	}
+	snap2, err := sess2.GetSnapshot(ctx2)
+	if err != nil || snap2.Status != StatusIdle || len(snap2.PendingInputs) != 1 {
+		t.Fatalf("restored snap = status:%s pending:%+v err=%v", snap2.Status, snap2.PendingInputs, err)
+	}
+}
+
+func TestPendingInputRestartRecoveryAndConsumedBoundaries(t *testing.T) {
+	wsDir := t.TempDir()
+	ws, err := workspace.NewLocalWorkspace(workspace.NewLocalWorkspaceOpt(wsDir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := file.NewFileLogStorage(file.NewFileLogStorageOpt(t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	convID := defs.ConversationID("conv_recover_queue")
+	sessID := defs.SessionID("sess_recover_queue")
+
+	model1 := newControlledQueueModel(1)
+	rel1 := model1.holdCall(1)
+	_ = model1.holdCall(2)
+	sess1, err := NewSession(NewSessionOpt(convID, sessID, model1, ws, store))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	done1 := make(chan error, 1)
+	go func() { done1 <- sess1.Run(ctx1) }()
+
+	if _, err := sess1.Submit(ctx1, SubmitInput{Text: "turn-1", Mode: InputModeNormal}); err != nil {
+		t.Fatal(err)
+	}
+	<-model1.enteredCh
+
+	att1 := defs.Attachment{ID: "file_1", Name: "a.txt", Size: 4, MediaType: "text/plain", SHA256: "aaaa"}
+	att3 := defs.Attachment{ID: "file_3", Name: "c.txt", Size: 4, MediaType: "text/plain", SHA256: "cccc"}
+	_, _ = sess1.Submit(ctx1, SubmitInput{Text: "Q1", Mode: InputModeNormal, Files: []defs.Attachment{att1}})
+	_, _ = sess1.Submit(ctx1, SubmitInput{Text: "Q2-delete", Mode: InputModeNormal})
+	_, _ = sess1.Submit(ctx1, SubmitInput{Text: "Q3", Mode: InputModeNormal, Files: []defs.Attachment{att3}})
+	_, _ = sess1.Submit(ctx1, SubmitInput{Text: "S1-consumed", Mode: InputModeSteer})
+
+	snap, _ := sess1.GetSnapshot(ctx1)
+	var idQ1, idQ2, idQ3 string
+	for _, p := range snap.PendingInputs {
+		switch p.Text {
+		case "Q1":
+			idQ1 = p.ID
+		case "Q2-delete":
+			idQ2 = p.ID
+		case "Q3":
+			idQ3 = p.ID
+		}
+	}
+	// 变更顺序、编辑、撤回：普通队列变为 [Q3-edited (rev 2), Q1 (rev 1)]。
+	if err := sess1.MovePendingInputToFront(ctx1, idQ3, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := sess1.UpdatePendingInput(ctx1, idQ3, 1, "Q3-edited"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sess1.DeletePendingInput(ctx1, idQ2, 1); err != nil {
+		t.Fatal(err)
+	}
+
+	// 放行 step 1 -> step 2 读取并消费 S1-consumed；在 step 2 阻塞期间再提交未消费补充 S2-unconsumed，随后停止服务。
+	close(rel1)
+	<-model1.enteredCh
+	if _, err := sess1.Submit(ctx1, SubmitInput{Text: "S2-unconsumed", Mode: InputModeSteer}); err != nil {
+		t.Fatal(err)
+	}
+	cancel1()
+	<-done1
+
+	// 模拟第 1 次重启：不应自动执行任何工具或轮次，待处理队列按 [S2-unconsumed(rev 2), Q3-edited(rev 2), Q1(rev 1)] 恢复。
+	model2 := newControlledQueueModel(0)
+	sess2, err := NewSession(NewSessionOpt(convID, sessID, model2, ws, store))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	done2 := make(chan error, 1)
+	go func() { done2 <- sess2.Run(ctx2) }()
+
+	snap2, err := sess2.GetSnapshot(ctx2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap2.Status != StatusIdle {
+		t.Fatalf("status after restart = %s, want idle", snap2.Status)
+	}
+	if len(snap2.PendingInputs) != 3 {
+		t.Fatalf("restored pending inputs = %+v, want 3", snap2.PendingInputs)
+	}
+	if snap2.PendingInputs[0].Text != "S2-unconsumed" || snap2.PendingInputs[0].Kind != PendingInputNextTurn || snap2.PendingInputs[0].Revision != 2 {
+		t.Fatalf("pending[0] = %+v", snap2.PendingInputs[0])
+	}
+	if snap2.PendingInputs[1].Text != "Q3-edited" || snap2.PendingInputs[1].Revision != 2 || len(snap2.PendingInputs[1].Attachments) != 1 || snap2.PendingInputs[1].Attachments[0].ID != att3.ID {
+		t.Fatalf("pending[1] = %+v", snap2.PendingInputs[1])
+	}
+	if snap2.PendingInputs[2].ID != idQ1 || len(snap2.PendingInputs[2].Attachments) != 1 || snap2.PendingInputs[2].Attachments[0].ID != att1.ID {
+		t.Fatalf("pending[2] = %+v", snap2.PendingInputs[2])
+	}
+	// 确认重启期间未误调模型。
+	select {
+	case step := <-model2.enteredCh:
+		t.Fatalf("unexpected auto-run on restart: step %d", step)
+	default:
+	}
+
+	// 再次重启，确认回滚幂等（S2 版本保持 2，不重复递增）。
+	cancel2()
+	<-done2
+
+	sess3, err := NewSession(NewSessionOpt(convID, sessID, model2, ws, store))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx3, cancel3 := context.WithCancel(context.Background())
+	done3 := make(chan error, 1)
+	go func() { done3 <- sess3.Run(ctx3) }()
+	defer func() { cancel3(); <-done3 }()
+
+	snap3, err := sess3.GetSnapshot(ctx3)
+	if err != nil || len(snap3.PendingInputs) != 3 || snap3.PendingInputs[0].Revision != 2 {
+		t.Fatalf("second restart snap = %+v err=%v", snap3.PendingInputs, err)
+	}
+
+	// 重启后撤回 Q1：必须交回独占附件 att1。
+	deletedFiles, err := sess3.DeletePendingInput(ctx3, idQ1, 1)
+	if err != nil || len(deletedFiles) != 1 || deletedFiles[0].ID != att1.ID {
+		t.Fatalf("DeletePendingInput(Q1) = (%+v, %v), want att1", deletedFiles, err)
+	}
+
+	// 显式恢复执行队列：依次执行 S2-unconsumed 与 Q3-edited（携带 att3），绝不重复执行 S1-consumed 或 Q2-delete。
+	if err := sess3.ResumePendingInputs(ctx3); err != nil {
+		t.Fatalf("ResumePendingInputs: %v", err)
+	}
+	for {
+		s, _ := sess3.GetSnapshot(ctx3)
+		if s.Status == StatusIdle && len(s.PendingInputs) == 0 && len(s.Turns) == 3 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	finalSnap, _ := sess3.GetSnapshot(ctx3)
+	var userTexts []string
+	var q3Files []defs.Attachment
+	for _, it := range finalSnap.Items {
+		if it.Message != nil && it.Message.Role == defs.RoleUser {
+			userTexts = append(userTexts, it.Message.Text)
+			if it.Message.Text == "Q3-edited" {
+				q3Files = it.Message.Attachments
+			}
+		}
+	}
+	wantTexts := []string{"turn-1", "S1-consumed", "S2-unconsumed", "Q3-edited"}
+	if !slices.Equal(userTexts, wantTexts) {
+		t.Fatalf("userTexts = %v, want %v", userTexts, wantTexts)
+	}
+	if len(q3Files) != 1 || q3Files[0].ID != att3.ID {
+		t.Fatalf("Q3-edited attachments = %+v, want att3", q3Files)
 	}
 }
