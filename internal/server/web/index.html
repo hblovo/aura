@@ -69,6 +69,16 @@
         </section>
         <div id="approvals"></div>
         <div class="dock">
+          <button type="button" id="jumpLatest" aria-label="回到最新消息" hidden>回到最新消息 ↓</button>
+          <div class="composer-notice" id="connectionNotice" role="status" hidden>
+            <span id="connectionText"></span>
+            <button type="button" id="retryConnection">重新连接</button>
+          </div>
+          <div class="composer-notice" id="sendNotice" role="status" hidden></div>
+          <div class="composer-notice" id="missingFiles" role="status" hidden>
+            <span id="missingFilesText"></span>
+            <button type="button" id="dismissMissingFiles">仅保留文字</button>
+          </div>
           <div id="skillOptions" role="listbox" aria-label="匹配的技能" hidden></div>
           <p id="composerSkillNotice" class="composer-skill-notice" role="status" hidden></p>
           <section id="pendingQueue" class="pending-queue" hidden aria-label="待处理消息队列"></section>

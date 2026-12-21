@@ -113,15 +113,14 @@ async function openConversationBranch(sourceID, turnID, dialog, opening) {
     method: "POST", body: JSON.stringify(boundary),
   });
   if (opening) {
-    conversationDrafts.set(branch.id, opening.text || "");
-    if (files.length) attachmentDrafts.set(branch.id, files);
+    saveComposerDraft(branch.id, {text: opening.text || "", files, missing: 0});
   }
   dialog?.close();
   if (activeConvId !== selection) {
     await loadConversations();
     return;
   }
-  await selectConversation(branch.id);
+  selectNewConversation(branch);
   if (activeConvId === branch.id) {
     switchTab("chat");
     $("promptInput").focus();
@@ -183,8 +182,9 @@ async function openConversationAction(action, c) {
       field.textContent = "这会永久删除 Aura 中的这条会话和运行记录，正在执行的任务也会停止。";
       const remove = button("永久删除",async () => {
         await api(path,{method:"DELETE"});
+        discardComposerDraft(c.id);
         const rows = await loadConversations();
-        if (activeConvId === c.id) await selectConversation(rows[0]?.id || "");
+        if (activeConvId === c.id) selectConversation(rows[0]?.id || "", rows);
         dialog.close();
         if (!$("rail").hidden) ($("history").querySelector(".hist") || $("new")).focus();
       },true);

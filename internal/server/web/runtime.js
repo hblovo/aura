@@ -39,6 +39,7 @@ let conversationEffortChoices = [];
 let conversationHarnessID = "builtin";
 let activeSessionId = "";
 let convListReqSeq = 0;
+let conversationRows = [];
 let lastReviewHash = "";
 let lastReviewedFiles = [];
 let gitWorkspaceRoot = "";
@@ -54,7 +55,64 @@ let reconnectTimer = null;
 let currentStatus = "idle";
 let contextBudget;
 let pendingCompaction = "";
+let bootReady = false;
+const sendingDrafts = new Map();
+let selectionVersion = 0;
 const conversationDrafts = new Map();
+let draftTimer;
+
+function getComposerDraft(id) {
+  if (!conversationDrafts.has(id)) {
+    const draft = { text: "", files: [], missing: 0 };
+    try {
+      const saved = JSON.parse(sessionStorage.getItem("aura.draft." + id));
+      draft.unconfirmed = saved?.unconfirmed === true;
+      if (typeof saved?.text === "string") draft.text = saved.text;
+      if (Number.isInteger(saved?.count) && saved.count > 0) draft.missing = saved.count;
+    } catch { /* 存储受限时仍可在当前页面切换会话。 */ }
+    conversationDrafts.set(id, draft);
+  }
+  return conversationDrafts.get(id);
+}
+
+// 仅保存文字、附件数和待核对标记，文件内容始终留在内存中。
+function persistComposerDraft(id) {
+  const draft = conversationDrafts.get(id);
+  const key = "aura.draft." + id;
+  try {
+    if (!draft || (!draft.text && !draft.files.length && !draft.missing)) sessionStorage.removeItem(key);
+    else sessionStorage.setItem(key, JSON.stringify({text: draft.text, count: draft.files.length + draft.missing, unconfirmed: draft.unconfirmed}));
+  } catch {
+    // 容量用尽时不要在刷新后恢复旧内容。
+    try { sessionStorage.removeItem(key); } catch {}
+  }
+}
+
+function saveComposerDraft(id, draft) {
+  conversationDrafts.set(id, draft);
+  persistComposerDraft(id);
+}
+
+function discardComposerDraft(id) {
+  conversationDrafts.delete(id);
+  persistComposerDraft(id);
+}
+
+function flushComposerDraft() {
+  clearTimeout(draftTimer);
+  if (bootReady) persistComposerDraft(activeConvId);
+}
+
+function syncSendButton() {
+  const draft = getComposerDraft(activeConvId);
+  const sending = sendingDrafts.has(activeConvId);
+  $("sendBtn").disabled = sending || !bootReady || (activeConvId !== "" && !queueSynced) || draft.missing > 0;
+  const notice = $("sendNotice");
+  notice.hidden = sending || !(draft.unconfirmed || draft.error);
+  if (!notice.hidden) notice.textContent = draft.unconfirmed
+    ? "发送结果未知，请先核对对话和待处理队列，再决定是否重发。"
+    : draft.error;
+}
 let activePhase = "等待输入";
 let activeTurnId = "";
 let activeTurnCompacting = false;
@@ -226,6 +284,7 @@ function setStatus(status) {
 }
 
 function notifySessionState() {
+  syncSendButton();
   window.dispatchEvent(new CustomEvent("aura:session-state"));
 }
 
@@ -342,6 +401,35 @@ async function resolveApproval(approvalId, approved) {
   }
 }
 
+const chatPane = $("conversation");
+let lastBottom = 0;
+
+function scrollToLatestIfFollowing() {
+  if (!$("jumpLatest").hidden) return;
+  const bottom = chatPane.scrollHeight - chatPane.clientHeight;
+  // WebKit 可先更新滚动位置，下一帧才派发 scroll。此时也要尊重用户上滑。
+  if (chatPane.scrollTop + 36 < Math.min(lastBottom, bottom)) {
+    $("jumpLatest").hidden = false;
+    return;
+  }
+  chatPane.scrollTop = bottom;
+  lastBottom = bottom;
+}
+
+chatPane.addEventListener("scroll", () => {
+  const bottom = chatPane.scrollHeight - chatPane.clientHeight;
+  $("jumpLatest").hidden = bottom - chatPane.scrollTop <= 36;
+  if ($("jumpLatest").hidden) lastBottom = bottom;
+}, {passive: true});
+
+$("jumpLatest").onclick = () => {
+  lastBottom = 0;
+  $("jumpLatest").hidden = true;
+  scrollToLatestIfFollowing();
+};
+
+new ResizeObserver(scrollToLatestIfFollowing).observe(chatPane);
+
 const rawMarkdownMap = new WeakMap();
 const pendingRenderFrames = new WeakMap();
 
@@ -372,7 +460,7 @@ function renderMarkdownInto(el, rawText, immediate = false) {
       if (!el.isConnected) return;
       paint();
       if (el.classList.contains("thinking-body")) el.scrollTop = el.scrollHeight;
-      $("conversation").scrollTop = $("conversation").scrollHeight;
+      scrollToLatestIfFollowing();
     }));
   }
 }
@@ -631,6 +719,8 @@ function renderItem(item) {
 }
 
 function applySnapshot(snap) {
+  const readingTop = chatPane.scrollTop;
+  $("connectionNotice").hidden = true;
   contextBudget = snap.context || null;
   activeSessionId = snap.session_id || "";
   const turns = snap.turns || [];
@@ -659,7 +749,6 @@ function applySnapshot(snap) {
   (snap.pending_approvals || []).forEach((a) => pendingApprovals.set(a.id, a));
   renderApprovals();
 
-  $("conversation").scrollTop = $("conversation").scrollHeight;
   const runningTurn = turns.find(t => t.turn_id === snap.active_turn_id);
   activeTurnId = snap.active_turn_id || "";
   activeTurnCompacting = Boolean(runningTurn?.compaction);
@@ -674,6 +763,8 @@ function applySnapshot(snap) {
   }
   setStatus(snap.status || "idle");
   notifySessionState();
+  chatPane.scrollTop = readingTop;
+  scrollToLatestIfFollowing();
   pushTrace("snapshot", `已同步快照 (${(snap.items || []).length} 条记录, ${turns.length} 轮)`);
 }
 
@@ -691,21 +782,27 @@ function teardownWS() {
   }
 }
 
+function showConnectionNotice(message) {
+  $("connectionText").textContent = message;
+  $("connectionNotice").hidden = false;
+}
+
 function scheduleReconnect(convId, delayMs = 1200) {
   if (activeConvId !== convId) return;
   teardownWS();
   queueSynced = false;
+  showConnectionNotice("连接中断，正在重试。可继续编辑草稿。");
   setStatus("重新连接中…");
   notifySessionState();
   pendingApprovals.clear();
   renderApprovals();
-  reconnectTimer = setTimeout(async () => {
-    reconnectTimer = null;
+  const retry = reconnectTimer = setTimeout(async () => {
     if (activeConvId !== convId) return;
     const rows = await loadConversations().catch(() => null);
-    if (activeConvId !== convId || ws) return;
+    if (activeConvId !== convId || ws || retry !== reconnectTimer) return;
     if (rows && !rows.some(c => c.id === convId)) {
-      await selectConversation(rows[0]?.id || "");
+      discardComposerDraft(convId);
+      selectConversation(rows[0]?.id || "", rows);
       return;
     }
     connectWS(convId);
@@ -717,6 +814,8 @@ function connectWS(convId) {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const socket = new WebSocket(`${proto}//${location.host}/api/v1/ws?conversation_id=${encodeURIComponent(convId)}&token=${encodeURIComponent(token)}`);
   ws = socket;
+  // 网络半开时可能既收不到首帧，也收不到关闭事件。
+  reconnectTimer = setTimeout(() => scheduleReconnect(convId), 10000);
   let lastEventSeq = null;
   socket.onmessage = (ev) => {
     if (socket !== ws || activeConvId !== convId) return;
@@ -733,6 +832,8 @@ function connectWS(convId) {
         scheduleReconnect(convId, 200);
         return;
       }
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
       applySnapshot(snap);
       lastEventSeq = snap.event_seq;
       return;
@@ -759,7 +860,7 @@ function connectWS(convId) {
       activeTurnStartedAt = data.turn?.started_at || Date.now();
       activePhase = data.turn?.compaction ? "正在压缩上下文…" : "正在等待模型响应…";
       pushTrace("turn_started", `开始轮次 ${String(data.turn_id || "").slice(0, 14)}`);
-      loadConversations();
+      refreshConversations();
       notifySessionState();
     }
     if (data.type === "queue_updated" && Array.isArray(data.pending_inputs)) {
@@ -784,7 +885,7 @@ function connectWS(convId) {
     if (data.type === "item_added" && data.item) {
       trajectory.recordItem(data.item);
       renderItem(data.item);
-      $("conversation").scrollTop = $("conversation").scrollHeight;
+      scrollToLatestIfFollowing();
       if (data.item.kind === "tool_call" && data.item.tool_call) {
         pushTrace("tool_call", `调用工具 ${data.item.tool_call.name}`);
       } else if (data.item.kind === "tool_result" && data.item.tool_result) {
@@ -813,7 +914,7 @@ function connectWS(convId) {
     }
     if (data.type === "execution_changed") {
       activeMCPServers = Array.isArray(data.mcp_servers) ? data.mcp_servers.map((s) => ({ ...s })) : [];
-      loadConversations();
+      refreshConversations();
       notifySessionState();
     }
     if (data.type === "mcp_updated") {
@@ -834,12 +935,12 @@ function connectWS(convId) {
         activeMCPServers = activeMCPServers.map((s) => ({ ...s, live: false }));
       }
       for (const draft of $("timeline").querySelectorAll("[data-draft]")) draft.remove();
-      $("conversation").scrollTop = $("conversation").scrollHeight;
+      scrollToLatestIfFollowing();
       pendingApprovals.clear();
       renderApprovals();
       const statusText = turnStatusLabel(data.turn?.status || (data.error ? "failed" : "completed"));
       pushTrace("turn_finished", `轮次结束 · ${statusText}${data.error ? ` (${data.error})` : ""}`);
-      loadConversations();
+      refreshConversations();
       notifySessionState();
     }
   };
@@ -850,26 +951,38 @@ function connectWS(convId) {
   };
 }
 
-async function selectConversation(convId) {
+function selectNewConversation(conv) {
+  selectConversation(conv.id, [conv, ...conversationRows.filter(row => row.id !== conv.id)]);
+  refreshConversations();
+}
+
+function selectConversation(convId, rows) {
+  if (convId && activeConvId === convId && ws && !rows) {
+    if (narrow.matches) setRail(false);
+    return;
+  }
   reviewedChatTurnID = "";
+  selectionVersion++;
   if (activeConvId !== convId) {
+    flushComposerDraft();
     trajectory.reset();
     contextBudget = undefined;
-    if (activeConvId) {
-      const input = $("promptInput");
-      if (input.value) conversationDrafts.set(activeConvId, input.value);
-      else conversationDrafts.delete(activeConvId);
-      input.value = conversationDrafts.get(convId) || "";
-    }
+    lastBottom = 0;
+    $("jumpLatest").hidden = true;
   }
   activeConvId = convId;
+  try { sessionStorage.setItem("aura.selected", convId); } catch {}
+  const input = $("promptInput");
+  input.value = getComposerDraft(convId).text;
+  syncPromptHeight();
+  $("connectionNotice").hidden = true;
+  queueSynced = false;
   renderAttachmentDraft();
   activeSessionId = "";
   activeTurnId = "";
   activeTurnCompacting = false;
   activePendingInputs = [];
   queuePaused = false;
-  queueSynced = false;
   activeMCPServers = [];
   runTrace = [];
   if (narrow.matches) setRail(false);
@@ -886,27 +999,36 @@ async function selectConversation(convId) {
     window.auraUpdateComposerModel?.();
     setStatus("idle");
   }
-  await loadConversations();
+  showConversations(rows || conversationRows);
+  if (!rows) refreshConversations();
 }
 
-async function loadConversations() {
-  const reqSeq = ++convListReqSeq;
-  const data = await api("/api/v1/conversations");
-  if (reqSeq !== convListReqSeq) return data.conversations || [];
-  $("composer").dataset.harness = data.conversations?.find(c => c.id === activeConvId)?.harness_id || "builtin";
+function showConversations(rows) {
+  conversationRows = rows;
+  const selected = rows.find(c => c.id === activeConvId);
+  renderConversationRows($("history"), rows);
+  if (selected) {
+    $("crumb").textContent = selected.title;
+    conversationModelTarget = selected.model_target || null;
+    conversationEffortChoices = selected.effort_choices || [];
+    conversationHarnessID = selected.harness_id || "builtin";
+    window.auraUpdateComposerModel?.();
+  }
+  $("composer").dataset.harness = selected?.harness_id || "builtin";
   notifySessionState();
-  const list = $("history");
-  renderConversationRows(list, data.conversations || []);
-  (data.conversations || []).forEach(c => {
-    if (c.id === activeConvId) {
-      $("crumb").textContent = c.title;
-      conversationModelTarget = c.model_target || null;
-      conversationEffortChoices = c.effort_choices || [];
-      conversationHarnessID = c.harness_id || "builtin";
-      window.auraUpdateComposerModel?.();
-    }
-  });
-  return data.conversations || [];
+}
+
+async function loadConversations(render = true) {
+  const reqSeq = ++convListReqSeq;
+  const data = await api("/api/v1/conversations", {signal: AbortSignal.timeout(10000)});
+  const rows = data.conversations || [];
+  if (render && reqSeq === convListReqSeq) showConversations(rows);
+  return rows;
+}
+
+async function refreshConversations() {
+  try { await loadConversations(); }
+  catch (error) { if (error.message !== "unauthorized") console.warn("会话列表暂时无法刷新", error); }
 }
 
 function splitPathDisplay(path) {
@@ -1138,6 +1260,7 @@ function insertFileMentionIntoPrompt(relPath) {
   const after = input.value.slice(end);
   const spacer = before && !/\s$/.test(before) ? " " : "";
   input.value = before + spacer + mention + after;
+  input.dispatchEvent(new Event("input", {bubbles:true}));
   const caret = (before + spacer + mention).length;
   input.focus();
   input.setSelectionRange(caret, caret);
@@ -1618,9 +1741,22 @@ async function copyTextWithFeedback(btn, text) {
 }
 
 async function createConversation(harnessID = "builtin", modelTarget = null) {
-  const conv = await api("/api/v1/conversations", { method: "POST", body: JSON.stringify({ harness_id: harnessID, model_target: modelTarget }) });
-  await selectConversation(conv.id);
-  switchTab("chat");
+  const version = selectionVersion;
+  const conv = await api("/api/v1/conversations", { method: "POST", signal: AbortSignal.timeout(15000), body: JSON.stringify({ harness_id: harnessID, model_target: modelTarget }) });
+  if (version !== selectionVersion) {
+    refreshConversations();
+    return null;
+  }
+  if (!activeConvId) {
+    if (sendingDrafts.has("")) {
+      sendingDrafts.set(conv.id, sendingDrafts.get(""));
+      sendingDrafts.delete("");
+    }
+    saveComposerDraft(conv.id, getComposerDraft(""));
+    discardComposerDraft("");
+  }
+  selectNewConversation(conv);
+  if (conv.id === activeConvId) switchTab("chat");
   return conv.id;
 }
 
@@ -1713,53 +1849,58 @@ window.addEventListener("resize", positionEffortPopover);
 
 async function submit(mode) {
   const input = $("promptInput");
-  const text = input.value.trim();
   const draftID = activeConvId;
-  const files = attachmentDrafts.get(draftID) || [];
+  const draft = getComposerDraft(draftID);
+  const text = draft.text.trim();
+  const files = draft.files;
   if (!text && !files.length) return;
   const reasoningEffort = selectedEffortChoice()?.value || "";
   let convID = draftID;
+  sendingDrafts.set(draftID, draft);
+  renderAttachmentDraft();
   try {
     if (window.auraCheckDraftSkills && !await window.auraCheckDraftSkills()) return;
-    if (activeConvId !== draftID || input.value.trim() !== text) return;
+    if (activeConvId !== draftID || getComposerDraft(draftID) !== draft || (draftID && !queueSynced)) return;
     if (!convID) {
       convID = await createConversation();
-      if (files.length) {
-        attachmentDrafts.delete(draftID);
-        attachmentDrafts.set(convID, files);
-        renderAttachmentDraft();
-      }
+      if (!convID || activeConvId !== convID || getComposerDraft(convID) !== draft) return;
     }
     const path = "/api/v1/conversations/" + encodeURIComponent(convID) + "/messages";
+    // 刷新或断网时可能已经送达，收到明确回执前不自动重发。
+    draft.unconfirmed = true;
+    persistComposerDraft(convID);
     if (files.length) {
-      uploadingConversation = convID;
-      renderAttachmentDraft();
       const form = new FormData();
       form.set("text", text);
       form.set("mode", mode);
       form.set("reasoning_effort", reasoningEffort);
       for (const file of files) form.append("files", file);
-      const res = await fetch(path, {method:"POST", headers:{Authorization:"Bearer " + token}, body:form});
+      const res = await fetch(path, {method:"POST", signal:AbortSignal.timeout(120000), headers:{Authorization:"Bearer " + token}, body:form});
       if (res.status === 401) { authOverlay.style.display="flex"; throw Error("unauthorized"); }
       if (!res.ok) throw Error((await res.json()).error || "上传失败");
-      const remaining = (attachmentDrafts.get(convID) || []).filter(file => !files.includes(file));
-      if (remaining.length) attachmentDrafts.set(convID,remaining);
-      else attachmentDrafts.delete(convID);
-      renderAttachmentDraft();
     } else {
-      await api(path, {method:"POST", body:JSON.stringify({text,mode,reasoning_effort:reasoningEffort})});
+      await api(path, {method:"POST", signal:AbortSignal.timeout(30000), body:JSON.stringify({text,mode,reasoning_effort:reasoningEffort})});
     }
-    // 服务确认接收后再清空草稿，失败时保留用户输入
-    if (activeConvId === convID && input.value.trim() === text) {
+    // 回执只消费提交时的草稿。发送期间重新输入相同文字也属于新草稿。
+    const latest = conversationDrafts.get(convID);
+    if (!latest) return;
+    const remaining = latest.files.filter(file => !files.includes(file));
+    saveComposerDraft(convID, {...latest, unconfirmed: false, error: "", text: latest === draft ? "" : latest.text, files: remaining});
+    if (activeConvId === convID && latest === draft) {
       input.value = "";
-      if (typeof syncPromptHeight === "function") syncPromptHeight();
       input.dispatchEvent(new Event("input", { bubbles: true }));
     }
   } catch (e) {
     window.dispatchEvent(new CustomEvent("aura:submit-failed"));
-    if (String(e.message) !== "unauthorized") alert("发送失败: " + e.message);
+    const latest = conversationDrafts.get(convID);
+    const unknown = !!draft.unconfirmed && (e instanceof TypeError || e instanceof SyntaxError || e.name === "TimeoutError");
+    if (latest) {
+      const error = e.message === "unauthorized" ? "" : "发送失败，草稿已保留。" + String(e.message).slice(0, 160);
+      saveComposerDraft(convID, {...latest, unconfirmed: unknown, error});
+    }
+    if (unknown) window.auraResyncSession(convID);
   } finally {
-    uploadingConversation = null;
+    sendingDrafts.delete(convID || draftID);
     renderAttachmentDraft();
   }
 }
@@ -1799,6 +1940,7 @@ $("ideas").onclick = () => {
 for (const button of $("examples").children) {
   button.onclick = () => {
     $("promptInput").value = button.dataset.prompt;
+    $("promptInput").dispatchEvent(new Event("input", {bubbles:true}));
     $("examples").hidePopover();
     $("promptInput").focus();
   };
@@ -1862,18 +2004,10 @@ $("commitBtn").onclick = async () => {
     $("commitResult").textContent = "✖ 提交失败（工作区可能已变化，请刷新 Diff）: " + e.message;
   }
 };
-let sending = false;
 $("composer").onsubmit = async (event) => {
   event.preventDefault();
-  if (sending) return;
-  sending = true;
-  $("sendBtn").disabled = true;
-  try {
-    await submit($("mode").hidden ? "normal" : $("mode").value);
-  } finally {
-    sending = false;
-    $("sendBtn").disabled = false;
-  }
+  if ($("sendBtn").disabled) return;
+  await submit($("mode").hidden ? "normal" : $("mode").value);
 };
 $("stopBtn").onclick = async () => {
   if (activeConvId) await api(`/api/v1/conversations/${encodeURIComponent(activeConvId)}/interrupt`, { method: "POST" });
@@ -1902,7 +2036,8 @@ syncComposerPointerHints();
 syncPromptHeight();
 coarsePointerQuery.addEventListener("change", syncComposerPointerHints);
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden) syncComposerPointerHints();
+  if (document.hidden) flushComposerDraft();
+  else syncComposerPointerHints();
 });
 if (window.visualViewport) {
   window.visualViewport.addEventListener("resize", () => {
@@ -1912,7 +2047,15 @@ if (window.visualViewport) {
     }
   });
 }
-$("promptInput").addEventListener("input", syncPromptHeight);
+$("promptInput").addEventListener("input", event => {
+  syncPromptHeight();
+  const draft = getComposerDraft(activeConvId);
+  conversationDrafts.set(activeConvId, {...draft, text: event.target.value, unconfirmed: false, error: ""});
+  if (draft.error || draft.unconfirmed) syncSendButton();
+  clearTimeout(draftTimer);
+  draftTimer = setTimeout(flushComposerDraft, 180);
+});
+window.addEventListener("pagehide", flushComposerDraft);
 $("promptInput").addEventListener("keydown", (e) => {
   if (e.defaultPrevented) return;
   if (e.isComposing || e.keyCode === 229) return;
@@ -1929,13 +2072,43 @@ $("saveTokenBtn").onclick = () => {
   boot();
 };
 
+let booting = false;
 async function boot() {
+  if (booting) return;
+  booting = true;
+  bootReady = false;
+  syncSendButton();
+  $("promptInput").readOnly = true;
+  $("attachBtn").disabled = true;
+  $("retryConnection").disabled = true;
   try {
-    const list = await loadConversations();
-    if (list.length > 0) await selectConversation(list[0].id);
-    if (typeof window.auraRefreshModelHub === "function") window.auraRefreshModelHub();
-  } catch (e) {
-    if (String(e.message) !== "unauthorized") console.error(e);
+    const list = await loadConversations(false);
+    let preferred = activeConvId;
+    try { preferred ||= sessionStorage.getItem("aura.selected"); } catch {}
+    const selected = list.find(c => c.id === preferred) || list[0];
+    bootReady = true;
+    $("promptInput").readOnly = false;
+    selectConversation(selected?.id || "", list);
+    window.auraRefreshModelHub?.();
+  } catch (error) {
+    if (error.message !== "unauthorized") showConnectionNotice("暂时无法加载会话，请检查网络或运行服务。");
+  } finally {
+    booting = false;
+    $("retryConnection").disabled = false;
   }
 }
+
+function retryConnection() {
+  if (!bootReady) return boot();
+  if (activeConvId) scheduleReconnect(activeConvId, 0);
+}
+
+$("retryConnection").onclick = retryConnection;
+window.addEventListener("online", retryConnection);
+window.addEventListener("offline", () => {
+  if (activeConvId) scheduleReconnect(activeConvId);
+});
+window.addEventListener("pageshow", event => {
+  if (event.persisted) retryConnection();
+});
 boot();

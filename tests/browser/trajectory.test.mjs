@@ -280,8 +280,12 @@ test('在真实 Runtime 中按轮回看、重连并恢复阅读位置', async (t
       assert.equal(await page.evaluate(() => String(getSelection())), longOutput.slice(0, 6));
       await stop();
       await page.waitForFunction(() => document.querySelector('#statusPill').textContent.includes('重新连接'));
+      assert.equal(await page.locator('#sendBtn').isDisabled(), true);
+      assert.equal(await page.locator('#connectionNotice').isVisible(), true);
       await start();
       await page.waitForFunction(() => document.querySelector('#statusPill').textContent === '空闲');
+      assert.equal(await page.locator('#sendBtn').isEnabled(), true);
+      assert.equal(await page.locator('#connectionNotice').isVisible(), false);
       assert.equal(await actions.count(), previousCount + 1);
       assert.equal(await actions.last().locator('time').getAttribute('datetime'), liveTime);
       assert.equal(await output.textContent(), longOutput);

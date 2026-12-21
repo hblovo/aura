@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -144,14 +144,14 @@ async function launchQueueHost(t, openAIUrl) {
   const addr = '127.0.0.1:' + listener.address().port;
   await new Promise(resolve => listener.close(resolve));
   const url = 'http://' + addr;
-  host = spawn(bin, ['serve', '--addr', addr, '--no-local-auth'], {
+  host = spawn(bin, ['serve', '--addr', addr, ...(openAIUrl ? ['--no-local-auth'] : [])], {
     cwd: dir,
     env: {
       ...process.env,
       HOME: dir,
       AURA_CONFIG_DIR: path.join(dir, 'config'),
       XDG_CONFIG_HOME: dir,
-      AURA_API_KEY: 'test-queue-key',
+      AURA_API_KEY: openAIUrl ? 'test-queue-key' : '',
       AURA_BASE_URL: openAIUrl,
       AURA_MODEL: 'mock-queue-model',
     },
@@ -552,8 +552,10 @@ test('复核回归：旧版撤回保护、延迟保存不误关、非末条焦�
     await route.fulfill({ response: resp });
   };
   await desktop.route(`**/pending-inputs/${itemAId}`, raceHandler);
+  const staleDelete = desktop.waitForResponse(r => r.url().endsWith('/pending-inputs/' + itemAId) && r.request().method() === 'DELETE');
   await desktop.locator('.pq-item', { hasText: '条目 A-手机第2版' }).getByRole('button', { name: '确认撤回此待处理消息' }).click();
   await desktop.locator('.pq-item', { hasText: '条目 A-手机第3版' }).waitFor();
+  assert.equal((await staleDelete).status(), 412);
   await desktop.unroute(`**/pending-inputs/${itemAId}`, raceHandler);
   assert.equal(seenDeleteIfMatch, '"2"');
   assert.equal(seenDeleteStatus, 412);
@@ -904,4 +906,167 @@ test('轮次日志写入失败后队首仍可编辑，存储恢复后按序继�
   await page.locator('#timeline').getByText('reply-#3', { exact: true }).waitFor();
   assert.deepEqual(model.getRequests().slice(1).map(r => r.messages.at(-1).content), ['保留的队首', '恢复后发送']);
   assert.equal(await page.locator('#pendingQueue').isVisible(), false);
+});
+
+test('日常续聊：草稿、恢复连接和阅读位置', async t => {
+  const model = await startControlledOpenAI(t);
+  const { url, browser } = await launchQueueHost(t, model.url);
+  const base = url + '/api/v1/conversations';
+  const post = (path, data) => fetch(path, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data),
+  });
+  const a = await (await post(base, { title: '旧会话' })).json();
+  const b = await (await post(base, { title: '新会话' })).json();
+  const messages = base + '/' + a.id + '/messages';
+  async function open(sub, width = 1280) {
+    const page = await browser.newPage({ serviceWorkers: 'block', viewport: { width, height: 800 }, hasTouch: width < 500 });
+    const errors = [];
+    page.on('pageerror', err => errors.push(err.message));
+    sub.after(async () => { await page.close(); assert.deepEqual(errors, []); });
+    page.setDefaultTimeout(4500);
+    return page;
+  }
+  async function select(page, conv) {
+    if (!await page.locator('#history').isVisible()) await page.locator('#sidebar').click();
+    await page.locator('#history .hist').filter({ hasText: conv.title }).click();
+    await page.waitForFunction(title => document.querySelector('#crumb').textContent === title, conv.title);
+    await page.waitForFunction(() => window.auraGetSessionContext().queueSynced);
+  }
+
+  await t.test('移动端刷新回到原会话，附件丢失可见且草稿隔离', async sub => {
+    const page = await open(sub, 390);
+    await page.goto(url);
+    const input = page.locator('#promptInput');
+    await select(page, b);
+    await input.fill('独立草稿');
+    await select(page, a);
+    await input.fill('第一行\n第二行');
+    await page.locator('#attachmentPicker').setInputFiles({name:'一.txt',mimeType:'text/plain',buffer:Buffer.from('test')});
+    await page.reload();
+    await page.waitForFunction(() => window.auraGetSessionContext()?.queueSynced);
+    assert.equal(await page.locator('#crumb').textContent(), a.title);
+    assert.equal(await input.inputValue(), '第一行\n第二行');
+    await page.getByText(/请重新添加.*附件/).waitFor();
+    assert.equal(await page.locator('#sendBtn').isDisabled(), true);
+    await page.getByRole('button', {name:'仅保留文字'}).click();
+    await select(page, b);
+    assert.equal(await input.inputValue(), '独立草稿');
+    await select(page, a);
+    await page.locator('#sendBtn').tap();
+    await page.locator('#timeline').getByText('reply-#1', {exact:true}).waitFor();
+    await page.reload();
+    await page.locator('#timeline').getByText('reply-#1', {exact:true}).waitFor();
+    assert.equal(await input.inputValue(), '');
+  });
+
+  await t.test('迟到的发送回执只清理原会话的已发草稿', async sub => {
+    const page = await open(sub);
+    await page.goto(url);
+    await select(page, a);
+    const input = page.locator('#promptInput');
+    const received = Promise.withResolvers(), release = Promise.withResolvers();
+    await page.route(messages, async route => {
+      const response = await route.fetch();
+      received.resolve();
+      await release.promise;
+      await route.fulfill({ response });
+    });
+    const accepted = page.waitForResponse(r => r.url() === messages && r.status() === 202);
+    try {
+      await input.fill('已发出');
+      await input.press('Enter');
+      await received.promise;
+      await select(page, b);
+      await input.fill('未发出');
+      assert.equal(await page.locator('#sendBtn').isEnabled(), true, '另一会话仍可发送');
+    } finally { release.resolve(); }
+    await accepted;
+    assert.equal(await input.inputValue(), '未发出');
+    await select(page, a);
+    assert.equal(await input.inputValue(), '');
+  });
+
+  await t.test('消息已接收但响应丢失，保留草稿并提示核对，不自动重发', async sub => {
+    const page = await open(sub);
+    await page.goto(url);
+    await select(page, a);
+    const next = model.getRequests().length + 1;
+    await page.route(messages, async route => {
+      assert.equal((await route.fetch()).status(), 202);
+      await route.abort('failed');
+    }, {times: 1});
+    const input = page.locator('#promptInput');
+    await input.fill('核对接收结果');
+    await input.press('Enter');
+    const notice = page.getByText(/发送结果未知/);
+    await notice.waitFor();
+    await page.locator('#timeline').getByText('reply-#' + next, {exact:true}).waitFor();
+    await select(page, b);
+    assert.equal(await notice.isVisible(), false);
+    await select(page, a);
+    await notice.waitFor();
+    await page.reload();
+    await notice.waitFor();
+    assert.equal(await input.inputValue(), '核对接收结果');
+    assert.equal(model.getRequests().length, next);
+    await input.fill('下一条消息');
+    assert.equal(await notice.isVisible(), false);
+  });
+
+  await t.test('首次加载失败可直接重试且不误建会话', async sub => {
+    const page = await open(sub, 390);
+    await page.route(base, route => route.fulfill({status:503, body:'unavailable'}), { times:1 });
+    await page.goto(url);
+    await page.getByRole('button', { name:'重新连接', exact:true }).waitFor();
+    assert.equal(await page.locator('#sendBtn').isDisabled(), true);
+    await page.getByRole('button', { name:'重新连接', exact:true }).click();
+    await page.waitForFunction(() => window.auraGetSessionContext().queueSynced);
+    assert.equal(await page.locator('#sendBtn').isEnabled(), true);
+    assert.equal((await (await fetch(base)).json()).conversations.length, 2);
+  });
+
+  await t.test('上滑读历史时新回复不抢位置，可以回到最新消息', async sub => {
+    const page = await open(sub);
+    await page.goto(url);
+    await select(page, a);
+    const next = model.getRequests().length + 1;
+    const entered = model.hold(next);
+    try {
+      await post(messages, { text: '很长的问题\n'.repeat(100) });
+      await entered;
+      const chat = page.locator('#conversation');
+      await page.waitForFunction(() => document.querySelector('#conversation').scrollTop > 800);
+      await chat.hover();
+      await page.mouse.wheel(0, -5000);
+      await page.waitForFunction(() => document.querySelector('#conversation').scrollTop < 10);
+      model.release(next);
+      await page.locator('#timeline').getByText('reply-#' + next, {exact:true}).waitFor({state:'attached'});
+      await page.waitForFunction(() => window.auraGetSessionContext().status === 'idle');
+      assert.ok(await chat.evaluate(el => el.scrollTop < 10));
+      await page.getByRole('button', {name:'回到最新消息'}).click();
+      assert.ok(await chat.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop < 5));
+    } finally { model.release(next); }
+  });
+});
+
+test('首次使用：默认鉴权、演示模型、首条消息与刷新续聊', async t => {
+  const { url, dir, browser } = await launchQueueHost(t);
+  const token = (await readFile(path.join(dir, '.aura', 'token'), 'utf8')).trim();
+  assert.equal((await fetch(url + '/api/v1/conversations')).status, 401);
+  const page = await browser.newPage({ viewport: {width: 390, height: 830}, isMobile: true, hasTouch: true });
+  page.setDefaultTimeout(6000);
+  await page.goto(url + '/#token=' + token);
+  const input = page.locator('#promptInput');
+  await input.fill('第一条消息');
+  assert.equal(new URL(page.url()).hash, '');
+  await page.locator('#sendBtn').tap();
+  const reply = page.locator('#timeline').getByText(/Aura Demo 模式已收到/);
+  await reply.waitFor();
+  await page.reload();
+  await reply.waitFor();
+  assert.equal(await input.inputValue(), '');
+  await input.fill('继续');
+  await page.locator('#sendBtn').tap();
+  await reply.nth(1).waitFor();
+  assert.equal(await page.locator('#history .hist').count(), 1);
 });

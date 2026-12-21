@@ -1,8 +1,7 @@
 // 草稿按会话隔离，文件只在发送消息时上传。
-const attachmentDrafts = new Map();
+let pickerConversation = null;
 const attachmentPicker = document.getElementById("attachmentPicker");
 const attachmentPreview = document.getElementById("attachmentPreview");
-let uploadingConversation = null;
 let previewURL = "";
 let previewSequence = 0;
 
@@ -23,16 +22,22 @@ function attachmentButton(label, action) {
 function renderAttachmentDraft() {
   const list = document.getElementById("attachmentDraft");
   list.replaceChildren();
-  const uploading = uploadingConversation === activeConvId;
-  document.getElementById("attachBtn").disabled = uploading;
+  const uploading = sendingDrafts.get(activeConvId)?.files.length > 0;
+  document.getElementById("attachBtn").disabled = sendingDrafts.has(activeConvId) || !bootReady;
+  const draft = getComposerDraft(activeConvId);
+  $("missingFiles").hidden = !draft.missing;
+  $("missingFilesText").textContent = "刷新后请重新添加 " + draft.missing + " 个附件";
+  $("dismissMissingFiles").textContent = draft.files.length ? "忽略缺失附件" : "仅保留文字";
+  syncSendButton();
 
-  for (const file of attachmentDrafts.get(activeConvId) || []) {
+  for (const file of draft.files) {
     const chip = document.createElement("span");
     chip.className = "attachment-chip";
     const name = document.createElement("span");
     name.textContent = file.name;
     const remove = attachmentButton("×", () => {
-      attachmentDrafts.set(activeConvId, attachmentDrafts.get(activeConvId).filter(f => f !== file));
+      const latest = getComposerDraft(activeConvId);
+      saveComposerDraft(activeConvId, {...latest, files: latest.files.filter(f => f !== file)});
       renderAttachmentDraft();
       document.getElementById("promptInput").focus();
     });
@@ -44,15 +49,29 @@ function renderAttachmentDraft() {
   if (uploading) list.append("正在发送附件…");
 }
 
-document.getElementById("attachBtn").onclick = () => attachmentPicker.click();
+document.getElementById("dismissMissingFiles").onclick = () => {
+  saveComposerDraft(activeConvId, {...getComposerDraft(activeConvId), missing: 0});
+  renderAttachmentDraft();
+  $("promptInput").focus();
+};
+document.getElementById("attachBtn").onclick = () => {
+  pickerConversation = activeConvId;
+  attachmentPicker.click();
+};
+attachmentPicker.oncancel = () => { pickerConversation = null; };
 attachmentPicker.onchange = () => {
-  const files = [...attachmentDrafts.get(activeConvId) || [], ...attachmentPicker.files];
+  const id = pickerConversation ?? activeConvId;
+  pickerConversation = null;
+  const draft = getComposerDraft(id);
+  const added = Array.from(attachmentPicker.files);
   attachmentPicker.value = "";
+  if (id !== activeConvId || sendingDrafts.has(id) || !added.length) return;
+  const files = [...draft.files, ...added];
   if (files.length > 4 || files.some(f => f.size > 8 * 1048576) || files.reduce((sum,f) => sum + f.size, 0) > 16 * 1048576) {
     alert("每条消息最多附 4 个文件，单文件最多 8 MiB，合计最多 16 MiB。");
     return;
   }
-  attachmentDrafts.set(activeConvId, files);
+  saveComposerDraft(id, {...draft, files, missing: Math.max(0, draft.missing - added.length)});
   renderAttachmentDraft();
 };
 

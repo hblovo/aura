@@ -14,12 +14,21 @@
 
 ## Overview
 
-**Aura** decouples the **Agent Control Loop**, **Tool Execution**, and **User Interfaces** into a clean, self-hosted architecture:
+Run Aura in a workspace to share live conversations, streaming replies, tool approvals and input queues across desktop and mobile browsers. Conversation logs are stored locally in `.aura/conversations`. Unsent text drafts stay in the browser tab.
 
-- **Unified Runtime**: A single Go binary (`aura serve`) manages live conversations, streaming output, input queues, and tool orchestration.
-- **Any Device, Anywhere**: Seamlessly sync the same live session across your terminal, desktop browser, and mobile PWA (iOS & Android) without losing state.
-- **Portable Storage**: Conversations are stored as append-only JSONL logs with a rebuildable SQLite index, keeping all data local and easy to migrate.
-- The native agent loads layered instructions, skills and shared memory, runs lifecycle hooks, and calls MCP tools over stdio, HTTP, or SSE. Install a plugin with `aura plugin install ./my-plugin`. [Extension guide](design/native-extensions.md)
+The native agent supports layered instructions, skills, shared memory, hooks and MCP tools over stdio, HTTP or SSE. See the [extension guide](design/native-extensions.md).
+
+## Quick start
+
+From the repository root with Go 1.27.4 or later, run
+
+```sh
+go run ./cmd/aura serve
+```
+
+Open the **Open PWA** link printed in the terminal. Keep the link private because it contains the workspace access token. On a fresh setup, send a message to try the built-in demo without an API key.
+
+For a live model, set `AURA_API_KEY` before starting Aura. Use `AURA_BASE_URL` and `AURA_MODEL` to select an OpenAI-compatible endpoint and model.
 
 ## Status
 

@@ -328,3 +328,35 @@ body.is-resizing { cursor: col-resize !important; user-select: none !important; 
 @media (max-width: 540px) {
   .context:has(#contextUsage:not([hidden])) { flex-wrap: wrap; height: auto; min-height: 35px; padding-block: 3px; }
 }
+
+.dock { position: relative; }
+#jumpLatest {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  inset-inline-end: 4px;
+  padding: 9px 14px;
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  background: var(--input);
+  color: var(--ink);
+  box-shadow: var(--shadow);
+  font-size: 13px;
+  z-index: 1;
+}
+.composer-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  padding: 2px 6px 2px 12px;
+  border-radius: 10px;
+  background: var(--control);
+  color: var(--body);
+  font-size: 13px;
+}
+#sendNotice { padding: 8px 12px; overflow-wrap: anywhere; }
+.composer-notice button { color: var(--accent); flex: none; padding: 10px 6px; }
+@media (pointer: coarse) {
+  #jumpLatest, .composer-notice button { min-height: 44px; }
+}
