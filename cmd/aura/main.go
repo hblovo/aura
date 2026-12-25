@@ -281,16 +281,18 @@ func runServe(args []string) error {
 	srvDone := make(chan error, 1)
 	go func() { srvDone <- srv.Run(runCtx) }()
 
-	localURL := fmt.Sprintf("http://%s/", *addr)
-	if !*localNoAuth {
-		localURL += "#token=" + token
-	}
 	fmt.Printf("Aura Runtime listening on http://%s (%s)\n", *addr, modeDesc)
-	fmt.Printf("Open PWA: %s\n", localURL)
-	if lanURL := buildLANURL(*addr, token); lanURL != "" {
-		fmt.Printf("Mobile LAN URL: %s\n", lanURL)
-		if qr, err := qrcode.New(lanURL, qrcode.Medium); err == nil {
-			fmt.Println(qr.ToSmallString(false))
+	if os.Getenv("AURA_HIDE_LOGIN") != "1" {
+		localURL := fmt.Sprintf("http://%s/", *addr)
+		if !*localNoAuth {
+			localURL += "#token=" + token
+		}
+		fmt.Printf("Open PWA: %s\n", localURL)
+		if lanURL := buildLANURL(*addr, token); lanURL != "" {
+			fmt.Printf("Mobile LAN URL: %s\n", lanURL)
+			if qr, err := qrcode.New(lanURL, qrcode.Medium); err == nil {
+				fmt.Println(qr.ToSmallString(false))
+			}
 		}
 	}
 
