@@ -152,6 +152,7 @@ func (s *serverImpl) buildRouter() http.Handler {
 	mux.HandleFunc("DELETE /api/v1/conversations/{id}", s.withAuth(s.handleDeleteConversation))
 	mux.HandleFunc("GET /api/v1/conversations/{id}/attachments/{file}", s.withAuth(s.handleAttachment))
 	mux.HandleFunc("POST /api/v1/conversations/{id}/messages", s.withAuth(s.handleSubmitMessage))
+	mux.HandleFunc("GET /api/v1/conversations/{id}/messages/receipt", s.withAuth(s.handleGetMessageReceipt))
 	mux.HandleFunc("POST /api/v1/conversations/{id}/pending-inputs/resume", s.withAuth(s.handleResumePendingInputs))
 	mux.HandleFunc("PATCH /api/v1/conversations/{id}/pending-inputs/{input}", s.withAuth(s.handlePendingInput))
 	mux.HandleFunc("DELETE /api/v1/conversations/{id}/pending-inputs/{input}", s.withAuth(s.handlePendingInput))
@@ -293,6 +294,26 @@ func (s *serverImpl) handleGetHistoryPage(w http.ResponseWriter, r *http.Request
 		return
 	}
 	writeJSON(w, http.StatusOK, page)
+}
+
+func (s *serverImpl) handleGetMessageReceipt(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	ids := r.URL.Query()["client_request_id"]
+	if len(ids) != 1 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请提供一个 client_request_id"})
+		return
+	}
+	accepted, err := s.opt.Runtime.IsMessageAccepted(r.Context(), defs.ConversationID(r.PathValue("id")), ids[0])
+	switch {
+	case errors.Is(err, runtime.ErrConversationNotFound):
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "会话不存在"})
+	case errors.Is(err, session.ErrInvalidClientRequestID):
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	case err != nil:
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "暂时无法核对消息"})
+	default:
+		writeJSON(w, http.StatusOK, map[string]bool{"accepted": accepted})
+	}
 }
 
 func (s *serverImpl) handleSubmitMessage(w http.ResponseWriter, r *http.Request) {

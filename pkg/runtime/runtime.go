@@ -75,6 +75,8 @@ type Runtime interface {
 	GetSnapshot(ctx context.Context, id defs.ConversationID) (session.Snapshot, error)
 	// GetHistoryPage 按完整轮次分页读取早于 beforeTurnID 的历史轮次与记录。
 	GetHistoryPage(ctx context.Context, id defs.ConversationID, beforeTurnID defs.TurnID, limit int) (session.HistoryPage, error)
+	// IsMessageAccepted 指定会话曾受理该请求吗？受理不代表已执行或仍在队列中。
+	IsMessageAccepted(ctx context.Context, id defs.ConversationID, clientRequestID string) (bool, error)
 	// SubmitInput 向指定对话提交用户输入（支持幂等标识、normal / steer / interrupt、推理强度与附件）。
 	SubmitInput(ctx context.Context, id defs.ConversationID, req SubmitInputRequest) (session.SubmitResult, error)
 	// ResumePendingInputs 在重启恢复或暂停后显式启动指定会话的队首待处理消息。
@@ -491,6 +493,14 @@ func (r *runtimeImpl) GetAttachment(ctx context.Context, id defs.ConversationID,
 	}
 	data, err := attachment.Read(r.opt.Workspace.GetRootDirectory(), id, a)
 	return a, data, err
+}
+
+func (r *runtimeImpl) IsMessageAccepted(ctx context.Context, id defs.ConversationID, clientRequestID string) (bool, error) {
+	rec, err := r.getConversation(ctx, id)
+	if err != nil {
+		return false, err
+	}
+	return rec.session.HasClientRequest(ctx, clientRequestID)
 }
 
 func (r *runtimeImpl) SubmitInput(ctx context.Context, id defs.ConversationID, req SubmitInputRequest) (session.SubmitResult, error) {

@@ -392,6 +392,55 @@ func TestMessageSubmitIdempotencyAndAttachmentDedup(t *testing.T) {
 		t.Fatalf("dup header idem = (%d, %+v)", code, out)
 	}
 
+	other, err := rt.CreateConversation(ctx, "Other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, id, query string
+		status          int
+		accepted        bool
+	}{
+		{"unauthorized", string(conv.ID), "req_turn_1", 401, false},
+		{"missing conversation", "conv_missing", "req_turn_1", 404, false},
+		{"empty", string(conv.ID), "%20", 400, false},
+		{"invalid", string(conv.ID), "abc%0Adef", 400, false},
+		{"multiple", string(conv.ID), "x&client_request_id=req_turn_1", 400, false},
+		{"other conversation", string(other.ID), "req_turn_1", 200, false},
+		{"not seen", string(conv.ID), "req_missing", 200, false},
+		{"running", string(conv.ID), "req_turn_1", 200, true},
+		{"queued attachment", string(conv.ID), "req_upload_1", 200, true},
+		{"header", string(conv.ID), "req_hdr_1", 200, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/conversations/"+tc.id+"/messages/receipt?client_request_id="+tc.query, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.status != http.StatusUnauthorized {
+				req.Header.Set("Authorization", "Bearer secret")
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != tc.status {
+				t.Fatalf("receipt status = %d, want %d", resp.StatusCode, tc.status)
+			}
+			if tc.status == http.StatusOK {
+				var result map[string]bool
+				if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+					t.Fatal(err)
+				}
+				accepted, present := result["accepted"]
+				if !present || len(result) != 1 || accepted != tc.accepted || resp.Header.Get("Cache-Control") != "no-store" {
+					t.Fatalf("receipt = %v, headers = %v", result, resp.Header)
+				}
+			}
+		})
+	}
+
 	snap, err := rt.GetSnapshot(ctx, conv.ID)
 	if err != nil {
 		t.Fatal(err)

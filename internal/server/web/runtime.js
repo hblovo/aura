@@ -117,13 +117,21 @@ function flushComposerDraft() {
 function syncSendButton() {
   const draft = getComposerDraft(activeConvId);
   const sending = sendingDrafts.has(activeConvId);
-  $("sendBtn").disabled = sending || !bootReady || (activeConvId !== "" && !queueSynced) || draft.missing > 0;
-  const notice = $("sendNotice");
-  notice.hidden = sending || !(draft.unconfirmed || draft.error);
-  if (!notice.hidden) notice.textContent = draft.unconfirmed
-    ? "发送结果未知，请先核对对话和待处理队列，再决定是否重发。"
-    : draft.error;
+  const checking = draft.receipt === "checking";
+  $("sendBtn").disabled = checking || sending || !bootReady || (activeConvId !== "" && !queueSynced) || draft.missing > 0;
+  $("sendNotice").hidden = sending || !(draft.unconfirmed || draft.error || draft.receipt);
+  $("checkReceipt").hidden = !draft.unconfirmed || !draft.requestId;
+  $("checkReceipt").disabled = checking;
+  if ($("sendNotice").hidden) return;
+  let message = draft.error;
+  if (checking) message = "正在核对发送结果…";
+  else if (draft.receipt === "accepted") message = "已确认受理，无需重发。";
+  else if (draft.receipt === "unseen") message = "暂未查到受理记录，可再次核对或重试原消息。";
+  else if (draft.receipt === "failed") message = "暂时无法核对，请稍后再试。";
+  else if (draft.unconfirmed) message = "发送结果未知，请先核对。";
+  $("sendNoticeText").textContent = message;
 }
+
 let activePhase = "等待输入";
 let activeTurnId = "";
 let activeTurnCompacting = false;
@@ -2033,6 +2041,33 @@ effortPopover.addEventListener("toggle", () => {
 new ResizeObserver(positionEffortPopover).observe(effortPopover);
 window.addEventListener("resize", positionEffortPopover);
 
+$("checkReceipt").onclick = async () => {
+  const id = activeConvId;
+  const draft = getComposerDraft(id);
+  draft.receipt = "checking";
+  renderAttachmentDraft();
+  let accepted;
+  try {
+    const path = "/api/v1/conversations/" + encodeURIComponent(id) + "/messages/receipt?client_request_id=" + encodeURIComponent(draft.requestId);
+    const result = await api(path, {signal: AbortSignal.timeout(10000), cache: "no-store"});
+    accepted = result?.accepted;
+  } catch {
+    // 查询失败不能视为未送达，原请求标识继续用于重试。
+  }
+  if (conversationDrafts.get(id) !== draft) return;
+  if (accepted === true) {
+    discardComposerDraft(id);
+    if (activeConvId === id) {
+      $("promptInput").value = "";
+      $("promptInput").dispatchEvent(new Event("input", {bubbles:true}));
+    }
+    getComposerDraft(id).receipt = "accepted";
+  } else {
+    draft.receipt = accepted === false ? "unseen" : "failed";
+  }
+  if (activeConvId === id) renderAttachmentDraft();
+};
+
 async function submit(mode) {
   const input = $("promptInput");
   const draftID = activeConvId;
@@ -2056,19 +2091,29 @@ async function submit(mode) {
     const requestId = draft.requestId || newClientRequestID();
     draft.requestId = requestId;
     draft.unconfirmed = true;
+    draft.receipt = "";
     persistComposerDraft(convID);
+    const payload = {client_request_id: requestId, text, mode, reasoning_effort: reasoningEffort};
+    let body;
     if (files.length) {
       const form = new FormData();
-      form.set("client_request_id", requestId);
-      form.set("text", text);
-      form.set("mode", mode);
-      form.set("reasoning_effort", reasoningEffort);
+      for (const [key, value] of Object.entries(payload)) form.set(key, value);
       for (const file of files) form.append("files", file);
-      const res = await fetch(path, {method:"POST", signal:AbortSignal.timeout(120000), headers:{Authorization:"Bearer " + token}, body:form});
-      if (res.status === 401) { authOverlay.style.display="flex"; throw Error("unauthorized"); }
-      if (!res.ok) throw Error((await res.json()).error || "上传失败");
+      body = form;
     } else {
-      await api(path, {method:"POST", signal:AbortSignal.timeout(30000), body:JSON.stringify({client_request_id:requestId,text,mode,reasoning_effort:reasoningEffort})});
+      body = JSON.stringify(payload);
+    }
+    const res = await fetch(path, {
+      method: "POST", body, headers: files.length ? {Authorization:"Bearer " + token} : headers(),
+      signal: AbortSignal.timeout(files.length ? 120000 : 30000),
+    });
+    if (res.status === 401) { authOverlay.style.display = "flex"; throw Error("unauthorized"); }
+    if (res.status !== 202) {
+      // 代理超时或返回意外响应时，上游仍可能已接收消息。
+      if (res.status >= 500 || res.status === 408 || res.ok) throw Error("发送结果未知");
+      draft.unconfirmed = false;
+      const problem = await res.json().catch(() => null);
+      throw Error(problem?.error || "请求被拒绝");
     }
     // 回执只消费提交时的草稿。发送期间重新输入相同文字也属于新草稿。
     const latest = conversationDrafts.get(convID);
@@ -2089,7 +2134,7 @@ async function submit(mode) {
   } catch (e) {
     window.dispatchEvent(new CustomEvent("aura:submit-failed"));
     const latest = conversationDrafts.get(convID);
-    const unknown = !!draft.unconfirmed && (e instanceof TypeError || e instanceof SyntaxError || e.name === "TimeoutError");
+    const unknown = !!draft.unconfirmed;
     if (latest === draft) {
       const error = e.message === "unauthorized" ? "" : "发送失败，草稿已保留。" + String(e.message).slice(0, 160);
       saveComposerDraft(convID, {...latest, unconfirmed: unknown, requestId: unknown ? (draft.requestId || "") : "", error});
@@ -2246,8 +2291,8 @@ if (window.visualViewport) {
 $("promptInput").addEventListener("input", event => {
   syncPromptHeight();
   const draft = getComposerDraft(activeConvId);
-  conversationDrafts.set(activeConvId, {...draft, text: event.target.value, requestId: "", unconfirmed: false, error: ""});
-  if (draft.error || draft.unconfirmed) syncSendButton();
+  conversationDrafts.set(activeConvId, {...draft, text: event.target.value, requestId: "", unconfirmed: false, receipt: "", error: ""});
+  if (draft.error || draft.unconfirmed || draft.receipt) renderAttachmentDraft();
   clearTimeout(draftTimer);
   draftTimer = setTimeout(flushComposerDraft, 180);
 });

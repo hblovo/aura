@@ -31,6 +31,8 @@ var (
 	ErrMCPDiscoveryBusy = errors.New("该 MCP 服务正在检查中，请稍候")
 	// ErrMCPDiscoveryConflict 表示会话运行中、使用外部引擎或发现期间状态变更导致请求失效。
 	ErrMCPDiscoveryConflict = errors.New("当前会话状态不支持手动检查 MCP 服务")
+	// ErrInvalidClientRequestID 表示请求标识格式无效或核对时未提供标识。
+	ErrInvalidClientRequestID = errors.New("invalid client_request_id")
 	// ErrPendingInputNotFound 表示目标待处理消息已出队、被消费或已被撤回。
 	ErrPendingInputNotFound = errors.New("该消息已离开待处理队列")
 	// ErrPendingInputConflict 表示客户端提交的消息版本与当前队列版本不一致。
@@ -734,18 +736,15 @@ func validateClientRequestID(raw string) (string, error) {
 		return "", nil
 	}
 	if len(id) > 128 || strings.IndexFunc(id, unicode.IsControl) >= 0 {
-		return "", errors.New("invalid client_request_id")
+		return "", ErrInvalidClientRequestID
 	}
 	return id, nil
 }
 
 func (s *sessionImpl) HasClientRequest(ctx context.Context, clientRequestID string) (bool, error) {
 	reqID, err := validateClientRequestID(clientRequestID)
-	if err != nil {
-		return false, err
-	}
-	if reqID == "" {
-		return false, nil
+	if err != nil || reqID == "" {
+		return false, ErrInvalidClientRequestID
 	}
 	reply := make(chan bool, 1)
 	if err := s.sendRequest(ctx, hasClientRequestQuery{clientRequestID: reqID, reply: reply}); err != nil {

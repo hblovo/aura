@@ -998,7 +998,7 @@ test('日常续聊：草稿、恢复连接和阅读位置', async t => {
     assert.equal(await input.inputValue(), '');
   });
 
-  await t.test('消息已接收但响应丢失，保留草稿并提示核对，不自动重发', async sub => {
+  await t.test('消息已接收但响应丢失，不自动重发，迟到的核对结果不清除新草稿', async sub => {
     const page = await open(sub);
     await page.goto(url);
     await select(page, a);
@@ -1021,8 +1021,93 @@ test('日常续聊：草稿、恢复连接和阅读位置', async t => {
     await notice.waitFor();
     assert.equal(await input.inputValue(), '核对接收结果');
     assert.equal(model.getRequests().length, next);
-    await input.fill('下一条消息');
+    const release = Promise.withResolvers();
+    const receipt = messages + '/receipt**';
+    await page.route(receipt, async route => {
+      const response = await route.fetch();
+      await release.promise;
+      await route.fulfill({response});
+    }, {times:1});
+    const received = page.waitForResponse(receipt);
+    try {
+      await page.getByRole('button', {name:'核对发送结果'}).click();
+      await page.getByText(/正在核对发送结果/).waitFor();
+      assert.equal(await page.locator('#sendBtn').isDisabled(), true);
+      await input.fill('下一条消息');
+    } finally { release.resolve(); }
+    assert.equal((await received).status(), 200);
+    await select(page, b);
+    await select(page, a);
+    assert.equal(await input.inputValue(), '下一条消息');
     assert.equal(await notice.isVisible(), false);
+    await input.press('Enter');
+    await page.locator('#timeline').getByText('reply-#' + (next + 1), {exact:true}).waitFor();
+  });
+
+  await t.test('手机刷新后核对已受理的附件，无需重传也不会重复发送', async sub => {
+    const page = await open(sub, 390);
+    await page.goto(url);
+    await select(page, a);
+    const next = model.getRequests().length + 1;
+    let sent = 0;
+    await page.route(messages, async route => {
+      sent++;
+      assert.equal((await route.fetch()).status(), 202);
+      await route.abort('failed');
+    });
+    const input = page.locator('#promptInput');
+    await input.fill('核对已上传附件');
+    await page.locator('#attachmentPicker').setInputFiles({name:'one.txt', mimeType:'text/plain', buffer:Buffer.from('one')});
+    await page.locator('#sendBtn').tap();
+    await page.getByText(/发送结果未知/).waitFor();
+    await page.reload();
+    await page.getByText(/发送结果未知/).waitFor();
+    const check = page.getByRole('button', {name:'核对发送结果'});
+    await page.route(messages + '/receipt**', route => route.abort('failed'), { times:1 });
+    await check.tap();
+    await page.getByText(/暂时无法核对/).waitFor();
+    assert.equal(await input.inputValue(), '核对已上传附件');
+    await check.tap();
+    await page.getByText(/已确认受理/).waitFor();
+    assert.equal(await input.inputValue(), '');
+    assert.equal(await page.locator('#missingFiles').isVisible(), false);
+    await page.locator('#timeline').getByText('reply-#' + next, {exact:true}).waitFor();
+    assert.equal(sent, 1);
+    assert.equal(model.getRequests().length, next);
+    await input.fill('下一次输入');
+    assert.equal(await page.getByText(/已确认受理/).isVisible(), false);
+  });
+
+  await t.test('未送达时保留草稿和请求标识，网关丢回执后重试也只执行一次', async sub => {
+    const page = await open(sub);
+    await page.goto(url);
+    await select(page, a);
+    const next = model.getRequests().length + 1;
+    const ids = [];
+    await page.route(messages, async route => {
+      ids.push(route.request().postDataJSON().client_request_id);
+      if (ids.length === 1) return route.abort('failed');
+      if (ids.length === 2) {
+        assert.equal((await route.fetch()).status(), 202);
+        return route.fulfill({ status:504, body:'gateway timeout' });
+      }
+      return route.continue();
+    });
+    const input = page.locator('#promptInput');
+    await input.fill('核对后重试');
+    await input.press('Enter');
+    await page.getByRole('button', {name:'核对发送结果'}).click();
+    await page.getByText(/暂未查到受理记录/).waitFor();
+    assert.equal(await input.inputValue(), '核对后重试');
+    assert.equal(ids.length, 1);
+    await page.locator('#sendBtn').click();
+    await page.getByText(/发送结果未知/).waitFor();
+    await page.locator('#sendBtn').click();
+    await page.waitForFunction(() => document.querySelector('#promptInput').value === '');
+    await page.locator('#timeline').getByText('reply-#' + next, {exact:true}).waitFor();
+    assert.ok(ids[0]);
+    assert.deepEqual(ids, [ids[0], ids[0], ids[0]]);
+    assert.equal(model.getRequests().length, next);
   });
 
   await t.test('首次加载失败可直接重试且不误建会话', async sub => {
@@ -1200,7 +1285,9 @@ test('P1：消息幂等重试（含附件防重）与服务重启后队列恢复
   await restart('SIGKILL');
   model.releaseAll();
 
-  // 重启后不应自动触发模型请求。
+  // 重启后只读核对历史回执，不应恢复队列或触发模型请求。
+  const receipt = await fetch(messages + '/receipt?client_request_id=' + encodeURIComponent(seenReqIDs[0]));
+  assert.deepEqual(await receipt.json(), {accepted:true});
   await delay(200);
   assert.equal(model.getRequests().length, reqCountBeforeRestart);
 

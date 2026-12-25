@@ -23,11 +23,14 @@ function renderAttachmentDraft() {
   const list = document.getElementById("attachmentDraft");
   list.replaceChildren();
   const uploading = sendingDrafts.get(activeConvId)?.files.length > 0;
-  document.getElementById("attachBtn").disabled = sendingDrafts.has(activeConvId) || !bootReady;
   const draft = getComposerDraft(activeConvId);
-  $("missingFiles").hidden = !draft.missing;
-  $("missingFilesText").textContent = "刷新后请重新添加 " + draft.missing + " 个附件";
-  $("dismissMissingFiles").textContent = draft.files.length ? "忽略缺失附件" : "仅保留文字";
+  const needsReceipt = draft.missing > 0 && draft.unconfirmed && !!draft.requestId && draft.receipt !== "unseen";
+  $("attachBtn").disabled = sendingDrafts.has(activeConvId) || !bootReady || needsReceipt || draft.receipt === "checking";
+  $("missingFiles").hidden = !draft.missing || (needsReceipt && draft.receipt !== "failed");
+  $("missingFilesText").textContent = needsReceipt
+    ? "原消息可能已送达。放弃附件后将作为新消息发送。"
+    : "刷新后请重新添加 " + draft.missing + " 个附件";
+  $("dismissMissingFiles").textContent = needsReceipt ? "放弃原附件" : draft.files.length ? "忽略缺失附件" : "仅保留文字";
   syncSendButton();
 
   for (const file of draft.files) {
@@ -37,11 +40,11 @@ function renderAttachmentDraft() {
     name.textContent = file.name;
     const remove = attachmentButton("×", () => {
       const latest = getComposerDraft(activeConvId);
-      saveComposerDraft(activeConvId, {...latest, files: latest.files.filter(f => f !== file), requestId: "", unconfirmed: false, error: ""});
+      saveComposerDraft(activeConvId, {...latest, files: latest.files.filter(f => f !== file), requestId: "", unconfirmed: false, receipt: "", error: ""});
       renderAttachmentDraft();
       document.getElementById("promptInput").focus();
     });
-    remove.disabled = uploading;
+    remove.disabled = uploading || draft.receipt === "checking";
     remove.setAttribute("aria-label", "移除 " + file.name);
     chip.append(name, remove);
     list.append(chip);
@@ -50,7 +53,7 @@ function renderAttachmentDraft() {
 }
 
 document.getElementById("dismissMissingFiles").onclick = () => {
-  saveComposerDraft(activeConvId, {...getComposerDraft(activeConvId), missing: 0});
+  saveComposerDraft(activeConvId, {...getComposerDraft(activeConvId), missing: 0, requestId: "", unconfirmed: false, receipt: "", error: ""});
   renderAttachmentDraft();
   $("promptInput").focus();
 };
@@ -77,6 +80,7 @@ attachmentPicker.onchange = () => {
     files,
     missing: Math.max(0, draft.missing - added.length),
     requestId: replacingMissing ? draft.requestId : "",
+    receipt: replacingMissing ? draft.receipt : "",
     unconfirmed: replacingMissing ? draft.unconfirmed : false,
     error: replacingMissing ? draft.error : "",
   });

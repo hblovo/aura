@@ -364,7 +364,7 @@ body.is-resizing { cursor: col-resize !important; user-select: none !important; 
   color: var(--body);
   font-size: 13px;
 }
-#sendNotice { padding: 8px 12px; overflow-wrap: anywhere; }
+#sendNoticeText { padding-block: 6px; overflow-wrap: anywhere; }
 .composer-notice button { color: var(--accent); flex: none; padding: 10px 6px; }
 @media (pointer: coarse) {
   #jumpLatest, .composer-notice button { min-height: 44px; }

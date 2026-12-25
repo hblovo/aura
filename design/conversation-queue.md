@@ -32,8 +32,15 @@
 
 沿用现有会话鉴权。提交仍走 `POST /api/v1/conversations/{id}/messages`。下表路径均相对于 `/api/v1/conversations/{id}`。
 
+提交时为每条新消息生成独立的 `client_request_id`。连接中断或网关超时时，点击「核对发送结果」只查询本会话的受理记录。查询结果禁止缓存，既不重新上传文件，也不启动或恢复轮次。
+
+- `accepted: true` 表示服务端曾受理该请求。消息可能已撤回、仍在排队或已开始执行。客户端只清除与本次查询对应的原草稿。
+- `accepted: false` 表示查询时尚未看到受理记录。原请求可能仍在途中，因此重试原消息时沿用同一请求标识。编辑文字或主动放弃缺失附件后按新消息处理。
+- 查询失败时保留草稿和请求标识，可再次核对。查询期间改写正文，晚到的结果不会覆盖新草稿。
+
 | 操作 | 接口 | 契约 |
 | --- | --- | --- |
+| 核对发送结果 | `GET /messages/receipt?client_request_id={id}` | 只返回布尔字段 `accepted`。缺失、重复或无效标识返回 `400`，会话不存在返回 `404` |
 | 读取 | 现有会话快照与 WebSocket 首帧 | 增加有序的 `pending_inputs`，每条含 `id`、`revision`、`kind`、`text`、附件元信息。本轮补充另含目标 `turn_id` |
 | 编辑 | `PATCH /pending-inputs/{input}` | 正文传 `text`，用 `If-Match: "3"` 表示基于该条第 3 版操作 |
 | 撤回 | `DELETE /pending-inputs/{input}` | 同样要求 `If-Match`，避免把对方刚编辑的内容误删 |
