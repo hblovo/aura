@@ -1,0 +1,98 @@
+/* 窄屏下标题和模型各占一行，右侧的操作保持固定触控区域。 */
+@media (max-width: 760px) {
+  .window {
+    --bar-height: calc(64px + env(safe-area-inset-top));
+    padding-inline: env(safe-area-inset-left) env(safe-area-inset-right);
+  }
+  .toolbar {
+    height: var(--bar-height);
+    padding: env(safe-area-inset-top) 6px 0;
+    display: grid;
+    grid-template-columns: 44px minmax(0, 1fr) repeat(3, 44px);
+    grid-template-rows: 28px 36px;
+    gap: 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .toolbar .project-path, .toolbar-rule, .toolbar .path-break { display: none; }
+  .toolbar-end { display: contents; }
+  .toolbar .icon-button { grid-row: 1 / 3; width: 44px; height: 44px; }
+  #crumb { grid-area: 1 / 2; align-self: end; font-size: 14px; color: var(--ink); font-weight: 550; }
+  #openSettings.model-pill {
+    grid-area: 2 / 2; justify-self: start; max-width: 100%; min-width: 0;
+    gap: 5px; padding: 0; border: 0; color: var(--secondary); background: transparent;
+  }
+  #openSettings .pill-dot { flex-shrink: 0; margin-inline: 3px; }
+  #openSettings::after { content: ""; flex: none; width: 5px; height: 5px; border: solid currentColor; border-width: 0 1px 1px 0; transform: translateY(-2px) rotate(45deg); }
+  .rail, .shade { top: var(--bar-height); }
+  .home-galaxy-shell { isolation: isolate; }
+  .composebar { gap: 5px; }
+  .composebar > :not(#composeModelBtn) { flex-shrink: 0; }
+  .composebar:has(#mode:not([hidden])) {
+    display: grid;
+    grid-template-columns: auto auto minmax(0, 1fr) auto auto;
+  }
+  .composebar:has(#mode:not([hidden])) .compose-spacer { display: none; }
+  #mode { grid-row: 2; grid-column: 1 / 4; justify-self: start; }
+  #stopBtn { grid-row: 2; grid-column: 4; }
+  #stopBtn:not([hidden]) + #sendBtn { grid-row: 2; grid-column: 5; }
+  #ideas { font-size: 0; gap: 0; }
+  #ideas, #attachBtn { padding: 6px; min-height: 34px; }
+  #composeModelBtn { min-width: 0; max-width: min(44vw, 320px); min-height: 34px; gap: 4px; padding-inline: 7px; }
+  #composeModelBtn:has(.company-logo ~ .company-logo) { font-size: 0; }
+  #composeModelBtn > span:has(~ .company-logo) { display: none; }
+  #composeModelBtn > span:last-child { font-size: 12px; }
+  #effortTrigger { min-height: 34px; }
+  #sendBtn { width: 34px; height: 34px; }
+  #promptInput, #commitMsgInput { font-size: 16px; }
+
+  /* 两个抽屉都使用 dialog 顶层，只有内容区滚动。 */
+  .mobile-sheet {
+    position: fixed; inset: auto 0 0; margin: 0; width: 100%; max-width: none;
+    height: min(86dvh, calc(100dvh - env(safe-area-inset-top) - 12px)); max-height: none;
+    border: 0; border-radius: 22px 22px 0 0; overflow: hidden;
+    background: var(--panel); box-shadow: 0 -12px 54px #0002;
+    padding: 0 max(16px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+  }
+  .mobile-sheet[open] { display: flex; flex-direction: column; }
+  .mobile-sheet::backdrop { background: rgb(8 10 18 / 48%); }
+  .sheet-grip {
+    flex: none; display: grid; place-items: center; height: 28px;
+    touch-action: none; user-select: none; -webkit-user-select: none; cursor: grab;
+  }
+  .sheet-grip::before { content: ""; width: 38px; height: 5px; border-radius: 6px; background: var(--secondary); opacity: .45; }
+  .sheet-grip:active { cursor: grabbing; }
+  .mobile-sheet .icon-button, #closeModelHub { width: 44px; height: 44px; }
+  #detailsSheet #diffView {
+    position: static; flex: 1; min-height: 0; width: 100%; max-width: none;
+    padding: 0; border: 0; border-radius: 0; box-shadow: none;
+  }
+  .inspector-tab { min-height: 36px; font-size: 13px; }
+  .runs-pane, .git-file-list, .diff-viewer, #modelChoices { overscroll-behavior: contain; }
+  .git-toolbar { flex-wrap: wrap; }
+  #runBack { min-height: 36px; }
+  #modelSheet { height: min(76dvh, 640px); }
+  #modelSheet header, #modelSheet footer, .model-search { display: flex; align-items: center; gap: 10px; }
+  #modelSheet header { justify-content: space-between; margin-bottom: 6px; }
+  #modelSheetTitle { font-size: 18px; font-weight: 620; }
+  .model-search { background: var(--control); padding: 0 12px; border-radius: 12px; color: var(--secondary); }
+  .model-search:focus-within { outline: 2px solid var(--accent); }
+  #modelSearch { min-width: 0; flex: 1; height: 44px; font-size: 16px; color: var(--ink); border: 0; background: transparent; outline: 0; }
+  #modelChoices { min-height: 0; overflow-y: auto; margin-block: 12px; }
+  #modelChoices button { display: flex; width: 100%; gap: 12px; padding: 12px; text-align: left; align-items: center; border-radius: 12px; }
+  #modelChoices button > span:last-child { flex: 1; min-width: 0; display: grid; gap: 4px; overflow-wrap: anywhere; }
+  #modelChoices strong { font-weight: 550; font-size: 15px; }
+  #modelChoices small, #modelChoiceStatus { color: var(--secondary); font-size: 13px; }
+  #modelChoices [aria-pressed=true] { color: var(--accent); background: color-mix(in srgb,var(--accent) 10%,var(--panel)); }
+  #modelChoices [aria-pressed=true]::after { content: "✓"; font-size: 17px; }
+  #modelChoiceStatus { padding: 8px; overflow-wrap: anywhere; max-height: 18dvh; overflow-y: auto; }
+  #modelSheet footer { margin-top: auto; padding-top: 10px; border-top: 1px solid var(--border); }
+  #modelSheet footer button { flex: 1; min-height: 44px; background: var(--control); border-radius: 12px; font-size: 14px; }
+
+  #modelHubDialog { width: 100%; height: calc(100dvh - env(safe-area-inset-top)); margin: auto 0 0; padding-bottom: env(safe-area-inset-bottom); }
+  .hub-header { padding: 4px 10px 10px; gap: 4px; }
+  .hub-brand { flex: 1; min-width: 0; flex-wrap: wrap; }
+  #hubHeading { white-space: nowrap; }
+  .hub-tabs { order: 1; width: 100%; overflow-x: auto; }
+  .hub-tab { flex: 1 0 auto; padding: 8px 5px; min-height: 36px; }
+  .hub-galaxy-layout { grid-template-columns: minmax(0,1fr); grid-template-rows: min(34dvh, 300px) minmax(0,1fr); }
+}

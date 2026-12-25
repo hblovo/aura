@@ -7,9 +7,9 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="Aura" />
-  <link rel="manifest" href="/manifest.webmanifest" />
-  <link rel="icon" type="image/svg+xml" href="/logo.svg" />
-  <link rel="apple-touch-icon" href="/logo.svg" />
+  <link rel="manifest" href="manifest.webmanifest" />
+  <link rel="icon" type="image/svg+xml" href="logo.svg" />
+  <link rel="apple-touch-icon" href="logo.svg" />
   <title>Aura · 工作区</title>
   <script src="appearance.js"></script>
   <link rel="stylesheet" href="studio.css">
@@ -17,6 +17,7 @@
   <link rel="stylesheet" href="runtime.css">
   <link rel="stylesheet" href="extensions.css">
   <link rel="stylesheet" href="queue.css">
+  <link rel="stylesheet" href="mobile.css">
 </head>
 <body>
 <div class="window" id="app">
@@ -37,7 +38,7 @@
   </header>
   <div class="panes">
     <aside id="rail" class="rail" aria-label="会话导航">
-      <div class="brand"><img src="/logo.svg" alt=""><b>Aura</b></div>
+      <div class="brand"><img src="logo.svg" alt=""><b>Aura</b></div>
       <button class="nav-action" id="new"><span data-icon="edit"></span>新对话</button>
       <button class="nav-action" id="find"><span data-icon="search"></span>搜索对话</button>
       <button type="button" class="nav-action" id="openExtensions" aria-haspopup="dialog"><span data-icon="extensions"></span>扩展中心</button>
@@ -96,7 +97,7 @@
               <div class="composebar">
                 <input id="attachmentPicker" type="file" multiple hidden>
                 <button type="button" class="quiet" id="attachBtn" aria-label="添加附件" title="添加附件"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button>
-                <button class="quiet" id="ideas" type="button" popovertarget="examples"><span data-icon="prompt"></span>常用提问</button>
+                <button class="quiet" id="ideas" aria-label="常用提问" type="button" popovertarget="examples"><span data-icon="prompt"></span>常用提问</button>
                 <button type="button" class="compose-model-btn" id="composeModelBtn" title="切换模型或容灾路由"><span>模型星系</span></button>
                 <button type="button" id="effortTrigger" class="compose-effort" popovertarget="effortPopover" title="选择思考强度" disabled>默认</button>
                 <select id="mode" aria-label="运行中消息处理方式" hidden><option value="steer">补充本轮</option><option value="normal">排队发送</option><option value="interrupt">中断并发送</option></select>
@@ -122,7 +123,10 @@
           </div>
         </div>
       </section>
-<section class="inspector" hidden id="diffView">
+      <dialog id="detailsSheet" class="mobile-sheet" aria-label="对话详情">
+        <div class="sheet-grip" aria-hidden="true"></div>
+      </dialog>
+      <section class="inspector" hidden id="diffView">
         <div id="inspectorResize" class="inspector-resize" role="separator" aria-orientation="vertical" aria-label="拖拽调整右侧面板宽度" title="拖拽调整宽度（双击复位）"></div>
         <div class="pane-inspector-head">
           <div class="inspector-tabs" role="tablist" aria-label="右侧检视面板">
@@ -203,7 +207,7 @@
 <div class="auth-overlay" id="authOverlay">
     <div class="auth-card">
       <div style="display:flex;align-items:center;gap:10px;">
-        <img src="/logo.svg" width="32" height="32" alt="Aura" />
+        <img src="logo.svg" width="32" height="32" alt="Aura" />
         <div>
           <div style="font-weight:700;">连接 Aura Runtime</div>
           <div style="font-size:12px;color:var(--muted);">请输入启动时显示的访问 Token</div>
@@ -239,11 +243,25 @@
   <section id="extensionList" aria-label="扩展列表"></section>
 </dialog>
 
+<dialog id="modelSheet" class="mobile-sheet" aria-labelledby="modelSheetTitle">
+  <div class="sheet-grip" aria-hidden="true"></div>
+  <header>
+    <h2 id="modelSheetTitle">切换模型</h2>
+    <button type="button" class="icon-button" id="closeModelSheet" data-icon="close" aria-label="关闭模型选择" autofocus></button>
+  </header>
+  <label class="model-search"><span data-icon="search"></span><input type="search" id="modelSearch" aria-label="搜索模型" placeholder="搜索模型或来源" autocomplete="off"></label>
+  <div id="modelChoices" role="group" aria-label="可用模型"></div>
+  <p id="modelChoiceStatus" role="status" hidden></p>
+  <footer>
+    <button type="button" id="chooseEngine" data-view="engines">执行引擎</button>
+    <button type="button" id="chooseGalaxy" data-view="galaxy">完整模型星系</button>
+  </footer>
+</dialog>
 <dialog id="modelHubDialog" aria-labelledby="hubHeading">
   <div class="hub-shell">
     <header class="hub-header">
       <div class="hub-brand">
-        <img src="/logo.svg" width="22" height="22" alt="" style="border-radius:6px;" />
+        <img src="logo.svg" width="22" height="22" alt="" style="border-radius:6px;" />
         <h2 id="hubHeading">Aura 模型星系</h2>
         <span class="hub-summary-badge" id="hubSummaryBadge">加载中…</span>
       </div>

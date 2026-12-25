@@ -1447,6 +1447,7 @@ function closeGitActionMenu() {
 function insertFileMentionIntoPrompt(relPath) {
   const input = $("promptInput");
   if (!input) return;
+  if ($("detailsSheet").open) switchTab("chat");
   const mention = `\`${relPath}\` `;
   const start = input.selectionStart ?? input.value.length;
   const end = input.selectionEnd ?? input.value.length;
@@ -1917,6 +1918,7 @@ function switchTab(tab) {
   $("tabDiff").setAttribute("aria-expanded", String(inspectorTab === "diff"));
   $("inspectorTabRuns").setAttribute("aria-selected", String(inspectorTab === "runs"));
   $("inspectorTabDiff").setAttribute("aria-selected", String(inspectorTab === "diff"));
+  syncDetailsSheet();
   if (inspectorTab === "diff") loadGitDiff();
   if (inspectorTab === "runs") renderRunInspector();
   if (!open && returnTo) $("chat-turn-" + returnTo)?.querySelector(".turn-record")?.focus();
@@ -2147,6 +2149,64 @@ async function submit(mode) {
 }
 
 const narrow = matchMedia("(max-width: 760px)");
+// 手机抽屉和桌面面板共用同一个检视区，保留轮次、选中步骤和文件状态。
+function syncDetailsSheet() {
+  const sheet = $("detailsSheet");
+  if (narrow.matches && inspectorTab) {
+    if (sheet.open) return;
+    setRail(false);
+    sheet.append($("diffView"));
+    sheet.showModal();
+  } else if (sheet.open) {
+    sheet.close();
+    sheet.after($("diffView"));
+  }
+}
+
+// 仅从把手开始下滑。面板正文保留浏览器的滚动、选择和长按行为。
+function bindMobileSheet(sheet, dismiss) {
+  const grip = sheet.querySelector(".sheet-grip");
+  let pointer = null, startY = 0;
+  function finish() {
+    if (pointer === null) return;
+    const id = pointer;
+    pointer = null;
+    sheet.style.removeProperty("translate");
+    if (grip.hasPointerCapture(id)) grip.releasePointerCapture(id);
+    window.removeEventListener("blur", finish);
+  }
+  grip.onpointerdown = e => {
+    if (pointer !== null || !e.isPrimary || e.button !== 0) return;
+    grip.setPointerCapture(e.pointerId);
+    pointer = e.pointerId;
+    startY = e.clientY;
+    window.addEventListener("blur", finish);
+  };
+  grip.onpointermove = e => {
+    if (pointer === e.pointerId) sheet.style.translate = "0 " + Math.max(0, e.clientY - startY) + "px";
+  };
+  grip.onpointerup = e => {
+    if (pointer !== e.pointerId) return;
+    const close = e.clientY - startY >= Math.min(88, sheet.offsetHeight / 4);
+    finish();
+    if (close) dismiss();
+  };
+  grip.onpointercancel = grip.onlostpointercapture = e => {
+    if (pointer === e.pointerId) finish();
+  };
+  sheet.addEventListener("close", finish);
+  sheet.addEventListener("cancel", e => {
+    e.preventDefault();
+    finish();
+    dismiss();
+  });
+  sheet.addEventListener("click", e => {
+    if (e.target === sheet && e.clientY < sheet.getBoundingClientRect().top) dismiss();
+  });
+}
+bindMobileSheet($("detailsSheet"), () => switchTab("chat"));
+bindMobileSheet($("modelSheet"), () => $("modelSheet").close());
+
 function setRail(open) {
   if (!open) closeConversationMenu();
   $("rail").hidden = !open;
@@ -2154,7 +2214,11 @@ function setRail(open) {
   $("dismissSidebar").hidden = !open || !narrow.matches;
 }
 setRail(!narrow.matches);
-narrow.addEventListener("change", () => setRail(!narrow.matches));
+narrow.addEventListener("change", () => {
+  setRail(!narrow.matches);
+  if (!narrow.matches) $("modelSheet").close();
+  syncDetailsSheet();
+});
 $("sidebar").onclick = () => setRail($("rail").hidden);
 $("dismissSidebar").onclick = () => setRail(false);
 $("project").onclick = () => {
@@ -2219,7 +2283,10 @@ document.addEventListener("pointerdown", (e) => {
   closeGitActionMenu();
 });
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") closeGitActionMenu();
+  if (e.key === "Escape" && !$("gitActionMenu").hidden) {
+    if ($("detailsSheet").open) e.preventDefault();
+    closeGitActionMenu();
+  }
 });
 document.querySelectorAll("[data-git-filter]").forEach((btn) => {
   btn.onclick = () => {

@@ -52,11 +52,10 @@ function renderConversationRows(list, conversations) {
 }
 
 function closeConversationMenu(focus = false) {
-  const menu = $("conversationMenu");
   const anchor = conversationMenuAnchor;
   if (!anchor) return;
   conversationMenuAnchor = null;
-  menu.hidePopover();
+  $("conversationMenu").hidePopover();
   anchor.setAttribute("aria-expanded", "false");
   if (focus && anchor.isConnected) anchor.focus();
 }

@@ -910,7 +910,8 @@ test('轮次日志写入失败后队首仍可编辑，存储恢复后按序继�
   const editor = page.getByRole('textbox', { name: '编辑待处理消息' });
   await editor.fill('保留的队首');
   await editor.press('Enter');
-  await page.locator('#pendingQueueBody').getByText('保留的队首', { exact: true }).waitFor();
+  await editor.waitFor({state:'hidden'});
+  await page.locator('#pendingQueueBody .pq-item .pq-text').filter({ hasText: /^保留的队首$/ }).waitFor();
   await rm(log, { recursive: true });
   await rename(log + '.saved', log);
   await page.getByRole('textbox', { name: '消息', exact: true }).fill('恢复后发送');
@@ -1146,6 +1147,38 @@ test('日常续聊：草稿、恢复连接和阅读位置', async t => {
   });
 });
 
+test('Aura 图标在文件预览和运行服务下都能加载', async t => {
+  const { url, dir, browser } = await launchQueueHost(t);
+  const preview = new URL('../../internal/server/web/index.html', import.meta.url).href;
+  for (const address of [preview, url]) {
+    await t.test(new URL(address).protocol, async sub => {
+      const page = await browser.newPage({ viewport: {width: 1440, height: 900}, colorScheme: 'dark' });
+      sub.after(() => page.close());
+      page.setDefaultTimeout(4000);
+      await page.goto(address);
+      const icons = page.locator('.brand img, #homeGalaxyMount .galaxy-core img');
+      await icons.nth(1).waitFor({ state: 'attached' });
+      const broken = await icons.evaluateAll(async images => {
+        await Promise.allSettled(images.map(image => image.decode()));
+        return images.filter(image => !image.naturalWidth || !image.naturalHeight).map(image => image.src);
+      });
+      assert.deepEqual(broken, []);
+      if (address === preview) return;
+      const token = (await readFile(path.join(dir, '.aura', 'token'), 'utf8')).trim();
+      await page.locator('#tokenInput').fill(token);
+      await page.locator('#saveTokenBtn').click();
+      const planets = page.locator('#homeGalaxyMount .galaxy-planet');
+      await planets.first().waitFor();
+      assert.equal(await planets.count(), 12);
+      await page.locator('#homeGalaxyCta').click();
+      const options = page.locator('#hubOrbitStrip').getByRole('button');
+      assert.equal(await options.count(), 14);
+      await page.locator('#hubOrbitStrip').getByRole('button', {name:'Anthropic'}).click();
+      await page.locator('#hubInspector').getByRole('heading', {name:/Anthropic/}).waitFor();
+    });
+  }
+});
+
 test('首次使用：默认鉴权、演示模型、首条消息与刷新续聊', async t => {
   const { url, dir, browser } = await launchQueueHost(t);
   const token = (await readFile(path.join(dir, '.aura', 'token'), 'utf8')).trim();
@@ -1228,12 +1261,14 @@ test('P1：消息幂等重试（含附件防重）与服务重启后队列恢复
   await input.fill('阻塞第二轮');
   await input.press('Enter');
   await turn2Entered;
+  await page.waitForFunction(() => !document.querySelector('#attachBtn').disabled && !document.querySelector('#promptInput').value);
 
   await page.locator('#attachmentPicker').setInputFiles({
     name: 'spec.txt',
     mimeType: 'text/plain',
     buffer: Buffer.from('IDEM_FILE_BYTES'),
   });
+  await page.locator('#attachmentDraft').getByText('spec.txt', {exact:true}).waitFor();
   await input.fill('带附件幂等');
   await page.route(messages, async route => {
     assert.equal((await route.fetch()).status(), 202);
@@ -1425,5 +1460,169 @@ test('P1：长会话首帧分页、按需加载更早轮次、压缩与分支及
     const c = document.querySelector('#conversation');
     return c.scrollHeight - c.clientHeight - c.scrollTop < 10;
   }));
+  assert.deepEqual(errors, []);
+});
+
+test('移动抽屉：隔离星系，切换详情、手势关闭和返回焦点', async t => {
+  const model = await startControlledOpenAI(t);
+  const { url, browser } = await launchQueueHost(t, model.url);
+  const page = await browser.newPage({ viewport: {width:430, height:798}, hasTouch:true, isMobile:true, colorScheme:'dark' });
+  page.setDefaultTimeout(4500);
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  await page.goto(url);
+  const core = page.locator('#home .galaxy-core');
+  await page.locator('#home .galaxy-planet').first().waitFor();
+  const box = await core.boundingBox();
+  const runs = page.locator('#tabRuns');
+  const panel = page.locator('#diffView');
+  const dialog = page.getByRole('dialog', {name:'对话详情'});
+  await runs.tap();
+  await panel.waitFor();
+  await page.touchscreen.tap(box.x + box.width/2, box.y + box.height/2);
+  assert.equal(await page.locator('#modelHubDialog').isVisible(), false, '面板内点击不能打开背后的星系');
+  await dialog.waitFor();
+  const frame = await dialog.boundingBox();
+  assert.ok(frame.y > 55 && Math.abs(frame.y + frame.height - 798) < 2);
+  await dialog.getByRole('tab', {name:'工作区变更'}).tap();
+  await dialog.getByRole('button', {name:'刷新', exact:true}).waitFor();
+  await dialog.getByRole('tab', {name:'运行记录'}).tap();
+  await dialog.getByText('暂无轮次记录', {exact:true}).waitFor();
+  const grip = await dialog.locator('.sheet-grip').boundingBox();
+  const drag = async distance => {
+    await page.mouse.move(210, grip.y + grip.height/2);
+    await page.mouse.down();
+    await page.mouse.move(240, grip.y + distance, {steps:5});
+    await page.mouse.up();
+  };
+  await drag(36);
+  assert.ok(await dialog.isVisible());
+  if (browser.browserType().name() === 'chromium') {
+    const client = await page.context().newCDPSession(page);
+    const touch = (type, dy) => client.send('Input.dispatchTouchEvent', {
+      type, touchPoints: dy == null ? [] : [{x:210, y:grip.y + grip.height/2 + dy}]
+    });
+    await touch('touchStart', 0);
+    await touch('touchMove', 60);
+    await touch('touchCancel');
+    assert.ok(Math.abs((await dialog.boundingBox()).y - frame.y) < 1);
+    await touch('touchStart', 0);
+    await touch('touchMove', 140);
+    await touch('touchEnd');
+    await client.detach();
+  } else {
+    await drag(150);
+  }
+  await dialog.waitFor({state:'hidden'});
+  await runs.focus();
+  await runs.press('Enter');
+  await dialog.waitFor();
+  await page.mouse.move(210, grip.y + grip.height/2);
+  await page.mouse.down();
+  await page.mouse.move(180, grip.y + 55, {steps: 3});
+  assert.ok((await dialog.boundingBox()).y > frame.y + 20);
+  await page.keyboard.press('Escape');
+  await page.mouse.up();
+  await dialog.waitFor({state:'hidden'});
+  assert.ok(await runs.evaluate(b=>b===document.activeElement));
+  await page.locator('#tabDiff').tap();
+  await dialog.waitFor();
+  assert.ok(Math.abs((await dialog.boundingBox()).y - frame.y) < 1);
+  await page.touchscreen.tap(205, 40);
+  await dialog.waitFor({state:'hidden'});
+  await core.tap();
+  await page.locator('#hubOrbitStrip .orbit-chip').first().waitFor();
+  assert.equal(await page.locator('#hubOrbitStrip .orbit-chip').count(),14);
+  await page.locator('#closeModelHub').tap();
+  await page.locator('#promptInput').fill('继续编辑');
+  assert.equal(await page.locator('#promptInput').inputValue(), '继续编辑');
+  assert.deepEqual(errors, []);
+});
+
+test('移动抽屉：搜索切换会话模型，保留星系、全部来源及桌面入口', async t => {
+  const model = await startControlledOpenAI(t);
+  const { url, browser } = await launchQueueHost(t, model.url);
+  const api = url + '/api/v1/';
+  const provider = {preset_id:'kimi',name:'长名称测试 Kimi',protocol:'openai',base_url:model.url,api_key:'demo',
+    default_model:'alpha',models:['alpha','moon-model-very-long-name-2026'],enabled:true};
+  const json = (method, body) => ({method, headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  const saved = await fetch(api+'models/providers/mobile', json('PUT',provider));
+  assert.ok(saved.ok, await saved.text());
+  const title = '一段很长的会话标题'.repeat(5);
+  const conv = await (await fetch(api+'conversations',json('POST',{title}))).json();
+  const page = await browser.newPage({viewport:{width:375,height:760},hasTouch:true,serviceWorkers:'block'});
+  page.setDefaultTimeout(4500);
+  const errors = [];
+  page.on('pageerror',e=>errors.push(e.message));
+  await page.goto(url);
+  await page.waitForFunction(()=>window.auraGetSessionContext()?.queueSynced);
+  const trigger = page.locator('#composeModelBtn');
+  const drawer = page.getByRole('dialog',{name:'切换模型',exact:true});
+  const prompt = page.locator('#promptInput');
+  await prompt.fill('保留输入');
+  await trigger.tap();
+  const search = drawer.getByRole('searchbox',{name:'搜索模型'});
+  await search.fill('不匹配');
+  await drawer.getByText('没有匹配的模型').waitFor();
+  await search.fill('MOON-model');
+  const option = drawer.getByRole('button',{name:/moon-model/});
+  const execution = '**/conversations/' + conv.id + '/execution';
+  await page.route(execution, route => route.fulfill({status:409, json:{error:'请等待本轮结束'}}), {times:1});
+  await option.tap();
+  await drawer.getByText('请等待本轮结束').waitFor();
+  assert.equal(await search.inputValue(), 'MOON-model');
+  assert.equal(await option.getAttribute('aria-pressed'),'false');
+  await option.tap();
+  await drawer.waitFor({state:'hidden'});
+  await page.waitForFunction(()=>document.querySelector('#composeModelBtn').textContent.includes('moon-model'));
+  assert.equal(await prompt.inputValue(),'保留输入');
+  const rows = (await (await fetch(api+'conversations')).json()).conversations;
+  assert.equal(rows.length,1);
+  assert.equal(rows[0].id,conv.id);
+  assert.deepEqual(rows[0].model_target,{provider_id:'mobile',model:'moon-model-very-long-name-2026'});
+  await page.setViewportSize({width:320,height:640});
+  const send = await page.locator('#sendBtn').boundingBox();
+  const modelButton = await trigger.boundingBox();
+  assert.ok(send.x > modelButton.x + modelButton.width && Math.abs(send.y - modelButton.y) < 5, '窄屏发送键应保持在模型右侧');
+  await trigger.tap();
+  assert.equal(await option.getAttribute('aria-pressed'),'true');
+  await drawer.getByRole('button',{name:'执行引擎',exact:true}).tap();
+  await page.locator('#hubPaneEngines').getByRole('button',{name:'应用到当前对话'}).waitFor();
+  await page.locator('#closeModelHub').tap();
+  await page.locator('#openSettings').tap();
+  await page.locator('#hubOrbitStrip .orbit-chip').first().waitFor();
+  assert.equal(await page.locator('#hubOrbitStrip .orbit-chip').count(),14);
+  await page.locator('#closeModelHub').tap();
+  await trigger.tap();
+  let release;
+  const wait = new Promise(resolve => { release = resolve; });
+  await page.route(execution, async route => { await wait; await route.continue(); }, {times:1});
+  await drawer.getByRole('button',{name:/跟随模型星系/}).tap();
+  await drawer.getByText('正在切换模型…').waitFor();
+  await drawer.getByRole('button',{name:'关闭模型选择'}).tap();
+  const locked = await trigger.isDisabled();
+  release();
+  assert.ok(locked, '关闭后仍需防止重复提交');
+  await page.waitForFunction(()=>!document.querySelector('#composeModelBtn').disabled);
+  await trigger.tap();
+  assert.equal(await drawer.getByRole('button',{name:/跟随模型星系/}).getAttribute('aria-pressed'),'true');
+  await page.setViewportSize({width:1280,height:850});
+  await drawer.waitFor({state:'hidden'});
+  await trigger.click();
+  await page.locator('#hubPaneEngines').getByRole('button',{name:'应用到当前对话'}).waitFor();
+  await page.locator('#closeModelHub').click();
+  await page.locator('#tabRuns').click();
+  assert.equal(await page.getByRole('dialog',{name:'对话详情'}).count(),0);
+  assert.ok(await page.locator('#inspectorResize').isVisible());
+  await page.setViewportSize({width:390,height:800});
+  const details = page.getByRole('dialog',{name:'对话详情'});
+  await details.getByRole('tab',{name:'运行记录'}).waitFor();
+  await page.setViewportSize({width:1280,height:850});
+  await details.waitFor({state:'hidden'});
+  await page.locator('#tabChat').click();
+  await prompt.focus();
+  await prompt.press('End');
+  await prompt.press('A');
+  assert.equal(await prompt.inputValue(),'保留输入A');
   assert.deepEqual(errors, []);
 });

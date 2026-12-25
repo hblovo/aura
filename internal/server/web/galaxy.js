@@ -60,7 +60,7 @@
       this.coreBtn.type = "button";
       this.coreBtn.className = "galaxy-core";
       this.coreBtn.title = "Aura 模型星系核心";
-      this.coreBtn.innerHTML = `<img src="/logo.svg" alt="Aura">`;
+      this.coreBtn.innerHTML = `<img src="logo.svg" alt="Aura">`;
       this.coreBtn.onclick = () => this.onCoreClick();
 
       this.stage.append(this.svg, this.planetsLayer, this.coreBtn);
@@ -815,6 +815,105 @@
 
   // ==================== Tab 2: 模型来源列表（快速上手 + 供应商池） ====================
   const engineLogo = { builtin: "aura", codex: "openai", "claude-code": "anthropic", antigravity: "google" };
+  function isCompatibleSource(engine, p) {
+    return p.enabled && (engine === "builtin" || (engine === "codex" && p.protocol === "openai") ||
+      (engine === "claude-code" && p.supports_claude));
+  }
+
+  function providerModels(provider) {
+    return new Set([provider.default_model, ...(provider.models || [])].filter(Boolean));
+  }
+
+  async function applyExecution(conversationID, engine, target, signal) {
+    if (!conversationID) return createConversation(engine, target);
+    await api("/api/v1/conversations/" + encodeURIComponent(conversationID) + "/execution", {
+      method: "PUT", signal, body: JSON.stringify({ harness_id: engine, model_target: target })
+    });
+    await loadConversations();
+  }
+
+  // 快速切换沿用本会话的引擎和完整配置页的来源规则，不改变全局模型。
+  const modelSheet = $("modelSheet");
+  // iOS 键盘会缩小可见区域，布局视口和 dvh 此时仍可能保持原高。
+  function fitModelSheet() {
+    const viewport = window.visualViewport;
+    if (!modelSheet.open || !viewport) return;
+    modelSheet.style.maxHeight = Math.max(0, viewport.height - 8) + "px";
+    modelSheet.style.bottom = Math.max(0, innerHeight - viewport.offsetTop - viewport.height) + "px";
+  }
+  window.visualViewport?.addEventListener("resize", fitModelSheet);
+  window.visualViewport?.addEventListener("scroll", fitModelSheet);
+
+  function openModelSheet() {
+    if (!bootReady) return showConnectionNotice("会话尚未加载，请稍后再切换模型。");
+    const id = activeConvId;
+    const engine = conversationHarnessID;
+    const target = conversationModelTarget;
+    const choices = $("modelChoices");
+    const search = $("modelSearch");
+    const status = $("modelChoiceStatus");
+    const trigger = $("composeModelBtn");
+    const footer = modelSheet.querySelector("footer");
+    search.value = "";
+    status.hidden = true;
+    choices.replaceChildren();
+    modelSheet.showModal();
+    fitModelSheet();
+    function renderChoices() {
+      const query = search.value.toLowerCase().trim();
+      const list = document.createDocumentFragment();
+      function add(logo, name, source, selection) {
+        if (!(name + " " + source).toLowerCase().includes(query)) return;
+        const row = document.createElement("button");
+        const selected = selection ? target?.provider_id === selection.provider_id && target.model === selection.model : !target;
+        row.type = "button";
+        row.setAttribute("aria-pressed", String(selected));
+        row.innerHTML = window.renderCompanyLogo(logo, 22) + "<span><strong></strong><small></small></span>";
+        row.querySelector("strong").textContent = name;
+        row.querySelector("small").textContent = source;
+        row.onclick = async () => {
+          if (selected) return modelSheet.close();
+          if (id !== activeConvId || engine !== conversationHarnessID) return modelSheet.close();
+          modelSheet.setAttribute("aria-busy", "true");
+          trigger.disabled = footer.inert = choices.inert = search.disabled = true;
+          status.hidden = false;
+          status.textContent = "正在切换模型…";
+          try {
+            await applyExecution(id, engine, selection, AbortSignal.timeout(15000));
+          } catch (err) {
+            const message = extractErr(err);
+            if (modelSheet.open) status.textContent = message;
+            else if (activeConvId === id) showConnectionNotice("模型切换未确认：" + message);
+            return;
+          } finally {
+            modelSheet.removeAttribute("aria-busy");
+            trigger.disabled = footer.inert = choices.inert = search.disabled = false;
+          }
+          modelSheet.close();
+        };
+        list.append(row);
+      }
+      if (hubState) {
+        const native = engine === "builtin";
+        add(native ? getActiveLogoId() : engineLogo[engine], native ? "跟随模型星系" : "引擎默认",
+          native ? hubState.active_label : engine, null);
+        for (const p of hubState.providers || []) {
+          if (!isCompatibleSource(engine, p)) continue;
+          for (const model of providerModels(p)) add(p.preset_id, model, p.name, {provider_id:p.id, model});
+        }
+      }
+      choices.replaceChildren(list);
+      choices.scrollTop = 0;
+      status.hidden = !!choices.childElementCount;
+      status.textContent = hubState ? "没有匹配的模型" : "暂时无法加载模型，请重新连接后再试。";
+    }
+    search.oninput = renderChoices;
+    if (hubState) renderChoices();
+    else refreshHub().then(() => {
+      if (modelSheet.open && search.oninput === renderChoices) renderChoices();
+    });
+  }
+
   let pairObserver;
   async function renderEnginesPane() {
     pairObserver?.disconnect();
@@ -883,7 +982,7 @@
         mark(sources, btn);
         select.replaceChildren();
         if (p) {
-          for (const id of new Set([p.default_model, ...(p.models || [])].filter(Boolean))) select.add(new Option(id, id));
+          for (const id of providerModels(p)) select.add(new Option(id, id));
         }
         select.parentElement.hidden = !p;
         submit.disabled = !engine.available || (!!p && !select.value);
@@ -900,7 +999,7 @@
           native ? "跟随模型星系" : "引擎默认", native ? hubState.active_label : e.name + " 配置", b => selectSource(null, b));
         let keep = null;
         for (const p of hubState.providers || []) {
-          if (!p.enabled || !(native || (e.id === "codex" && p.protocol === "openai") || (e.id === "claude-code" && p.supports_claude))) continue;
+          if (!isCompatibleSource(e.id, p)) continue;
           const b = choice(sources, p.preset_id, p.name, e.id === "codex" ? "需要 Responses 接口" : p.default_model, b => selectSource(p,b));
           if (p.id === previous) keep = { p, b };
         }
@@ -925,14 +1024,7 @@
         board.inert = select.disabled = true;
         try {
           const target = provider ? { provider_id: provider.id, model: select.value } : null;
-          if (conversationID) {
-            await api("/api/v1/conversations/" + encodeURIComponent(conversationID) + "/execution", {
-              method: "PUT", body: JSON.stringify({ harness_id: engine.id, model_target: target })
-            });
-            await loadConversations();
-          } else {
-            await createConversation(engine.id, target);
-          }
+          await applyExecution(conversationID, engine.id, target);
           $("modelHubDialog").close();
         } catch (err) {
           status.textContent = extractErr(err);
@@ -1312,7 +1404,14 @@
     const openBtn = $("openSettings");
     if (openBtn) openBtn.onclick = () => openModelHub("", "galaxy");
     const composeBtn = $("composeModelBtn");
-    if (composeBtn) composeBtn.onclick = () => openModelHub("", "engines");
+    if (composeBtn) composeBtn.onclick = () => narrow.matches ? openModelSheet() : openModelHub("", "engines");
+    $("closeModelSheet").onclick = () => modelSheet.close();
+    for (const button of modelSheet.querySelectorAll("[data-view]")) {
+      button.onclick = () => {
+        modelSheet.close();
+        openModelHub("", button.dataset.view);
+      };
+    }
     const homeCta = $("homeGalaxyCta");
     if (homeCta) homeCta.onclick = () => openModelHub("", "galaxy");
     const closeBtn = $("closeModelHub");

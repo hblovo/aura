@@ -83,18 +83,12 @@
 #skillOptions strong { color: var(--accent); font-size: 13px; font-weight: 550; overflow-wrap: anywhere; }
 #skillOptions span { flex: 1; min-width: 0; font-size: 13px; color: var(--secondary); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 @media (max-width: 600px) {
-  .toolbar .project-path, .toolbar-rule, .toolbar .path-break { display: none; }
-  .toolbar { gap: 5px; }
-  .toolbar-end { gap: 3px; }
-  .toolbar .model-pill { max-width: min(35vw, 150px); }
-  .composebar { flex-wrap: wrap; }
-  .compose-model-btn { min-width: 0; max-width: 44vw; }
   #extensionDialog { width: 100vw; max-width: 100vw; max-height: 96dvh; height: 88dvh; margin: auto 0 0; border: 0; border-radius: 22px 22px 0 0; padding-bottom: env(safe-area-inset-bottom); }
   .ext-header { padding: 12px 12px 12px 18px; }
   .ext-header .icon-button { width: 40px; height: 40px; }
   #extensionTabs, #extensionFilter { margin-inline: 16px; }
   #extensionTabs button { padding: 10px 0; }
-  #extensionFilter input, #promptInput, .ext-mcp-search { font-size: 16px; }
+  #extensionFilter input, .ext-mcp-search { font-size: 16px; }
   #extensionList, #extensionNotice { padding-inline: 16px; }
   .ext-action { min-height: 42px; }
   .ext-preview summary { padding-block: 9px; }

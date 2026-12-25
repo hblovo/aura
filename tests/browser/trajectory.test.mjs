@@ -259,6 +259,17 @@ test('在真实 Runtime 中按轮回看、重连并恢复阅读位置', async (t
       await pane.hover();
       await page.mouse.wheel(0, 540);
       await page.waitForFunction(() => document.querySelector('#runsPane').scrollTop > 100);
+      // WebKit 在滚轮事件后可能继续惯性滚动，停稳再记录重连前的位置。
+      await pane.evaluate(el => new Promise(resolve => {
+        let last = el.scrollTop, stable = 0;
+        function measure() {
+          stable = last === el.scrollTop ? stable + 1 : 0;
+          last = el.scrollTop;
+          if (stable >= 5) resolve();
+          else requestAnimationFrame(measure);
+        }
+        requestAnimationFrame(measure);
+      }));
       await output.evaluate(el => {
         const range = document.createRange();
         range.setStart(el.firstChild, 0);
@@ -368,6 +379,7 @@ test('在真实 Runtime 中按轮回看、重连并恢复阅读位置', async (t
     assert.equal(hub.active.mode, 'startup');
     await page.reload();
     await page.locator('#composeModelBtn').click();
+    await page.getByRole('dialog',{name:'切换模型'}).getByRole('button',{name:'执行引擎'}).click();
     const apply = pane.getByRole('button', {name:'应用到当前对话',exact:true});
     await apply.waitFor({timeout:3000});
     assert.equal(await pane.getByRole('combobox',{name:'会话模型'}).inputValue(),'kimi-k3.1-pro');
