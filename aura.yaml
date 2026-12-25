@@ -1,0 +1,92 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: aura
+  namespace: aura-staging
+spec:
+  ports:
+  - name: http
+    port: 8790
+    targetPort: http
+  selector:
+    app: aura
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+  name: aura-workspace
+  namespace: aura-staging
+spec:
+  accessModes:
+  - ReadWriteOnce
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aura
+  namespace: aura-staging
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: aura
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: aura
+    spec:
+      automountServiceAccountToken: false
+      containers:
+      - envFrom:
+        - secretRef:
+            name: aura-model
+            optional: true
+        image: ghcr.io/hblovo/aura@sha256:41a74c3719fd9f5621f13f52e1fd71fd4737db6d63d3b6676abab9ad09d3650b
+        livenessProbe:
+          httpGet:
+            path: /api/v1/health
+            port: http
+          initialDelaySeconds: 20
+          periodSeconds: 15
+        name: aura
+        ports:
+        - containerPort: 8790
+          name: http
+        readinessProbe:
+          httpGet:
+            path: /api/v1/health
+            port: http
+          periodSeconds: 5
+        resources:
+          limits:
+            cpu: "1"
+            memory: 1Gi
+          requests:
+            cpu: 100m
+            memory: 128Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+        volumeMounts:
+        - mountPath: /workspace
+          name: workspace
+      securityContext:
+        fsGroup: 10001
+        runAsGroup: 10001
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      volumes:
+      - name: workspace
+        persistentVolumeClaim:
+          claimName: aura-workspace
