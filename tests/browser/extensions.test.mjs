@@ -12,16 +12,16 @@ import { fileURLToPath } from 'node:url';
 import { chromium, webkit } from 'playwright';
 
 test('扩展中心和对话技能引用', async t => {
-  const { url, browser } = await launchTestHost(t, async put => {
-    await put('AGENTS.md', '请先读取项目说明。');
-    await put('.agents/skills/review/SKILL.md', '---\nname: review\ndescription: 审查工作区变更\n---\nREVIEW_BODY');
-    await put('config/memory/user/MEMORY.md', '偏好简短回复');
-    await put('config/plugins/docs/.aura-plugin/plugin.yaml', 'name: docs\nversion: "2.1"\ndescription: 项目文档工具\n');
-    await put('config/plugins/docs/skills/check/SKILL.md', '---\nname: check\ndescription: 检查项目文档\n---\nCHECK_BODY');
-    await put('config/hooks/read.yaml','hooks:\n  PreToolUse:\n    - matcher: read_file\n      hooks: [{type: command, command: "echo PRIVATE_GUARD"}]\n');
-    await put('config/mcp_servers/notes.yaml','id: notes\ntype: stdio\ncommand: missing-test-executable\nenv: {TOKEN: PRIVATE_ENV}\n');
-  });
   for (const mobile of [false,true]) await t.test(mobile?'手机触控':'桌面键盘',async t=>{
+    const { url, browser } = await launchTestHost(t, async put => {
+      await put('AGENTS.md', '请先读取项目说明。');
+      await put('.agents/skills/review/SKILL.md', '---\nname: review\ndescription: 审查工作区变更\n---\nREVIEW_BODY');
+      await put('config/memory/user/MEMORY.md', '偏好简短回复');
+      await put('config/plugins/docs/.aura-plugin/plugin.yaml', 'name: docs\nversion: "2.1"\ndescription: 项目文档工具\n');
+      await put('config/plugins/docs/skills/check/SKILL.md', '---\nname: check\ndescription: 检查项目文档\n---\nCHECK_BODY');
+      await put('config/hooks/read.yaml','hooks:\n  PreToolUse:\n    - matcher: read_file\n      hooks: [{type: command, command: "echo PRIVATE_GUARD"}]\n');
+      await put('config/mcp_servers/notes.yaml','id: notes\ntype: stdio\ncommand: missing-test-executable\nenv: {TOKEN: PRIVATE_ENV}\n');
+    });
     const page = await browser.newPage({viewport:{width:mobile?390:1280,height:830},isMobile:mobile,hasTouch:mobile,colorScheme:mobile?'dark':'light'});
     t.after(()=>page.close());
     page.setDefaultTimeout(4000);
@@ -30,11 +30,10 @@ test('扩展中心和对话技能引用', async t => {
     await page.goto(url);
     const button = name=>page.getByRole('button',{name,exact:true});
     const input=page.getByRole('textbox',{name:'消息',exact:true});
-    if (mobile) {
-      await page.locator('#history [aria-current="page"]').waitFor({state:'attached'});
-      await button('会话侧栏').tap();
-    }
-    await button('扩展中心').click();
+    // 两种布局都从空工作区启动，等待会话初始化完成后再操作侧栏。
+    await page.locator('#promptInput:not([readonly])').waitFor({state:'visible', timeout:10000});
+    if (mobile) await button('会话侧栏').tap();
+    await button('扩展中心').click({timeout:10000});
     const dialog=page.getByRole('dialog',{name:'扩展中心'});
     await dialog.getByText('审查工作区变更').waitFor();
     const data=await (await fetch(url+'/api/v1/extensions')).text();
