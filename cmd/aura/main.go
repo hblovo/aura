@@ -31,6 +31,19 @@ func main() {
 	}
 
 	switch os.Args[1] {
+	case "subscription":
+		if len(os.Args) != 4 || os.Args[2] != "login" || (os.Args[3] != "codex" && os.Args[3] != "claude") {
+			fmt.Fprintln(os.Stderr, "usage: aura subscription login codex|claude")
+			os.Exit(1)
+		}
+		exe, err := os.Executable()
+		if err == nil {
+			binary := filepath.Join(filepath.Dir(exe), "libexec", "magpie")
+			// 将终端直接交给 Magpie 处理风险提示、回调和授权码。
+			err = syscall.Exec(binary, []string{binary, "accounts", "add", os.Args[3]}, os.Environ())
+		}
+		fmt.Fprintln(os.Stderr, "请使用包含 Magpie 的 Aura 发行包", err)
+		os.Exit(1)
 	case "develop":
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		err := runDevelop(ctx, os.Args[2:], os.Stderr)
@@ -72,6 +85,7 @@ func main() {
 
 func printUsage() {
 	fmt.Println("Aura — One Agent. Any Device. Anywhere.")
+	fmt.Println("  aura subscription login codex|claude   Authorize a local Magpie subscription")
 	fmt.Println(`  aura develop [--test "go test -count=1 ./..."] "<task>"   Codex edits, Aura tests, Claude Code reviews`)
 	fmt.Println("  aura serve [--addr 127.0.0.1:8790] [--token <secret> | --no-local-auth]   Start runtime server with embedded mobile PWA")
 	fmt.Println("  aura plugin install [--ref <ref>] [--path <subdir>] <dir|git-url>  Install a native agent plugin")

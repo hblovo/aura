@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -51,6 +52,53 @@ func runTestMagpie(t *testing.T, opt LocalMagpieOpt) (*LocalMagpie, func()) {
 	}
 	t.Cleanup(stop)
 	return g, stop
+}
+
+func TestMagpieSubscription(t *testing.T) {
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "magpie")
+	t.Setenv("AURA_PRIVATE", "secret")
+	script := `#!/bin/sh
+test -z "$AURA_PRIVATE" || exit 1
+case "$*" in
+  "accounts add codex") touch started; exec sleep 30 ;;
+  "accounts add claude") read consent && test "$consent" = "yes" ;;
+  *) exit 2 ;;
+esac
+`
+	if err := os.WriteFile(binary, []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	g := NewLocalMagpie(LocalMagpieOpt{Binary: binary})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- g.AuthorizeSubscription(ctx, "codex", false) }()
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "started")); err == nil {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("login exited before cancellation: %v", err)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	busy := g.AuthorizeSubscription(ctx, "claude", true)
+	cancel()
+	if err := <-done; err == nil || busy == nil || !strings.Contains(busy.Error(), "正在授权") {
+		t.Fatalf("concurrent=%v cancel=%v", busy, err)
+	}
+	for _, tc := range []struct {
+		provider    string
+		consent, ok bool
+	}{
+		{"unrecognized", true, false}, {"claude", false, false}, {"claude", true, true},
+	} {
+		if err := g.AuthorizeSubscription(t.Context(), tc.provider, tc.consent); (err == nil) != tc.ok {
+			t.Fatalf("retry %s consent=%v: %v", tc.provider, tc.consent, err)
+		}
+	}
 }
 
 func TestMagpieSync(t *testing.T) {

@@ -15,6 +15,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -23,6 +24,7 @@ const localMagpieID = "magpie-local"
 
 // LocalMagpie 只管理本次 Aura 启动的进程，外部实例仅通过 HTTP 访问。
 type LocalMagpie struct {
+	authorizing     atomic.Bool
 	hub             ModelHub
 	binary          string
 	requests        chan magpieRequest
@@ -187,16 +189,59 @@ func (g *LocalMagpie) handle(ctx context.Context, action MagpieAction) (MagpieSt
 	return s, nil
 }
 
+func magpieEnvironment() []string {
+	env := []string{"MAGPIE_NO_STATS=1", "MAGPIE_NO_INSTALL=1"}
+	for _, v := range os.Environ() {
+		if !strings.HasPrefix(v, "AURA_") && !strings.HasPrefix(v, "MAGPIE_") {
+			env = append(env, v)
+		}
+	}
+	return env
+}
+
+// AuthorizeSubscription 等待本机浏览器回调，授权链接、账户和凭据均不进入 Aura 的响应或日志。
+func (g *LocalMagpie) AuthorizeSubscription(ctx context.Context, provider string, acceptRisk bool) error {
+	switch provider {
+	case "codex":
+	case "claude":
+		if !acceptRisk {
+			return errors.New("请先确认 Claude 订阅使用风险")
+		}
+	default:
+		return errors.New("不支持此订阅来源")
+	}
+	if !g.authorizing.CompareAndSwap(false, true) {
+		return errors.New("已有订阅正在授权，请完成或取消后再试")
+	}
+	defer g.authorizing.Store(false)
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, g.binary, "accounts", "add", provider)
+	cmd.Dir = filepath.Dir(g.binary)
+	cmd.Env = magpieEnvironment()
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	if provider == "claude" {
+		// 只转交用户已明确确认的风险提示，安装或其他交互需在本机终端进行。
+		cmd.Stdin = strings.NewReader("yes\n")
+	}
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return errors.New("授权超时或已取消，请重试")
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			return errors.New("请使用包含 Magpie 的 Aura 发行包")
+		}
+		return errors.New("授权未完成，请在本机终端运行 aura subscription login " + provider + " 查看提示")
+	}
+	return nil
+}
+
 func (g *LocalMagpie) start(ctx context.Context, origin string) (string, error) {
 	cmd := exec.Command(g.binary, "serve")
 	cmd.Dir = filepath.Dir(g.binary)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	for _, v := range os.Environ() {
-		if !strings.HasPrefix(v, "AURA_") && !strings.HasPrefix(v, "MAGPIE_") {
-			cmd.Env = append(cmd.Env, v)
-		}
-	}
-	cmd.Env = append(cmd.Env, "MAGPIE_ADDR="+strings.TrimPrefix(origin, "http://"), "MAGPIE_NO_STATS=1", "MAGPIE_NO_INSTALL=1")
+	cmd.Env = append(magpieEnvironment(), "MAGPIE_ADDR="+strings.TrimPrefix(origin, "http://"))
 	if err := cmd.Start(); err != nil {
 		return "", fmt.Errorf("启动内置 Magpie 失败: %w", err)
 	}

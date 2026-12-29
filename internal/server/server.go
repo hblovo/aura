@@ -136,6 +136,7 @@ func (s *serverImpl) buildRouter() http.Handler {
 	if s.opt.ModelHub != nil {
 		mux.HandleFunc("GET /api/v1/models/hub", s.withAuth(s.handleGetModelHub))
 		if s.opt.Magpie != nil {
+			mux.HandleFunc("POST /api/v1/models/magpie/login/{provider}", s.withAuth(s.handleSubscriptionLogin))
 			for _, method := range []string{"GET", "POST", "DELETE"} {
 				mux.HandleFunc(method+" /api/v1/models/magpie", s.withAuth(s.handleMagpie))
 			}
@@ -203,19 +204,23 @@ func (s *serverImpl) withAuth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+func isDirectLocalRequest(r *http.Request) bool {
+	host := (&url.URL{Host: r.Host}).Hostname()
+	ip, _ := netip.ParseAddr(host)
+	if !isLoopbackRequest(r) || !(host == "localhost" || ip.Unmap().IsLoopback()) ||
+		r.Header.Get("Sec-Fetch-Site") == "cross-site" || r.Header.Get("Forwarded") != "" ||
+		r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("X-Forwarded-Host") != "" {
+		return false
+	}
+	if origin := r.Header.Get("Origin"); origin != "" {
+		return origin == "http://"+r.Host
+	}
+	return true
+}
+
 func (s *serverImpl) isAuthorized(r *http.Request) bool {
 	if s.opt.LocalNoAuth {
-		host := (&url.URL{Host: r.Host}).Hostname()
-		ip, _ := netip.ParseAddr(host)
-		if !isLoopbackRequest(r) || !(host == "localhost" || ip.Unmap().IsLoopback()) ||
-			r.Header.Get("Sec-Fetch-Site") == "cross-site" || r.Header.Get("Forwarded") != "" ||
-			r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("X-Forwarded-Host") != "" {
-			return false
-		}
-		if origin := r.Header.Get("Origin"); origin != "" {
-			return origin == "http://"+r.Host
-		}
-		return true
+		return isDirectLocalRequest(r)
 	}
 	auth := r.Header.Get("Authorization")
 	candidate := ""

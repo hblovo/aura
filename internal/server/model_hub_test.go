@@ -107,6 +107,27 @@ func TestServerModelHubLifecycle(t *testing.T) {
 		return resp
 	}
 
+	for _, tc := range []struct {
+		name, method, path, body, forwarded string
+		status                              int
+	}{
+		{"login proxy", "POST", "magpie/login/codex", "{}", "192.0.2.1", 403},
+		{"reject arbitrary subscription", "POST", "magpie/login/other", "{}", "", 409},
+		{"reject missing consent", "POST", "magpie/login/claude", "{}", "", 409},
+		{"reject secrets", "POST", "magpie/login/codex", `{"token":"example"}`, "", 400},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, "http://127.0.0.1/api/v1/models/"+tc.path, bytes.NewBufferString(tc.body))
+			req.RemoteAddr = "127.0.0.1:1234"
+			req.Header.Set("Authorization", "Bearer tok")
+			req.Header.Set("X-Forwarded-For", tc.forwarded)
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, req)
+			if rec.Code != tc.status {
+				t.Fatalf("got %d, want %d", rec.Code, tc.status)
+			}
+		})
+	}
 	// 1. 获取初始星系快照。
 	resp := doReq(http.MethodGet, "/api/v1/models/hub", nil)
 	if resp.StatusCode != http.StatusOK {

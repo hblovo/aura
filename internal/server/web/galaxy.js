@@ -435,6 +435,7 @@
     } else if (!editingProviderID) {
       editingProviderID = selectedPresetID;
     }
+    if (tab !== "providers") subscriptionLogin?.abort();
     activeTab = tab;
     $("modelHubDialog").showModal();
     if (!modalGalaxy) {
@@ -1035,6 +1036,51 @@
     } catch (err) { status.textContent = extractErr(err); }
   }
 
+  let subscriptionLogin;
+  let subscriptionMessage = "";
+
+  function paintSubscription() {
+    if (!$("subscriptionInfo")) return;
+    const pending = !!subscriptionLogin;
+    const available = !!magpieStatus?.bundled;
+    $("subscriptionInfo").textContent = pending
+      ? "请在本机浏览器完成授权。关闭面板或切换标签会取消等待。"
+      : subscriptionMessage || (available ? "授权由本机 Magpie 处理，完成后自动同步模型。" :
+        "授权由本机 Magpie 处理。请使用完整发行包，或在 Magpie 中登录后同步模型。");
+    $("loginCodex").disabled = pending || !available || magpieBusy;
+    $("loginClaude").disabled = $("loginCodex").disabled || !$("claudeRisk").checked;
+    $("claudeRisk").disabled = pending;
+    $("cancelLogin").hidden = !pending;
+  }
+
+  async function loginSubscription(provider) {
+    if (subscriptionLogin || magpieBusy) return;
+    const controller = new AbortController();
+    subscriptionLogin = controller;
+    clearTimeout(magpieTimer);
+    paintMagpie();
+    $("cancelLogin").focus({preventScroll:true});
+    let authorized = false;
+    try {
+      await api("/api/v1/models/magpie/login/" + provider, {
+        method:"POST", signal:controller.signal,
+        body:JSON.stringify({accept_risk:provider === "claude" && $("claudeRisk").checked})
+      });
+      authorized = true;
+      subscriptionMessage = "授权完成。若未看到模型，请在 Magpie 中启用相应来源后同步。";
+    } catch (err) {
+      subscriptionMessage = controller.signal.aborted ? "已停止等待。若已完成登录，可手动同步模型。" : extractErr(err);
+    } finally {
+      subscriptionLogin = null;
+      if ($("claudeRisk")) $("claudeRisk").checked = false;
+      paintMagpie();
+      await updateMagpie(authorized ? "POST" : "GET");
+      if (activeTab === "providers" && $("modelHubDialog").open && $("subscriptionPanel")?.open) {
+        $("subscriptionInfo").focus({preventScroll:true});
+      }
+    }
+  }
+
   let magpieBusy = false;
   let magpieStatus;
   let magpieMessage = "";
@@ -1056,12 +1102,13 @@
       : "优先复用本机网关，连接后保留当前模型");
     $("magpieVersion").textContent = state?.version ? "v" + state.version : "";
     stop.hidden = !state?.managed;
-    connect.disabled = stop.disabled = magpieBusy;
+    paintSubscription();
+    connect.disabled = stop.disabled = magpieBusy || !!subscriptionLogin;
     connect.textContent = state?.online && (state.provider_id || state.empty) ? "同步模型" : "连接 Magpie";
   }
 
   async function updateMagpie(method = "GET") {
-    if (magpieBusy || !$("magpieGateway") || activeTab !== "providers" || !$("modelHubDialog").open) return;
+    if (subscriptionLogin || magpieBusy || !$("magpieGateway") || activeTab !== "providers" || !$("modelHubDialog").open) return;
     clearTimeout(magpieTimer);
     magpieBusy = true;
     const focus = method !== "GET" && $("magpieGateway").contains(document.activeElement);
@@ -1100,13 +1147,14 @@
     if (!pane || !hubState) return;
     const providers = hubState.providers || [];
     const routes = hubState.routes || [];
+    const keepLogin = activeTab === "providers" && $("subscriptionPanel")?.open;
     const step1Done = providers.length > 0;
     const step2Done = routes.length > 0;
     const isStartupActive = hubState.active?.mode === "startup";
 
     pane.innerHTML = `
       <div class="hub-scroll-pane">
-        ${hubState.can_manage_secrets ? `<section class="magpie-gateway" id="magpieGateway" aria-label="Magpie 网关">
+        ${hubState.can_manage_local ? `<section class="magpie-gateway" id="magpieGateway" aria-label="Magpie 网关">
           ${window.renderCompanyLogo("magpie", 28)}
           <div class="qs-body">
             <div class="magpie-heading"><strong>Magpie</strong><small id="magpieVersion"></small><span class="status-chip" id="magpieState"></span></div>
@@ -1116,6 +1164,17 @@
             <button type="button" class="hub-btn" id="stopMagpie" hidden>停止内置网关</button>
             <button type="button" class="hub-btn primary" id="connectMagpie">连接 Magpie</button>
           </div>
+          <details class="local-model-settings" id="subscriptionPanel">
+            <summary>订阅授权</summary>
+            <p id="subscriptionInfo" role="status" tabindex="-1"></p>
+            <div class="magpie-actions">
+              <button type="button" class="hub-btn" id="loginCodex">授权 ChatGPT</button>
+              <button type="button" class="hub-btn" id="loginClaude">授权 Claude</button>
+              <button type="button" class="hub-btn" id="cancelLogin" hidden>取消授权</button>
+            </div>
+            <label><input type="checkbox" id="claudeRisk"> 我已了解通过第三方使用 Claude 订阅可能导致账号被限制或停用。</label>
+            <p>浏览器未打开或需要粘贴回调时，请先取消，再在本机终端运行 <code>aura subscription login codex</code> 或 <code>aura subscription login claude</code>。</p>
+          </details>
         </section>` : ""}
         <div class="quickstart-card">
           <div class="quickstart-head">
@@ -1195,6 +1254,14 @@
     `;
 
     if ($("magpieGateway")) {
+      $("subscriptionPanel").open = !!keepLogin;
+      $("loginCodex").onclick = () => loginSubscription("codex");
+      $("loginClaude").onclick = () => loginSubscription("claude");
+      $("claudeRisk").onchange = paintSubscription;
+      $("cancelLogin").onclick = () => subscriptionLogin?.abort();
+      $("subscriptionPanel").ontoggle = event => {
+        if (!event.target.open && event.target.isConnected) subscriptionLogin?.abort();
+      };
       $("connectMagpie").onclick = () => updateMagpie("POST");
       $("stopMagpie").onclick = () => updateMagpie("DELETE");
       paintMagpie();
@@ -1501,6 +1568,9 @@
     const dlg = $("modelHubDialog");
     if (dlg) {
       dlg.addEventListener("close", () => {
+        subscriptionLogin?.abort();
+        subscriptionMessage = "";
+        if ($("subscriptionPanel")) $("subscriptionPanel").open = false;
         const keyInput = $("inspAPIKey");
         if (keyInput) keyInput.value = "";
       });

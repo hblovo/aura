@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -12,6 +13,7 @@ import (
 type modelHubResponse struct {
 	modelhub.HubSnapshot
 	CanManageSecrets bool `json:"can_manage_secrets"`
+	CanManageLocal   bool `json:"can_manage_local"`
 }
 
 func isLoopbackRequest(r *http.Request) bool {
@@ -28,7 +30,7 @@ func (s *serverImpl) requireLoopback(w http.ResponseWriter, r *http.Request) boo
 		return true
 	}
 	writeJSON(w, http.StatusForbidden, map[string]string{
-		"error": "请在运行 Aura 的本机 Mac 上管理 API 密钥与供应商地址",
+		"error": "请在运行 Aura 的本机上管理 API 密钥与供应商地址",
 	})
 	return false
 }
@@ -38,6 +40,7 @@ func (s *serverImpl) handleGetModelHub(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, modelHubResponse{
 		HubSnapshot:      s.opt.ModelHub.GetSnapshot(),
 		CanManageSecrets: isLoopbackRequest(r),
+		CanManageLocal:   isDirectLocalRequest(r),
 	})
 }
 
@@ -64,6 +67,7 @@ func (s *serverImpl) handleUpsertProvider(w http.ResponseWriter, r *http.Request
 		"hub": modelHubResponse{
 			HubSnapshot:      s.opt.ModelHub.GetSnapshot(),
 			CanManageSecrets: true,
+			CanManageLocal:   isDirectLocalRequest(r),
 		},
 	})
 }
@@ -81,6 +85,7 @@ func (s *serverImpl) handleDeleteProvider(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, modelHubResponse{
 		HubSnapshot:      s.opt.ModelHub.GetSnapshot(),
 		CanManageSecrets: true,
+		CanManageLocal:   isDirectLocalRequest(r),
 	})
 }
 
@@ -107,6 +112,7 @@ func (s *serverImpl) handleUpsertRoute(w http.ResponseWriter, r *http.Request) {
 		"hub": modelHubResponse{
 			HubSnapshot:      s.opt.ModelHub.GetSnapshot(),
 			CanManageSecrets: true,
+			CanManageLocal:   isDirectLocalRequest(r),
 		},
 	})
 }
@@ -124,6 +130,7 @@ func (s *serverImpl) handleDeleteRoute(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, modelHubResponse{
 		HubSnapshot:      s.opt.ModelHub.GetSnapshot(),
 		CanManageSecrets: true,
+		CanManageLocal:   isDirectLocalRequest(r),
 	})
 }
 
@@ -142,6 +149,7 @@ func (s *serverImpl) handleSetActiveModel(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, modelHubResponse{
 		HubSnapshot:      snap,
 		CanManageSecrets: isLoopbackRequest(r),
+		CanManageLocal:   isDirectLocalRequest(r),
 	})
 }
 
@@ -183,10 +191,7 @@ func (s *serverImpl) handleTestProvider(w http.ResponseWriter, r *http.Request) 
 
 func (s *serverImpl) handleMagpie(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if !s.requireLoopback(w, r) {
-		return
-	}
-	if r.Header.Get("Forwarded") != "" || r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("X-Forwarded-Host") != "" || r.Header.Get("Sec-Fetch-Site") == "cross-site" {
+	if !isDirectLocalRequest(r) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "请从本机直接管理 Magpie"})
 		return
 	}
@@ -203,4 +208,26 @@ func (s *serverImpl) handleMagpie(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, status)
+}
+
+func (s *serverImpl) handleSubscriptionLogin(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !isDirectLocalRequest(r) {
+		writeJSON(w, 403, map[string]string{"error": "请从本机直接授权订阅"})
+		return
+	}
+	var input struct {
+		AcceptRisk bool `json:"accept_risk"`
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&input) != nil || dec.Decode(new(struct{})) != io.EOF {
+		writeJSON(w, 400, map[string]string{"error": "无效的订阅授权请求"})
+		return
+	}
+	if err := s.opt.Magpie.AuthorizeSubscription(r.Context(), r.PathValue("provider"), input.AcceptRisk); err != nil {
+		writeJSON(w, 409, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, map[string]bool{"authorized": true})
 }

@@ -927,3 +927,22 @@
 .magpie-actions { margin-left: auto; }
 .magpie-actions [hidden] { display: none; }
 .provider-model-sel { min-width: 0; }
+
+.local-model-settings {
+  flex: 1 0 100%;
+  min-width: 0;
+  border-top: 1px solid var(--border);
+  color: var(--secondary);
+  font-size: 13px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.local-model-settings summary {
+  padding-top: 10px;
+  cursor: pointer;
+  font-weight: 550;
+  color: var(--text);
+}
+.local-model-settings p { margin: 8px 0; }
+.local-model-settings label { display: block; margin-top: 8px; }
+.local-model-settings input { vertical-align: middle; }

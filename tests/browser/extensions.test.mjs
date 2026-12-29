@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -233,7 +233,7 @@ async function startMockOpenAIServer() {
   };
 }
 
-async function launchTestHost(t, setupFiles, { mcp = false, model = false } = {}) {
+async function launchTestHost(t, setupFiles, { mcp = false, model = false, loginFixture = false } = {}) {
   const root = fileURLToPath(new URL('../../', import.meta.url));
   const dir = await mkdtemp(path.join(tmpdir(), 'aura-web-ext-'));
   let host, browser, mockMCP, mockOpenAI;
@@ -257,8 +257,9 @@ async function launchTestHost(t, setupFiles, { mcp = false, model = false } = {}
       }
     }
   });
-  const bin = process.env.AURA_TEST_BINARY || path.join(dir, 'aura');
+  const bin = loginFixture ? path.join(dir,'aura') : process.env.AURA_TEST_BINARY || path.join(dir, 'aura');
   if (!process.env.AURA_TEST_BINARY) execFileSync('go', ['build', '-o', bin, './cmd/aura'], { cwd: root });
+  else if (loginFixture) await copyFile(process.env.AURA_TEST_BINARY,bin);
   async function put(file, text) {
     await mkdir(path.dirname(path.join(dir, file)), { recursive: true });
     await writeFile(path.join(dir, file), text);
@@ -925,4 +926,50 @@ test('发行包从 Aura 发送消息，经真实 Magpie 转发到本地模拟模
   await page.locator('#timeline').getByText(/mock reply #/).last().waitFor();
   const chats=mock.getRequests().filter(r=>r.messages?.some(m=>m.content==='verify magpie routing'));
   assert.ok(chats.some(r=>r.model==='aura-example' && r.stream===true));
+});
+
+test('Magpie 订阅授权取消、重试与同步', async t => {
+  const gateway = http.createServer((req,res)=>{
+    res.setHeader('content-type','application/json');
+    if (req.url === '/api/hello') return res.end('{"name":"magpie","version":"fixture"}');
+    if (req.url === '/v1/models') return res.end('{"data":[{"id":"subscription/reviewer"}]}');
+    res.writeHead(404).end();
+  }).listen(0,'127.0.0.1');
+  await once(gateway,'listening');
+  t.after(()=>gateway.close());
+  const {url,browser} = await launchTestHost(t, async (put,dir) => {
+    await put('magpie/settings.json', JSON.stringify({port:gateway.address().port}));
+    await put('libexec/magpie',`#!/bin/sh
+echo example-private-callback
+case "$*" in
+  "accounts add claude") read consent && test "$consent" = "yes" ;;
+  "accounts add codex") exec sleep 60 ;;
+  *) exit 1 ;;
+esac
+`);
+    await chmod(path.join(dir,'libexec/magpie'),0o700);
+  },{loginFixture:true});
+  const getHub = async () => (await fetch(url+'/api/v1/models/hub')).json();
+  const page = await browser.newPage({viewport:{width:390,height:844},hasTouch:true});
+  page.setDefaultTimeout(8000);
+  await page.goto(url);
+  await page.locator('#openSettings').tap();
+  await page.locator('#modelHubDialog [data-tab="providers"]').tap();
+  await page.getByText('订阅授权',{exact:true}).tap();
+  await page.getByText(/授权由本机 Magpie/).waitFor();
+  const login = page.getByRole('button',{name:'授权 Claude'});
+  assert.ok(await login.isDisabled());
+  const codexRequest = page.waitForRequest('**/api/v1/models/magpie/login/codex');
+  await page.getByRole('button',{name:'授权 ChatGPT'}).tap();
+  await codexRequest;
+  await page.getByRole('button',{name:'取消授权'}).tap();
+  await page.getByText(/已停止等待/).waitFor();
+  const response = page.waitForResponse('**/api/v1/models/magpie/login/claude');
+  await page.getByRole('checkbox',{name:/我已了解/}).check();
+  await login.tap();
+  await page.getByText(/授权完成/).waitFor();
+  assert.deepEqual(await (await response).json(),{authorized:true});
+  await page.getByText(/已同步 1 个模型/).waitFor();
+  assert.ok((await getHub()).providers.some(p=>p.models.includes('subscription/reviewer')));
+  assert.equal(await page.getByText('example-private-callback').count(),0);
 });
