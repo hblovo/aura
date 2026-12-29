@@ -42,6 +42,8 @@ type Server interface {
 
 // ServerOpt 是服务端启动所需的只读配置。
 type ServerOpt struct {
+	// Listening 在绑定成功时通知调用方实际监听地址。
+	Listening   chan<- net.Addr
 	Addr        string
 	LocalNoAuth bool
 	Token       string
@@ -93,14 +95,26 @@ func (s *serverImpl) Handler() http.Handler {
 }
 
 func (s *serverImpl) Run(ctx context.Context) error {
+	listener, err := net.Listen("tcp", s.opt.Addr)
+	if err != nil {
+		return err
+	}
+	if s.opt.Listening != nil {
+		select {
+		case s.opt.Listening <- listener.Addr():
+		case <-ctx.Done():
+			_ = listener.Close()
+			return ctx.Err()
+		}
+	}
 	httpServer := &http.Server{
-		Addr:              s.opt.Addr,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
 		Handler:           s.handler,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	errCh := make(chan error, 1)
 	go func() {
-		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := httpServer.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
 		close(errCh)

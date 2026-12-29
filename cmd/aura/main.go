@@ -282,6 +282,8 @@ func runServe(args []string) error {
 		Hub: hub, Binary: filepath.Join(filepath.Dir(executable), "libexec", "magpie"),
 	})
 	srvOpt.Magpie = gateway
+	listening := make(chan net.Addr, 1)
+	srvOpt.Listening = listening
 	srv, err := server.NewServer(srvOpt)
 	if err != nil {
 		return err
@@ -292,6 +294,20 @@ func runServe(args []string) error {
 	runCtx, cancelRun := context.WithCancel(sigCtx)
 	defer cancelRun()
 
+	srvDone := make(chan error, 1)
+	go func() { srvDone <- srv.Run(runCtx) }()
+
+	// 监听成功后再启动网关和会话，避免把用户引导到占用同一端口的旧服务。
+	var bound net.Addr
+	select {
+	case err := <-srvDone:
+		return err
+	case bound = <-listening:
+	}
+	host, _, _ := net.SplitHostPort(*addr)
+	_, port, _ := net.SplitHostPort(bound.String())
+	listenAddr := net.JoinHostPort(host, port)
+
 	gatewayDone := make(chan struct{})
 	go func() {
 		defer close(gatewayDone)
@@ -300,17 +316,14 @@ func runServe(args []string) error {
 	rtDone := make(chan error, 1)
 	go func() { rtDone <- rt.Run(runCtx) }()
 
-	srvDone := make(chan error, 1)
-	go func() { srvDone <- srv.Run(runCtx) }()
-
-	fmt.Printf("Aura Runtime listening on http://%s (%s)\n", *addr, modeDesc)
+	fmt.Printf("Aura Runtime listening on http://%s (%s)\n", listenAddr, modeDesc)
 	if os.Getenv("AURA_HIDE_LOGIN") != "1" {
-		localURL := fmt.Sprintf("http://%s/", *addr)
+		localURL := fmt.Sprintf("http://%s/", listenAddr)
 		if !*localNoAuth {
 			localURL += "#token=" + token
 		}
 		fmt.Printf("Open PWA: %s\n", localURL)
-		if lanURL := buildLANURL(*addr, token); lanURL != "" {
+		if lanURL := buildLANURL(listenAddr, token); lanURL != "" {
 			fmt.Printf("Mobile LAN URL: %s\n", lanURL)
 			if qr, err := qrcode.New(lanURL, qrcode.Medium); err == nil {
 				fmt.Println(qr.ToSmallString(false))

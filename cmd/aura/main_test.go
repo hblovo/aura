@@ -262,3 +262,34 @@ func TestServePluginReload(t *testing.T) {
 		}
 	})
 }
+
+func TestServeOccupiedAddress(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"token", "no-local-auth"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			args := []string{"-test.run=^TestAuraCommand$", "--", "serve", "--addr", listener.Addr().String()}
+			if mode == "token" {
+				args = append(args, "--token", "fixture")
+			} else {
+				args = append(args, "--no-local-auth")
+			}
+			cmd := exec.CommandContext(ctx, binary, args...)
+			cmd.Dir = t.TempDir()
+			cmd.Env = append(os.Environ(), "AURA_TEST_CLI=1", "AURA_API_KEY=", "AURA_HIDE_LOGIN=0", "AURA_CONFIG_DIR="+cmd.Dir, "HOME="+cmd.Dir, "XDG_CONFIG_HOME="+cmd.Dir)
+			out, err := cmd.CombinedOutput()
+			if err == nil || ctx.Err() != nil || !bytes.Contains(out, []byte(listener.Addr().String())) || bytes.Contains(out, []byte("Runtime listening")) || bytes.Contains(out, []byte("Open PWA")) || bytes.Contains(out, []byte("fixture")) {
+				t.Fatalf("expected a bind error without a stale URL: %v %s", err, out)
+			}
+		})
+	}
+}
