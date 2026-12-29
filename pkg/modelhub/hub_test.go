@@ -423,3 +423,57 @@ func TestClaudeEndpoint(t *testing.T) {
 		})
 	}
 }
+
+func TestDevelopmentModels(t *testing.T) {
+	opt := NewModelHubOpt(filepath.Join(t.TempDir(), "hub.json"), stubModel{}, "demo")
+	hub, err := NewModelHub(opt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []ProviderConfig{
+		{ID: "a", PresetID: "custom", Protocol: ProtocolOpenAI, BaseURL: "http://localhost:3001/v1", Models: []string{"edit"}},
+		{ID: "b", PresetID: "custom", Protocol: ProtocolAnthropic, BaseURL: "http://localhost:3002/v1", Models: []string{"review"}},
+	} {
+		if _, err := hub.UpsertProvider(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a, b := RouteTarget{ProviderID: "a", Model: "edit"}, RouteTarget{ProviderID: "b", Model: "review"}
+	var saved DevelopmentModels
+	for _, tc := range []struct {
+		name   string
+		models DevelopmentModels
+		valid  bool
+	}{
+		{"independent", DevelopmentModels{a, b}, true},
+		{"incorrect codex protocol", DevelopmentModels{b, b}, false},
+		{"incorrect claude protocol", DevelopmentModels{a, a}, false},
+		{"unknown", DevelopmentModels{a, RouteTarget{ProviderID: "b", Model: "other"}}, false},
+		{"reset one", DevelopmentModels{Claude: b}, true},
+		{"reset both", DevelopmentModels{}, true},
+		{"restore", DevelopmentModels{a, b}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := hub.SetDevelopmentModels(tc.models)
+			if (err == nil) != tc.valid {
+				t.Fatalf("save: %v", err)
+			}
+			if tc.valid {
+				saved = tc.models
+			}
+			reloaded, err := NewModelHub(opt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if snapshot := reloaded.GetSnapshot(); snapshot.Development != saved || hub.GetSnapshot().Development != saved || snapshot.Active.Mode != ActiveModeStartup {
+				t.Fatal("unexpected saved or active model")
+			}
+		})
+	}
+	if err := hub.DeleteProvider("b"); err != nil {
+		t.Fatal(err)
+	}
+	if err := hub.ValidateDevelopmentModels(hub.GetSnapshot().Development); err == nil {
+		t.Fatal("removed reviewer must stop development")
+	}
+}

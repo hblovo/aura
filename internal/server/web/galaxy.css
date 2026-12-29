@@ -946,3 +946,11 @@
 .local-model-settings p { margin: 8px 0; }
 .local-model-settings label { display: block; margin-top: 8px; }
 .local-model-settings input { vertical-align: middle; }
+.development-models {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 12px;
+  margin-bottom: 12px;
+}
+.development-models .hub-field { min-width: 0; }
+.development-models select { color: var(--text); }

@@ -285,9 +285,9 @@ func (c *codexSessionImpl) ensureStarted(ctx context.Context) error {
 		url, _ := json.Marshal(p.BaseURL)
 		model, _ := json.Marshal(target.Model)
 		args = append(args, "-c", "model="+string(model), "-c", `model_provider="aura"`, "-c", `model_providers.aura.name="Aura"`, "-c", "model_providers.aura.base_url="+string(url), "-c", `model_providers.aura.wire_api="responses"`)
-		if p.APIKey != "" {
+		if key := p.GetOpenAIKey(); key != "" {
 			args = append(args, "-c", `model_providers.aura.env_key="AURA_CODEX_PROVIDER_KEY"`, "-c", `shell_environment_policy.exclude=["AURA_CODEX_PROVIDER_KEY"]`)
-			env = append(env, "AURA_CODEX_PROVIDER_KEY="+p.APIKey)
+			env = append(env, "AURA_CODEX_PROVIDER_KEY="+key)
 		}
 	}
 	cmd := exec.Command(c.opt.Command, args...)

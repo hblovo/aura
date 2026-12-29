@@ -258,7 +258,7 @@ func runServe(args []string) error {
 		return err
 	}
 
-	configDir, err := os.UserConfigDir()
+	configDir, err := extension.GetDirectory()
 	if err != nil {
 		return err
 	}
@@ -267,7 +267,7 @@ func runServe(args []string) error {
 		modeDesc = "model=" + startupID
 	}
 	hubOpt := modelhub.NewModelHubOpt(
-		filepath.Join(configDir, "Aura", "model_hub.json"),
+		filepath.Join(configDir, "model_hub.json"),
 		model,
 		modeDesc,
 	)

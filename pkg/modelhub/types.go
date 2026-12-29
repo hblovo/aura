@@ -84,6 +84,12 @@ type RouteTarget struct {
 	Model      string `json:"model"`
 }
 
+// DevelopmentModels 固定一次开发任务的两个来源，空目标表示沿用对应引擎自身配置。
+type DevelopmentModels struct {
+	Codex  RouteTarget `json:"codex"`
+	Claude RouteTarget `json:"claude"`
+}
+
 // RouteGroup 定义一组按顺序自动容灾的候选模型链。
 type RouteGroup struct {
 	ID          string        `json:"id"`
@@ -122,17 +128,18 @@ type LastRoutingState struct {
 
 // HubSnapshot 汇总前端星系与管理面板所需的完整模型中心状态。
 type HubSnapshot struct {
-	StartupModelID  string           `json:"startup_model_id,omitempty"`
-	Presets         []CompanyPreset  `json:"presets"`
-	Providers       []ProviderView   `json:"providers"`
-	Routes          []RouteGroup     `json:"routes"`
-	Active          ActiveSelection  `json:"active"`
-	ActiveLabel     string           `json:"active_label"`
-	ActivePresetID  string           `json:"active_preset_id,omitempty"`
-	StartupLabel    string           `json:"startup_label"`
-	TotalModels     int              `json:"total_models"`
-	ConfiguredCount int              `json:"configured_count"`
-	LastRouting     LastRoutingState `json:"last_routing,omitempty"`
+	Development     DevelopmentModels `json:"development"`
+	StartupModelID  string            `json:"startup_model_id,omitempty"`
+	Presets         []CompanyPreset   `json:"presets"`
+	Providers       []ProviderView    `json:"providers"`
+	Routes          []RouteGroup      `json:"routes"`
+	Active          ActiveSelection   `json:"active"`
+	ActiveLabel     string            `json:"active_label"`
+	ActivePresetID  string            `json:"active_preset_id,omitempty"`
+	StartupLabel    string            `json:"startup_label"`
+	TotalModels     int               `json:"total_models"`
+	ConfiguredCount int               `json:"configured_count"`
+	LastRouting     LastRoutingState  `json:"last_routing,omitempty"`
 }
 
 // ==================== 探测与连通性测试请求 ====================

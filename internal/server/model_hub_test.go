@@ -115,6 +115,10 @@ func TestServerModelHubLifecycle(t *testing.T) {
 		{"reject arbitrary subscription", "POST", "magpie/login/other", "{}", "", 409},
 		{"reject missing consent", "POST", "magpie/login/claude", "{}", "", 409},
 		{"reject secrets", "POST", "magpie/login/codex", `{"token":"example"}`, "", 400},
+		{"development proxy", "PUT", "development", `{"codex":{},"claude":{}}`, "192.0.2.1", 403},
+		{"partial selection", "PUT", "development", `{"codex":{}}`, "", 400},
+		{"missing model", "PUT", "development", `{"codex":{"provider_id":"a","model":"test"},"claude":{}}`, "", 422},
+		{"reset models", "PUT", "development", `{"codex":{},"claude":{}}`, "", 200},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest(tc.method, "http://127.0.0.1/api/v1/models/"+tc.path, bytes.NewBufferString(tc.body))

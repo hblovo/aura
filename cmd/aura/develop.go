@@ -17,22 +17,27 @@ import (
 	"unicode/utf8"
 
 	"github.com/hblovo/aura/pkg/defs"
+	"github.com/hblovo/aura/pkg/extension"
 	"github.com/hblovo/aura/pkg/harness"
+	"github.com/hblovo/aura/pkg/modelhub"
 	"github.com/hblovo/aura/pkg/workspace"
 )
 
 type development struct {
+	hub                             modelhub.ModelHub
+	models                          modelhub.DevelopmentModels
 	repo, output, task, test, patch string
 	maxFixes                        int
 	progress                        io.Writer
 }
 
 type developmentReport struct {
-	Base     string             `json:"base"`
-	Task     string             `json:"task"`
-	Test     string             `json:"test"`
-	Rounds   []developmentRound `json:"rounds"`
-	Approved bool               `json:"approved"`
+	Models   modelhub.DevelopmentModels `json:"models"`
+	Base     string                     `json:"base"`
+	Task     string                     `json:"task"`
+	Test     string                     `json:"test"`
+	Rounds   []developmentRound         `json:"rounds"`
+	Approved bool                       `json:"approved"`
 }
 
 type developmentRound struct {
@@ -65,6 +70,9 @@ func runDevelop(ctx context.Context, args []string, progress io.Writer) error {
 	fs.StringVar(&d.patch, "patch", "", "start by testing and reviewing an existing local patch against HEAD")
 	fs.StringVar(&d.test, "test", "go test -count=1 ./...", "local test command run in a clean copy of each candidate")
 	fs.IntVar(&d.maxFixes, "max-fixes", 2, "maximum repair turns after the initial edit (0-5)")
+	const usage = "provider-id:model-id or default (override saved source for this run)"
+	codex := fs.String("codex", "saved", usage)
+	claude := fs.String("claude", "saved", usage)
 	timeout := fs.Duration("timeout", 15*time.Minute, "total deadline")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -73,6 +81,35 @@ func runDevelop(ctx context.Context, args []string, progress io.Writer) error {
 	if d.task == "" || strings.TrimSpace(d.test) == "" || d.maxFixes < 0 || d.maxFixes > 5 || *timeout <= 0 {
 		fs.Usage()
 		return errors.New("invalid task, test, repair limit or timeout")
+	}
+	configDir, err := extension.GetDirectory()
+	if err != nil {
+		return err
+	}
+	d.hub, err = modelhub.NewModelHub(modelhub.NewModelHubOpt(filepath.Join(configDir, "model_hub.json"), &interactiveDemoModel{}, ""))
+	if err != nil {
+		return err
+	}
+	d.models = d.hub.GetSnapshot().Development
+	for _, role := range []struct {
+		name, value string
+		target      *modelhub.RouteTarget
+	}{{"codex", *codex, &d.models.Codex}, {"claude", *claude, &d.models.Claude}} {
+		switch role.value {
+		case "saved":
+			continue
+		case "default":
+			*role.target = modelhub.RouteTarget{}
+		default:
+			id, model, _ := strings.Cut(role.value, ":")
+			if id == "" || model == "" {
+				return fmt.Errorf("--%s: expected provider-id:model-id or default", role.name)
+			}
+			*role.target = modelhub.RouteTarget{ProviderID: id, Model: model}
+		}
+	}
+	if err := d.hub.ValidateDevelopmentModels(d.models); err != nil {
+		return err
 	}
 	ctx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
@@ -107,7 +144,7 @@ func (d development) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	report := developmentReport{Base: strings.TrimSpace(string(base)), Task: d.task, Test: d.test}
+	report := developmentReport{Models: d.models, Base: strings.TrimSpace(string(base)), Task: d.task, Test: d.test}
 	if _, err = developmentGit(ctx, dir, "remote", "remove", "origin"); err != nil {
 		return err
 	}
@@ -125,6 +162,9 @@ func (d development) Run(ctx context.Context) error {
 	fmt.Fprintf(d.progress, "HEAD %s · 只使用已提交代码\n输出目录 %s\n", report.Base, d.output)
 
 	opt := harness.NewCodexSessionOpt(dir, "")
+	if d.models.Codex.ProviderID != "" {
+		opt.ModelHub, opt.ModelTarget = d.hub, &d.models.Codex
+	}
 	opt.Args = append(opt.Args, "-c", `sandbox_mode="workspace-write"`, "-c", `approval_policy="never"`)
 	codex, err := harness.NewCodexSession(opt)
 	if err != nil {
@@ -277,6 +317,9 @@ func (d development) review(ctx context.Context, dir string, patch []byte) (code
 		return review, err
 	}
 	opt := harness.NewClaudeACPSessionOpt(dir, "")
+	if d.models.Claude.ProviderID != "" {
+		opt.ModelHub, opt.ModelTarget = d.hub, &d.models.Claude
+	}
 	opt.DisableTools = true
 	claude, err := harness.NewACPSession(opt)
 	if err != nil {

@@ -210,6 +210,30 @@ func (s *serverImpl) handleMagpie(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, status)
 }
 
+func (s *serverImpl) handleDevelopmentModels(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !isDirectLocalRequest(r) {
+		writeJSON(w, 403, map[string]string{"error": "请从本机直接配置开发与评审模型"})
+		return
+	}
+	var input struct {
+		Codex  *modelhub.RouteTarget `json:"codex"`
+		Claude *modelhub.RouteTarget `json:"claude"`
+	}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16384))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&input) != nil || dec.Decode(new(struct{})) != io.EOF || input.Codex == nil || input.Claude == nil {
+		writeJSON(w, 400, map[string]string{"error": "请同时指定开发与评审配置"})
+		return
+	}
+	models := modelhub.DevelopmentModels{Codex: *input.Codex, Claude: *input.Claude}
+	if err := s.opt.ModelHub.SetDevelopmentModels(models); err != nil {
+		writeJSON(w, 422, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, models)
+}
+
 func (s *serverImpl) handleSubscriptionLogin(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if !isDirectLocalRequest(r) {

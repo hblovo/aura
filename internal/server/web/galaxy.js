@@ -1038,6 +1038,7 @@
 
   let subscriptionLogin;
   let subscriptionMessage = "";
+  let savingDevelopment = false;
 
   function paintSubscription() {
     if (!$("subscriptionInfo")) return;
@@ -1079,6 +1080,56 @@
         $("subscriptionInfo").focus({preventScroll:true});
       }
     }
+  }
+
+  function bindDevelopmentModels(draft) {
+    const choices = {codex:$("developmentCodex"),claude:$("developmentClaude")};
+    const save = $("saveDevelopment");
+    const status = $("developmentInfo");
+    const models = draft || hubState.development;
+    for (const [role,select] of Object.entries(choices)) {
+      select.add(new Option("沿用引擎默认配置",""));
+      select.disabled = savingDevelopment;
+      for (const p of hubState.providers || []) {
+        if (!isCompatibleSource(role === "codex" ? "codex" : "claude-code",p)) continue;
+        for (const model of providerModels(p)) {
+          select.add(new Option(p.name + " · " + model, JSON.stringify({provider_id:p.id,model})));
+        }
+      }
+      const target = models?.[role];
+      if (target?.provider_id) {
+        const value = JSON.stringify(target);
+        select.value = value;
+        if (select.selectedIndex < 0) {
+          select.add(new Option("已失效 · " + target.model,value,false,true));
+          status.textContent = "已选来源不可用，请重新选择或恢复引擎默认配置。";
+        }
+      }
+      select.onchange = () => { status.textContent = "尚未保存"; };
+    }
+    save.disabled = savingDevelopment;
+    save.onclick = async () => {
+      if (savingDevelopment) return;
+      const body = JSON.stringify(readDevelopmentModels());
+      savingDevelopment = save.disabled = choices.codex.disabled = choices.claude.disabled = true;
+      status.textContent = "正在保存…";
+      try {
+        const saved = await api("/api/v1/models/development",{method:"PUT",body});
+        if (!$("developmentInfo")) return;
+        hubState.development = saved;
+        $("developmentInfo").textContent = "已保存，下次运行 aura develop 时生效。";
+      } catch (err) {
+        if ($("developmentInfo")) $("developmentInfo").textContent = extractErr(err);
+      } finally {
+        savingDevelopment = false;
+        if ($("saveDevelopment")) $("saveDevelopment").disabled = $("developmentCodex").disabled = $("developmentClaude").disabled = false;
+      }
+    };
+  }
+
+  function readDevelopmentModels() {
+    const read = select => select.value ? JSON.parse(select.value) : {provider_id:"",model:""};
+    return {codex:read($("developmentCodex")),claude:read($("developmentClaude"))};
   }
 
   let magpieBusy = false;
@@ -1147,6 +1198,8 @@
     if (!pane || !hubState) return;
     const providers = hubState.providers || [];
     const routes = hubState.routes || [];
+    const keepDraft = activeTab === "providers" && $("developmentPanel")?.open;
+    const draft = keepDraft && readDevelopmentModels();
     const keepLogin = activeTab === "providers" && $("subscriptionPanel")?.open;
     const step1Done = providers.length > 0;
     const step2Done = routes.length > 0;
@@ -1174,6 +1227,15 @@
             </div>
             <label><input type="checkbox" id="claudeRisk"> 我已了解通过第三方使用 Claude 订阅可能导致账号被限制或停用。</label>
             <p>浏览器未打开或需要粘贴回调时，请先取消，再在本机终端运行 <code>aura subscription login codex</code> 或 <code>aura subscription login claude</code>。</p>
+          </details>
+          <details class="local-model-settings" id="developmentPanel">
+            <summary>开发与评审模型</summary>
+            <p>仅用于本机 aura develop。Codex 需要 Responses 接口，Claude Code 需要 Messages 接口。当前对话保持不变。</p>
+            <div class="development-models">
+              <div class="hub-field"><label for="developmentCodex">Codex 开发</label><select id="developmentCodex"></select></div>
+              <div class="hub-field"><label for="developmentClaude">Claude Code 评审</label><select id="developmentClaude"></select></div>
+            </div>
+            <div class="magpie-actions"><button type="button" class="hub-btn" id="saveDevelopment">保存协作配置</button><span id="developmentInfo" role="status"></span></div>
           </details>
         </section>` : ""}
         <div class="quickstart-card">
@@ -1255,6 +1317,8 @@
 
     if ($("magpieGateway")) {
       $("subscriptionPanel").open = !!keepLogin;
+      $("developmentPanel").open = !!keepDraft;
+      bindDevelopmentModels(draft);
       $("loginCodex").onclick = () => loginSubscription("codex");
       $("loginClaude").onclick = () => loginSubscription("claude");
       $("claudeRisk").onchange = paintSubscription;
@@ -1570,6 +1634,7 @@
       dlg.addEventListener("close", () => {
         subscriptionLogin?.abort();
         subscriptionMessage = "";
+        if ($("developmentPanel")) $("developmentPanel").open = false;
         if ($("subscriptionPanel")) $("subscriptionPanel").open = false;
         const keyInput = $("inspAPIKey");
         if (keyInput) keyInput.value = "";

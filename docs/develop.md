@@ -1,6 +1,20 @@
 # 用 Codex 开发，让 Claude Code 独立评审
 
-在本机可信 Git 仓库里运行。需要 Git、Bash、已登录的 Codex 和已配置的 Claude Code，以及 PATH 中的 `codex` 与 `claude-agent-acp`。两个引擎沿用各自的模型来源和额度。Claude Code 可以连接用户配置的其他模型，评审者的引擎名无法说明实际模型。
+在本机可信 Git 仓库里运行。需要 Git、Bash、已登录的 Codex 和已配置的 Claude Code，以及 PATH 中的 `codex` 与 `claude-agent-acp`。未指定来源时，两个引擎沿用各自的模型来源和额度。Claude Code 可以连接用户配置的其他模型，评审者的引擎名无法说明实际模型。
+
+## 分别选择开发和评审模型
+
+在运行 Aura 的电脑上打开 **模型星系 → 模型来源 → 开发与评审模型**。分别选择 Codex 开发与 Claude Code 评审使用的来源和模型，保存后对下一次 `aura develop` 生效。两端都可以单独恢复引擎默认配置。这个设置与对话、全局模型和容灾路由相互独立。
+
+Codex 只列出 OpenAI 兼容来源，上游还需支持 Responses。Claude Code 只列出提供 Anthropic Messages 的来源。使用[本机订阅](magpie.md#订阅授权)时，先连接并同步 Magpie，在任务期间保持网关运行。开发前会校验两端的配置。来源被移除或模型下架时，重新选择或用命令行临时覆盖。
+
+以下命令只覆盖本次任务，示例中的模型 ID 需要换成本机实际可用的值。只传其中一个参数，另一端沿用保存的选择。来源 ID 与模型 ID 用第一个冒号分隔，`default` 表示引擎自身的配置。
+
+```sh
+./bin/aura develop --codex 'magpie-local:vendor/model' --claude default '补充输入校验测试'
+```
+
+`report.json` 的 `models.codex` 和 `models.claude` 记录本次指定的来源 ID 与模型 ID。空值表示由引擎决定。评审和返修期间使用同一份配置。
 
 ## 开始一次任务
 

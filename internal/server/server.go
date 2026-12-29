@@ -135,6 +135,7 @@ func (s *serverImpl) buildRouter() http.Handler {
 	mux := http.NewServeMux()
 	if s.opt.ModelHub != nil {
 		mux.HandleFunc("GET /api/v1/models/hub", s.withAuth(s.handleGetModelHub))
+		mux.HandleFunc("PUT /api/v1/models/development", s.withAuth(s.handleDevelopmentModels))
 		if s.opt.Magpie != nil {
 			mux.HandleFunc("POST /api/v1/models/magpie/login/{provider}", s.withAuth(s.handleSubscriptionLogin))
 			for _, method := range []string{"GET", "POST", "DELETE"} {

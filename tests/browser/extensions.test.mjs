@@ -973,3 +973,44 @@ esac
   assert.ok((await getHub()).providers.some(p=>p.models.includes('subscription/reviewer')));
   assert.equal(await page.getByText('example-private-callback').count(),0);
 });
+
+test('Magpie 独立开发、评审来源和单端恢复默认', async t => {
+  const {url,browser} = await launchTestHost(t, async () => {});
+  for (const [id, preset, models] of [['dev','custom',['edit','next']], ['review','magpie',['vendor/check:1']]]) {
+    const saved = await fetch(url+'/api/v1/models/providers/'+id, {
+      method:'PUT',body:JSON.stringify({preset_id:preset, name:id, base_url:'http://127.0.0.1:3333/v1', models})
+    });
+    assert.equal(saved.status,200);
+  }
+  const getHub = async () => (await fetch(url+'/api/v1/models/hub')).json();
+  const before = await getHub();
+  const page = await browser.newPage({viewport:{width:390,height:844},hasTouch:true});
+  page.setDefaultTimeout(8000);
+  const open = async () => {
+    await page.goto(url);
+    await page.locator('#openSettings').tap();
+    await page.locator('#modelHubDialog [data-tab="providers"]').tap();
+    await page.getByText('开发与评审模型',{exact:true}).tap();
+  };
+  await open();
+  const codex = page.getByLabel('Codex 开发',{exact:true});
+  const claude = page.getByLabel('Claude Code 评审',{exact:true});
+  const save = page.getByRole('button',{name:'保存协作配置'});
+  assert.equal(await claude.locator('option').count(),2);
+  assert.equal(await codex.locator('option').count(),4);
+  await codex.selectOption({label:'dev · next'});
+  await claude.selectOption({label:'review · vendor/check:1'});
+  await save.tap();
+  await page.getByText(/已保存，下次运行/).waitFor();
+  await open();
+  assert.equal(await codex.locator('option:checked').textContent(),'dev · next');
+  assert.equal(await claude.locator('option:checked').textContent(),'review · vendor/check:1');
+  await codex.selectOption('');
+  await save.tap();
+  await page.getByText(/已保存，下次运行/).waitFor();
+  const after = await getHub();
+  assert.deepEqual(after.active,before.active);
+  assert.deepEqual(after.providers,before.providers);
+  assert.deepEqual(after.development.claude,{provider_id:'review',model:'vendor/check:1'});
+  assert.equal(after.development.codex.provider_id,'');
+});

@@ -47,6 +47,9 @@ type ModelHub interface {
 	UpsertRoute(group RouteGroup) (RouteGroup, error)
 	// DeleteRoute 删除指定容灾路由组。
 	DeleteRoute(id string) error
+	// SetDevelopmentModels 只保存开发与评审的来源，不切换会话模型。
+	SetDevelopmentModels(DevelopmentModels) error
+	ValidateDevelopmentModels(DevelopmentModels) error
 	// SetActive 切换当前激活的模型来源（启动配置、单供应商模型或容灾路由组）。
 	SetActive(sel ActiveSelection) (HubSnapshot, error)
 	// DiscoverModels 从上游供应商接口实时拉取可用模型列表。
@@ -75,9 +78,10 @@ func NewModelHubOpt(storePath string, startupModel agent.ModelClient, startupLab
 }
 
 type persistedHubState struct {
-	Providers []ProviderConfig `json:"providers"`
-	Routes    []RouteGroup     `json:"routes"`
-	Active    ActiveSelection  `json:"active"`
+	Development DevelopmentModels `json:"development"`
+	Providers   []ProviderConfig  `json:"providers"`
+	Routes      []RouteGroup      `json:"routes"`
+	Active      ActiveSelection   `json:"active"`
 }
 
 type modelHubImpl struct {
@@ -86,6 +90,7 @@ type modelHubImpl struct {
 	mu          sync.RWMutex
 	providers   []ProviderConfig
 	routes      []RouteGroup
+	development DevelopmentModels
 	active      ActiveSelection
 	turnClient  agent.ModelClient
 	lastRouting LastRoutingState
@@ -124,6 +129,7 @@ func NewModelHub(opt ModelHubOpt) (ModelHub, error) {
 	if err := json.Unmarshal(data, &state); err != nil {
 		return nil, fmt.Errorf("parse model hub config: %w", err)
 	}
+	h.development = state.Development
 	h.providers = state.Providers
 	h.routes = state.Routes
 	if state.Active.Mode != "" {
@@ -347,6 +353,50 @@ func (h *modelHubImpl) DeleteRoute(id string) error {
 		return err
 	}
 	h.turnClient = nextClient
+	return nil
+}
+
+func (h *modelHubImpl) SetDevelopmentModels(models DevelopmentModels) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if err := h.validateDevelopmentModelsLocked(models); err != nil {
+		return err
+	}
+	before := h.development
+	h.development = models
+	if err := h.persistLocked(); err != nil {
+		h.development = before
+		return err
+	}
+	return nil
+}
+
+// ValidateDevelopmentModels 在开发前重新检查两端，来源下架时禁止静默切换账号。
+func (h *modelHubImpl) ValidateDevelopmentModels(models DevelopmentModels) error {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.validateDevelopmentModelsLocked(models)
+}
+
+func (h *modelHubImpl) validateDevelopmentModelsLocked(models DevelopmentModels) error {
+	if models.Codex != (RouteTarget{}) {
+		p, err := h.getProviderForModelLocked(models.Codex)
+		if err != nil {
+			return fmt.Errorf("Codex: %w", err)
+		}
+		if p.Protocol != ProtocolOpenAI {
+			return errors.New("Codex 需要 Responses 接口")
+		}
+	}
+	if models.Claude != (RouteTarget{}) {
+		p, err := h.getProviderForModelLocked(models.Claude)
+		if err != nil {
+			return fmt.Errorf("Claude Code: %w", err)
+		}
+		if base, _ := p.GetClaudeEndpoint(); base == "" {
+			return errors.New("Claude Code 需要 Anthropic Messages 接口")
+		}
+	}
 	return nil
 }
 
@@ -684,6 +734,7 @@ func (h *modelHubImpl) snapshotLocked() HubSnapshot {
 	}
 
 	return HubSnapshot{
+		Development:     h.development,
 		Presets:         BuiltinPresets(),
 		Providers:       views,
 		Routes:          cloneRoutes(h.routes),
@@ -700,9 +751,10 @@ func (h *modelHubImpl) snapshotLocked() HubSnapshot {
 
 func (h *modelHubImpl) persistLocked() error {
 	state := persistedHubState{
-		Providers: h.providers,
-		Routes:    h.routes,
-		Active:    h.active,
+		Development: h.development,
+		Providers:   h.providers,
+		Routes:      h.routes,
+		Active:      h.active,
 	}
 	dir := filepath.Dir(h.opt.StorePath)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -817,6 +869,14 @@ func (h *modelHubImpl) GetConversationModel(target *RouteTarget) (agent.ModelCli
 	return client, p.InputLimits[target.Model], err
 }
 
+// GetOpenAIKey 本机 Magpie 使用占位密钥，实际订阅凭据由网关管理。
+func (p ProviderConfig) GetOpenAIKey() string {
+	if p.PresetID == "magpie" && p.APIKey == "" && isLoopbackURL(p.BaseURL) {
+		return "magpie-aura"
+	}
+	return p.APIKey
+}
+
 // GetClaudeEndpoint 返回此来源提供的 Anthropic Messages 地址和认证凭据。
 func (p ProviderConfig) GetClaudeEndpoint() (string, string) {
 	base := strings.TrimSuffix(strings.TrimRight(p.BaseURL, "/"), "/v1")
@@ -826,10 +886,7 @@ func (p ProviderConfig) GetClaudeEndpoint() (string, string) {
 	case p.PresetID == "kimi" && p.Protocol == ProtocolOpenAI && (base == "https://api.moonshot.cn" || base == "https://api.moonshot.ai"):
 		return base + "/anthropic", p.APIKey
 	case p.PresetID == "magpie" && p.Protocol == ProtocolOpenAI:
-		if p.APIKey == "" && isLoopbackURL(base) {
-			return base, "magpie-aura"
-		}
-		return base, p.APIKey
+		return base, p.GetOpenAIKey()
 	default:
 		return "", ""
 	}
@@ -842,11 +899,7 @@ func buildProtocolClient(p ProviderConfig, modelID string) (agent.ModelClient, e
 	case ProtocolGemini:
 		return agent.NewGeminiModelClient(agent.NewGeminiModelClientOpt(p.BaseURL, p.APIKey, modelID))
 	case ProtocolOpenAI:
-		key := p.APIKey
-		if p.PresetID == "magpie" && key == "" && isLoopbackURL(p.BaseURL) {
-			key = "magpie-aura"
-		}
-		opt := agent.NewOpenAIModelClientOpt(p.BaseURL, key, modelID)
+		opt := agent.NewOpenAIModelClientOpt(p.BaseURL, p.GetOpenAIKey(), modelID)
 		if p.PresetID == "openrouter" {
 			opt.ExtraHeaders = map[string]string{
 				"HTTP-Referer": "https://github.com/hblovo/aura",
