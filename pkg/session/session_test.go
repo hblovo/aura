@@ -101,6 +101,22 @@ func TestSessionSteerAndQueue(t *testing.T) {
 		t.Fatalf("Submit normal: %v", err)
 	}
 
+	// 模型开始执行时，首条用户消息可能仍在等待会话循环处理。等历史稳定后再比较两次快照。
+	started := time.After(5 * time.Second)
+	for {
+		select {
+		case ev, ok := <-sub.Events:
+			if !ok {
+				t.Fatal("subscription closed before initial message")
+			}
+			if ev.Type != EventItemAdded || ev.Item.Message == nil || ev.Item.Message.Role != defs.RoleUser {
+				continue
+			}
+		case <-started:
+			t.Fatal("initial user message missing")
+		}
+		break
+	}
 	<-model.firstStepCh
 	first, err := sess.GetSnapshot(t.Context())
 	if err != nil || first.Context == nil {
