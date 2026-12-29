@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -25,6 +26,8 @@ func TestHelperCodexAppServer(t *testing.T) {
 		os.Stdout.Write(append(b, '\n'))
 	}
 
+	var turnID string
+	turnNumber := 0
 	for scanner.Scan() {
 		var env rpcEnvelope
 		if err := json.Unmarshal(scanner.Bytes(), &env); err != nil {
@@ -46,20 +49,37 @@ func TestHelperCodexAppServer(t *testing.T) {
 			_ = json.Unmarshal(env.Params, &p)
 			writeJSON(map[string]any{"jsonrpc": "2.0", "id": env.ID, "result": map[string]any{"thread": map[string]string{"id": p.ThreadID}}})
 		case "turn/start":
-			writeJSON(map[string]any{"jsonrpc": "2.0", "id": env.ID, "result": map[string]any{"turn": map[string]string{"id": "turn_1"}}})
+			turnNumber++
+			turnID = fmt.Sprintf("turn_%d", turnNumber)
+			writeJSON(map[string]any{"jsonrpc": "2.0", "id": env.ID, "result": map[string]any{"turn": map[string]string{"id": turnID}}})
 
 			switch mode {
+			case "sequence":
+				if turnNumber == 1 {
+					writeJSON(map[string]any{"method": "turn/completed", "params": map[string]any{"turn": map[string]string{"id": turnID, "status": "completed"}}})
+					continue
+				}
+				for _, status := range []string{os.Getenv("AURA_TEST_STALE"), "completed"} {
+					stale := map[string]any{"id": "turn_1", "status": status}
+					if status == "failed" {
+						stale["error"] = map[string]string{"message": "stale"}
+					}
+					writeJSON(map[string]any{"method": "turn/completed", "params": map[string]any{"turn": stale}})
+				}
+				fallthrough
+			case "terminal":
+				writeJSON(map[string]any{"method": "turn/completed", "params": json.RawMessage(os.Getenv("AURA_TEST_COMPLETION"))})
 			case "image":
 				var p struct{ Input []struct{ Type, URL string } }
 				if json.Unmarshal(env.Params, &p) != nil || len(p.Input) != 2 || p.Input[1].Type != "image" || p.Input[1].URL != "data:image/png;base64,YWJj" {
 					os.Exit(13)
 				}
-				writeJSON(map[string]any{"method": "turn/completed", "params": map[string]any{"turn": map[string]string{"status": "completed"}}})
+				writeJSON(map[string]any{"method": "turn/completed", "params": map[string]any{"turn": map[string]string{"id": turnID, "status": "completed"}}})
 			case "effort":
 				var p struct{ Effort string }
 				_ = json.Unmarshal(env.Params, &p)
 				writeJSON(map[string]any{"method": "item/agentMessage/delta", "params": map[string]string{"itemId": "effort", "delta": p.Effort}})
-				writeJSON(map[string]any{"method": "turn/completed", "params": map[string]any{"turn": map[string]string{"status": "completed"}}})
+				writeJSON(map[string]any{"method": "turn/completed", "params": map[string]any{"turn": map[string]string{"id": turnID, "status": "completed"}}})
 			case "crash":
 				fmt.Fprintln(os.Stderr, "simulated fatal crash")
 				os.Exit(2)
@@ -116,7 +136,7 @@ func TestHelperCodexAppServer(t *testing.T) {
 					writeJSON(map[string]any{
 						"jsonrpc": "2.0",
 						"method":  "turn/completed",
-						"params":  map[string]any{"turn": map[string]any{"status": "completed"}},
+						"params":  map[string]any{"turn": map[string]any{"id": turnID, "status": "completed"}},
 					})
 				}
 			}
@@ -125,7 +145,7 @@ func TestHelperCodexAppServer(t *testing.T) {
 			writeJSON(map[string]any{
 				"jsonrpc": "2.0",
 				"method":  "turn/completed",
-				"params":  map[string]any{"turn": map[string]any{"status": "interrupted"}},
+				"params":  map[string]any{"turn": map[string]any{"id": turnID, "status": "interrupted"}},
 			})
 		}
 	}
@@ -217,8 +237,8 @@ func TestCodexSessionLifecycle(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 		defer cancel()
 		err = sess.RunTurn(ctx, "long job", TurnCallbacks{})
-		if err == nil {
-			t.Fatalf("expected context cancellation error on interrupt")
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected deadline exceeded, got %v", err)
 		}
 	})
 
@@ -266,5 +286,92 @@ func TestCodexImageInput(t *testing.T) {
 	defer cancel()
 	if err := s.RunTurn(ctx, "inspect", TurnCallbacks{Images: []defs.InputImage{{MediaType: "image/png", Data: "YWJj"}}}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestCodexTurnCompletion(t *testing.T) {
+	for _, tc := range []struct {
+		name, params string
+		wantErr      error
+		message      string
+	}{
+		{"completed", `{"turn":{"id":"turn_1","status":"completed"}}`, nil, ""},
+		{"interrupted", `{"turn":{"id":"turn_1","status":"interrupted"}}`, context.Canceled, ""},
+		{"failed", `{"turn":{"id":"turn_1","status":"failed","error":{"message":"quota exhausted"}}}`, nil, "quota exhausted"},
+		{"missing ID", `{"turn":{"status":"completed"}}`, nil, ""},
+		{"missing", `{"turn":{"id":"turn_1"}}`, nil, ""},
+		{"unknown", `{"turn":{"id":"turn_1","status":"unexpected"}}`, nil, ""},
+		{"malformed", `{"turn":{"id":"turn_1","status":"completed","error":42}}`, nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opt := helperCodexOpt(t, "terminal", "")
+			opt.Env = append(opt.Env, "AURA_TEST_COMPLETION="+tc.params)
+			sess, err := NewCodexSession(opt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sess.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			var messages []string
+			err = sess.RunTurn(ctx, "test", TurnCallbacks{OnItem: func(_ context.Context, item *defs.Item) error {
+				if item.Kind == defs.ItemKindError {
+					messages = append(messages, item.Error.Message)
+				}
+				return nil
+			}})
+			switch {
+			case tc.name == "completed":
+				if err != nil {
+					t.Fatal(err)
+				}
+			case tc.wantErr != nil:
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("want %v, got %v", tc.wantErr, err)
+				}
+			case tc.message != "":
+				if err == nil || err.Error() != tc.message || len(messages) != 1 || messages[0] != tc.message {
+					t.Fatalf("error %v, events %v", err, messages)
+				}
+			default:
+				if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("expected protocol error, got %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestCodexConsecutiveTurnCompletion(t *testing.T) {
+	for _, tc := range []struct {
+		stale, status string
+		want          error
+	}{
+		{"failed", "completed", nil},
+		{"completed", "interrupted", context.Canceled},
+	} {
+		t.Run(tc.stale, func(t *testing.T) {
+			opt := helperCodexOpt(t, "sequence", "")
+			opt.Env = append(opt.Env, "AURA_TEST_STALE="+tc.stale, "AURA_TEST_COMPLETION="+fmt.Sprintf(`{"turn":{"id":"turn_2","status":%q}}`, tc.status))
+			sess, err := NewCodexSession(opt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sess.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := sess.RunTurn(ctx, "first", TurnCallbacks{}); err != nil {
+				t.Fatal(err)
+			}
+			err = sess.RunTurn(ctx, "second", TurnCallbacks{OnItem: func(_ context.Context, item *defs.Item) error {
+				if item.Kind == defs.ItemKindError {
+					t.Errorf("unexpected error event: %v", item.Error)
+				}
+				return nil
+			}})
+			if !errors.Is(err, tc.want) {
+				t.Fatalf("second turn: want %v, got %v", tc.want, err)
+			}
+		})
 	}
 }

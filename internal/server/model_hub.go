@@ -180,3 +180,27 @@ func (s *serverImpl) handleTestProvider(w http.ResponseWriter, r *http.Request) 
 	}
 	writeJSON(w, http.StatusOK, res)
 }
+
+func (s *serverImpl) handleMagpie(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !s.requireLoopback(w, r) {
+		return
+	}
+	if r.Header.Get("Forwarded") != "" || r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("X-Forwarded-Host") != "" || r.Header.Get("Sec-Fetch-Site") == "cross-site" {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "请从本机直接管理 Magpie"})
+		return
+	}
+	action := modelhub.MagpieInspect
+	switch r.Method {
+	case http.MethodPost:
+		action = modelhub.MagpieConnect
+	case http.MethodDelete:
+		action = modelhub.MagpieStop
+	}
+	status, err := s.opt.Magpie.Request(r.Context(), action)
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, status)
+}

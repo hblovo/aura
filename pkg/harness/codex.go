@@ -42,11 +42,13 @@ func NewCodexSessionOpt(workspaceDir, resumeThreadID string) CodexSessionOpt {
 }
 
 type activeCodexTurn struct {
-	turnID    string
-	callbacks TurnCallbacks
-	msgIDs    map[string]defs.ItemID
-	msgTexts  map[string]*strings.Builder
-	done      chan error
+	turnID             string
+	pendingCompletions []codexCompletion
+	completionAccepted bool
+	callbacks          TurnCallbacks
+	msgIDs             map[string]defs.ItemID
+	msgTexts           map[string]*strings.Builder
+	done               chan error
 }
 
 type codexSessionImpl struct {
@@ -165,10 +167,25 @@ func (c *codexSessionImpl) RunTurn(ctx context.Context, prompt string, callbacks
 		return fmt.Errorf("codex turn/start: %w", err)
 	}
 
+	if startRes.Turn.ID == "" {
+		return errors.New("missing codex turn/start turn.id")
+	}
 	c.mu.Lock()
 	c.effortOverridden = callbacks.ReasoningEffort != "" && effort != ""
 	turnState.turnID = startRes.Turn.ID
+	var accepted *codexCompletion
+	for i := range turnState.pendingCompletions {
+		completion := &turnState.pendingCompletions[i]
+		if turnState.acceptCompletion(*completion) {
+			accepted = completion
+			break
+		}
+	}
+	turnState.pendingCompletions = nil
 	c.mu.Unlock()
+	if accepted != nil {
+		turnState.handleCompletion(*accepted)
+	}
 
 	select {
 	case err := <-turnState.done:
@@ -177,7 +194,7 @@ func (c *codexSessionImpl) RunTurn(ctx context.Context, prompt string, callbacks
 		c.sendInterrupt(threadID, startRes.Turn.ID)
 		select {
 		case err := <-turnState.done:
-			if err != nil {
+			if err != nil && !errors.Is(err, context.Canceled) {
 				return err
 			}
 			return ctx.Err()
@@ -722,35 +739,73 @@ func (c *codexSessionImpl) handleNotification(env rpcEnvelope) {
 		}
 
 	case "turn/completed":
-		var p struct {
-			Turn struct {
-				Status string `json:"status"`
-				Error  *struct {
-					Message string `json:"message"`
-				} `json:"error"`
-			} `json:"turn"`
+		var completion codexCompletion
+		completion.decodeErr = json.Unmarshal(env.Params, &completion)
+		c.mu.Lock()
+		if turn.turnID == "" {
+			// 读循环可能在 RunTurn 处理启动响应前就收到终态。
+			turn.pendingCompletions = append(turn.pendingCompletions, completion)
+			c.mu.Unlock()
+			return
 		}
-		_ = json.Unmarshal(env.Params, &p)
-		var turnErr error
-		if p.Turn.Status == "failed" {
-			msg := "codex turn failed"
-			if p.Turn.Error != nil && p.Turn.Error.Message != "" {
-				msg = p.Turn.Error.Message
-			}
-			turnErr = errors.New(msg)
-			if turn.callbacks.OnItem != nil {
-				_ = turn.callbacks.OnItem(context.Background(), &defs.Item{
-					ID:        defs.ItemID(defs.NewID("item")),
-					Kind:      defs.ItemKindError,
-					CreatedAt: time.Now().UnixMilli(),
-					Error:     &defs.ErrorItem{Message: msg},
-				})
-			}
+		accepted := turn.acceptCompletion(completion)
+		c.mu.Unlock()
+		if accepted {
+			turn.handleCompletion(completion)
 		}
-		select {
-		case turn.done <- turnErr:
-		default:
+	}
+}
+
+type codexCompletion struct {
+	decodeErr error
+	Turn      struct {
+		ID     string `json:"id"`
+		Status string `json:"status"`
+		Error  *struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	} `json:"turn"`
+}
+
+// 调用方持有会话锁，只接收本轮的首个终态。缺少 ID 的帧按协议错误处理。
+func (turn *activeCodexTurn) acceptCompletion(p codexCompletion) bool {
+	if turn.completionAccepted || (p.Turn.ID != "" && p.Turn.ID != turn.turnID) {
+		return false
+	}
+	turn.completionAccepted = true
+	return true
+}
+
+func (turn *activeCodexTurn) handleCompletion(p codexCompletion) {
+	var turnErr error
+	switch err := p.decodeErr; {
+	case err != nil:
+		turnErr = fmt.Errorf("invalid codex turn/completed: %w", err)
+	case p.Turn.ID == "":
+		turnErr = errors.New("missing codex turn/completed turn.id")
+	case p.Turn.Status == "completed":
+	case p.Turn.Status == "interrupted":
+		turnErr = context.Canceled
+	case p.Turn.Status == "failed":
+		msg := "codex turn failed"
+		if p.Turn.Error != nil && p.Turn.Error.Message != "" {
+			msg = p.Turn.Error.Message
 		}
+		turnErr = errors.New(msg)
+		if turn.callbacks.OnItem != nil {
+			_ = turn.callbacks.OnItem(context.Background(), &defs.Item{
+				ID:        defs.ItemID(defs.NewID("item")),
+				Kind:      defs.ItemKindError,
+				CreatedAt: time.Now().UnixMilli(),
+				Error:     &defs.ErrorItem{Message: msg},
+			})
+		}
+	default:
+		turnErr = fmt.Errorf("unexpected codex turn/completed status %q", p.Turn.Status)
+	}
+	select {
+	case turn.done <- turnErr:
+	default:
 	}
 }
 

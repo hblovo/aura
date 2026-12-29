@@ -48,6 +48,7 @@ type ServerOpt struct {
 	Runtime     runtime.Runtime
 	Workspace   workspace.Workspace
 	ModelHub    modelhub.ModelHub
+	Magpie      *modelhub.LocalMagpie
 }
 
 // NewServerOpt 构造服务端配置。
@@ -120,6 +121,11 @@ func (s *serverImpl) buildRouter() http.Handler {
 	mux := http.NewServeMux()
 	if s.opt.ModelHub != nil {
 		mux.HandleFunc("GET /api/v1/models/hub", s.withAuth(s.handleGetModelHub))
+		if s.opt.Magpie != nil {
+			for _, method := range []string{"GET", "POST", "DELETE"} {
+				mux.HandleFunc(method+" /api/v1/models/magpie", s.withAuth(s.handleMagpie))
+			}
+		}
 		mux.HandleFunc("PUT /api/v1/models/providers/{id}", s.withAuth(s.handleUpsertProvider))
 		mux.HandleFunc("DELETE /api/v1/models/providers/{id}", s.withAuth(s.handleDeleteProvider))
 		mux.HandleFunc("PUT /api/v1/models/routes/{id}", s.withAuth(s.handleUpsertRoute))

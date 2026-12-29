@@ -1,6 +1,8 @@
 // Package modelhub 提供 Aura 内置的多公司模型接入中心、预设目录、模型探测与自动容灾路由能力。
 package modelhub
 
+import "context"
+
 // ==================== 协议与公司预设契约 ====================
 
 // Protocol 标识模型供应商使用的上游 API 协议类型。
@@ -159,4 +161,39 @@ type TestResult struct {
 	LatencyMs  int64  `json:"latency_ms"`
 	ModelCount int    `json:"model_count,omitempty"`
 	Message    string `json:"message"`
+}
+
+// ==================== 本机 Magpie 网关 ====================
+
+type MagpieAction int
+
+const (
+	MagpieInspect MagpieAction = iota
+	MagpieConnect
+	MagpieStop
+	magpieRestore
+	magpieRefresh
+)
+
+type MagpieStatus struct {
+	Online     bool   `json:"online"`
+	Managed    bool   `json:"managed"`
+	Bundled    bool   `json:"bundled"`
+	Version    string `json:"version,omitempty"`
+	ProviderID string `json:"provider_id,omitempty"`
+	UpdatedAt  int64  `json:"updated_at,omitempty"`
+	ModelCount int    `json:"model_count"`
+	Empty      bool   `json:"empty,omitempty"`
+}
+
+// magpieRequest 由本机管理接口在用户查看、连接或停止网关时发送。
+type magpieRequest struct {
+	ctx    context.Context
+	action MagpieAction
+	reply  chan magpieResponse
+}
+
+type magpieResponse struct {
+	status MagpieStatus
+	err    error
 }

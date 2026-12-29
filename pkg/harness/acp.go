@@ -45,6 +45,8 @@ type ACPSessionOpt struct {
 	Args            []string
 	WorkspaceDir    string
 	ResumeSessionID string
+	// DisableTools 用于只接收文本材料的独立 Claude Code 评审。
+	DisableTools bool
 }
 
 // NewClaudeACPSessionOpt 使用本机安装的 Claude Agent SDK 适配器。
@@ -171,6 +173,7 @@ func (s *acpSessionImpl) openSession(ctx context.Context) error {
 	}
 	s.supportsImages = init.Caps.Prompt.Image
 	params = map[string]any{"cwd": s.opt.WorkspaceDir, "mcpServers": []any{}}
+	options := make(map[string]any)
 	if target := s.opt.ModelTarget; target != nil {
 		provider, err := s.opt.ModelHub.GetProviderForModel(*target)
 		if err != nil {
@@ -190,7 +193,18 @@ func (s *acpSessionImpl) openSession(ctx context.Context) error {
 			env[name] = target.Model
 		}
 		settings := map[string]any{"model": target.Model, "env": env, "apiKeyHelper": ""}
-		options := map[string]any{"model": target.Model, "env": env, "settings": settings, "settingsDelivery": "initialize"}
+		options["model"], options["env"] = target.Model, env
+		options["settings"], options["settingsDelivery"] = settings, "initialize"
+	}
+	if s.opt.DisableTools {
+		options["tools"] = []string{}
+		// 允许用户级路由和凭据，忽略项目与工作目录内的配置。
+		options["settingSources"] = []string{"user"}
+		options["strictMcpConfig"] = true
+		options["allowDangerouslySkipPermissions"] = false
+		options["persistSession"] = false
+	}
+	if len(options) > 0 {
 		params["_meta"] = map[string]any{"claudeCode": map[string]any{"options": options}}
 	}
 	var opened struct {

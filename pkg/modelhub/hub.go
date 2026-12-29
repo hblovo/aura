@@ -39,6 +39,8 @@ type ModelHub interface {
 	GetSnapshot() HubSnapshot
 	// UpsertProvider 新增或更新一个模型供应商配置并持久化到本地。
 	UpsertProvider(cfg ProviderConfig) (ProviderView, error)
+	// SyncLocalMagpie 在本机来源未被其他操作改写时更新目录，保留其余来源和当前选择。
+	SyncLocalMagpie(previous *ProviderView, catalog DiscoverResult) (ProviderView, error)
 	// DeleteProvider 删除指定模型供应商，并同步清理失效路由与激活状态。
 	DeleteProvider(id string) error
 	// UpsertRoute 新增或更新一个自动容灾路由组。
@@ -180,6 +182,10 @@ func (h *modelHubImpl) UpsertProvider(cfg ProviderConfig) (ProviderView, error) 
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
+	return h.upsertProviderLocked(cfg)
+}
+
+func (h *modelHubImpl) upsertProviderLocked(cfg ProviderConfig) (ProviderView, error) {
 	normalized, err := h.normalizeProviderLocked(cfg)
 	if err != nil {
 		return ProviderView{}, err
@@ -853,50 +859,6 @@ func buildProtocolClient(p ProviderConfig, modelID string) (agent.ModelClient, e
 	}
 }
 
-// getLocalMagpieURL 读取用户选定的端口，并通过网关公开的身份接口确认本机服务。
-func getLocalMagpieURL(ctx context.Context, timeout time.Duration) (string, error) {
-	configDir := os.Getenv("XDG_CONFIG_HOME")
-	if configDir == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return "", err
-		}
-		configDir = filepath.Join(home, ".config")
-	}
-	settings := struct {
-		Port int `json:"port"`
-	}{Port: 3425}
-	data, err := os.ReadFile(filepath.Join(configDir, "magpie", "settings.json"))
-	if err == nil {
-		if err := json.Unmarshal(data, &settings); err != nil {
-			return "", fmt.Errorf("无法读取 Magpie 端口: %w", err)
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", err
-	}
-	if settings.Port < 1 || settings.Port > 65535 {
-		return "", fmt.Errorf("Magpie 端口无效: %d", settings.Port)
-	}
-	origin := fmt.Sprintf("http://127.0.0.1:%d", settings.Port)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, origin+"/api/hello", nil)
-	if err != nil {
-		return "", err
-	}
-	client := &http.Client{Timeout: timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", fmt.Errorf("无法连接本机 Magpie，请确认网关已启动: %w", err)
-	}
-	defer resp.Body.Close()
-	var hello struct {
-		Name string `json:"name"`
-	}
-	if resp.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(resp.Body, 8192)).Decode(&hello) != nil || hello.Name != "magpie" {
-		return "", fmt.Errorf("端口 %d 未返回 Magpie 网关标识", settings.Port)
-	}
-	return origin + "/v1", nil
-}
-
 func probeUpstreamModels(ctx context.Context, timeout time.Duration, protocol Protocol, baseURL, apiKey string) (DiscoverResult, error) {
 	client := &http.Client{
 		Timeout: timeout,
@@ -985,8 +947,9 @@ func probeUpstreamModels(ctx context.Context, timeout time.Duration, protocol Pr
 	default:
 		var parsed struct {
 			Data []struct {
-				ID         string `json:"id"`
-				InputLimit int    `json:"max_input_tokens"`
+				ID            string `json:"id"`
+				ContextWindow int    `json:"context_window"`
+				InputLimit    int    `json:"max_input_tokens"`
 			} `json:"data"`
 		}
 		if err := json.Unmarshal(body, &parsed); err != nil {
@@ -998,6 +961,9 @@ func probeUpstreamModels(ctx context.Context, timeout time.Duration, protocol Pr
 			id := strings.TrimSpace(m.ID)
 			if id != "" {
 				models = append(models, id)
+				if m.InputLimit <= 0 {
+					m.InputLimit = m.ContextWindow
+				}
 				if m.InputLimit > 0 {
 					limits[id] = m.InputLimit
 				}

@@ -1035,6 +1035,66 @@
     } catch (err) { status.textContent = extractErr(err); }
   }
 
+  let magpieBusy = false;
+  let magpieStatus;
+  let magpieMessage = "";
+  let magpieTimer;
+
+  function paintMagpie() {
+    const panel = $("magpieGateway");
+    if (!panel) return;
+    const state = magpieStatus;
+    const connect = $("connectMagpie");
+    const stop = $("stopMagpie");
+    const label = $("magpieState");
+    label.classList.toggle("ok", !!state?.online);
+    label.textContent = !state ? "未连接" : state.online
+      ? (state.managed ? "内置网关运行中" : state.provider_id ? "复用本机实例" : "已检测到本机实例")
+      : state.bundled ? "内置网关待启动" : "未检测到网关";
+    $("magpieInfo").textContent = magpieMessage || (state?.provider_id
+      ? `已同步 ${state.model_count} 个模型` + (state.online ? " · 在下方选择并启用" : " · 当前离线")
+      : "优先复用本机网关，连接后保留当前模型");
+    $("magpieVersion").textContent = state?.version ? "v" + state.version : "";
+    stop.hidden = !state?.managed;
+    connect.disabled = stop.disabled = magpieBusy;
+    connect.textContent = state?.online && (state.provider_id || state.empty) ? "同步模型" : "连接 Magpie";
+  }
+
+  async function updateMagpie(method = "GET") {
+    if (magpieBusy || !$("magpieGateway") || activeTab !== "providers" || !$("modelHubDialog").open) return;
+    clearTimeout(magpieTimer);
+    magpieBusy = true;
+    const focus = method !== "GET" && $("magpieGateway").contains(document.activeElement);
+    if (method !== "GET") magpieMessage = method === "POST" ? "正在连接并同步模型…" : "正在停止内置网关…";
+    paintMagpie();
+    try {
+      const state = await api("/api/v1/models/magpie", {method});
+      if (method !== "GET" || state.online !== magpieStatus?.online) magpieMessage = "";
+      magpieStatus = state;
+      if (state.empty) magpieMessage = "目录为空，请在 Magpie 中启用模型后重新同步。已保存的模型不变。";
+      const changed = state.provider_id && state.updated_at !== providerById(state.provider_id)?.updated_at;
+      if (!state.empty && (method === "POST" || changed)) {
+        magpieMessage = "";
+        hubState = await api("/api/v1/models/hub");
+        updateToolbarAndComposer();
+        if (activeTab === "providers" && $("modelHubDialog").open) renderHubViews();
+      }
+    } catch (err) {
+      if (method === "GET") magpieStatus = null;
+      magpieMessage = extractErr(err);
+    } finally {
+      magpieBusy = false;
+      paintMagpie();
+      if (activeTab === "providers" && $("modelHubDialog").open && $("magpieGateway")) {
+        if (focus && (document.activeElement === document.body || document.activeElement === $("modelHubDialog"))) {
+          $("connectMagpie").focus({preventScroll:true});
+        }
+        magpieTimer = setTimeout(updateMagpie, 10000);
+      }
+    }
+  }
+
+
   function renderProvidersPane() {
     const pane = $("hubPaneProviders");
     if (!pane || !hubState) return;
@@ -1046,6 +1106,17 @@
 
     pane.innerHTML = `
       <div class="hub-scroll-pane">
+        ${hubState.can_manage_secrets ? `<section class="magpie-gateway" id="magpieGateway" aria-label="Magpie 网关">
+          ${window.renderCompanyLogo("magpie", 28)}
+          <div class="qs-body">
+            <div class="magpie-heading"><strong>Magpie</strong><small id="magpieVersion"></small><span class="status-chip" id="magpieState"></span></div>
+            <p id="magpieInfo" role="status"></p>
+          </div>
+          <div class="magpie-actions">
+            <button type="button" class="hub-btn" id="stopMagpie" hidden>停止内置网关</button>
+            <button type="button" class="hub-btn primary" id="connectMagpie">连接 Magpie</button>
+          </div>
+        </section>` : ""}
         <div class="quickstart-card">
           <div class="quickstart-head">
             <span>快速上手 · 已完成 ${(step1Done ? 1 : 0) + (step2Done ? 1 : 0)}/2</span>
@@ -1057,7 +1128,6 @@
               <strong>添加模型来源</strong>
               <p>${step1Done ? `已接入 ${providers.length} 家供应商，共 ${hubState.total_models} 个模型可用` : "在星系视图或下方点击任意 AI 公司，填入密钥即可秒级接入"}</p>
             </div>
-            ${hubState.can_manage_secrets ? `<button type="button" class="hub-btn" data-quick-preset="magpie">连接 Magpie</button>` : ""}
             <button type="button" class="hub-btn" id="qsGotoGalaxy">从星系接入</button>
           </div>
           <div class="qs-step">
@@ -1124,6 +1194,12 @@
       </div>
     `;
 
+    if ($("magpieGateway")) {
+      $("connectMagpie").onclick = () => updateMagpie("POST");
+      $("stopMagpie").onclick = () => updateMagpie("DELETE");
+      paintMagpie();
+      updateMagpie();
+    }
     const gotoGalaxy = $("qsGotoGalaxy");
     if (gotoGalaxy) gotoGalaxy.onclick = () => switchHubTab("galaxy");
     const openRouting = $("qsOpenRoutingBtn");

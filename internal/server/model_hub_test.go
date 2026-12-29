@@ -56,12 +56,35 @@ func TestServerModelHubLifecycle(t *testing.T) {
 
 	opt := NewServerOpt("127.0.0.1:0", "tok", rt)
 	opt.ModelHub = hub
+	opt.Magpie = modelhub.NewLocalMagpie(modelhub.LocalMagpieOpt{Hub: hub})
 	srv, err := NewServer(opt)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
+
+	for _, tc := range []struct {
+		name, method, remote, token, forwarded string
+		status                                 int
+	}{
+		{"missing token", "GET", "127.0.0.1:3000", "", "", 401},
+		{"LAN connect", "POST", "192.0.2.1:3100", "tok", "", 403},
+		{"LAN stop", "DELETE", "192.0.2.1:3100", "tok", "", 403},
+		{"proxy connect", "POST", "127.0.0.1:3000", "tok", "192.0.2.1", 403},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, "/api/v1/models/magpie", nil)
+			req.RemoteAddr = tc.remote
+			req.Header.Set("Authorization", "Bearer "+tc.token)
+			req.Header.Set("X-Forwarded-For", tc.forwarded)
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, req)
+			if rec.Code != tc.status {
+				t.Fatalf("status %d, want %d", rec.Code, tc.status)
+			}
+		})
+	}
 
 	doReq := func(method, path string, body any) *http.Response {
 		t.Helper()

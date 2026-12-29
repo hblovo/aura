@@ -905,3 +905,25 @@
 }
 
 .wire-orbit { fill: none; stroke: url(#pairSpectrum); stroke-width: 1; opacity: .55; }
+
+.magpie-gateway {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--panel);
+}
+.magpie-gateway .qs-body { flex: 1 1 182px; overflow-wrap: anywhere; }
+.magpie-heading, .magpie-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+}
+.magpie-heading small { font-size: 11px; color: var(--secondary); }
+.magpie-actions { margin-left: auto; }
+.magpie-actions [hidden] { display: none; }
+.provider-model-sel { min-width: 0; }

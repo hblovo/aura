@@ -31,6 +31,14 @@ func main() {
 	}
 
 	switch os.Args[1] {
+	case "develop":
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		err := runDevelop(ctx, os.Args[2:], os.Stderr)
+		stop()
+		if err != nil && !errors.Is(err, flag.ErrHelp) {
+			fmt.Fprintln(os.Stderr, "aura develop:", err)
+			os.Exit(1)
+		}
 	case "plugin":
 		if err := runPluginCommand(os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -64,6 +72,7 @@ func main() {
 
 func printUsage() {
 	fmt.Println("Aura — One Agent. Any Device. Anywhere.")
+	fmt.Println(`  aura develop [--test "go test -count=1 ./..."] "<task>"   Codex edits, Aura tests, Claude Code reviews`)
 	fmt.Println("  aura serve [--addr 127.0.0.1:8790] [--token <secret> | --no-local-auth]   Start runtime server with embedded mobile PWA")
 	fmt.Println("  aura plugin install [--ref <ref>] [--path <subdir>] <dir|git-url>  Install a native agent plugin")
 	fmt.Println("  aura plugin update <plugin-id>                                     Update an installed plugin with rollback")
@@ -265,6 +274,14 @@ func runServe(args []string) error {
 	srvOpt.LocalNoAuth = *localNoAuth
 	srvOpt.Workspace = ws
 	srvOpt.ModelHub = hub
+	executable, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	gateway := modelhub.NewLocalMagpie(modelhub.LocalMagpieOpt{
+		Hub: hub, Binary: filepath.Join(filepath.Dir(executable), "libexec", "magpie"),
+	})
+	srvOpt.Magpie = gateway
 	srv, err := server.NewServer(srvOpt)
 	if err != nil {
 		return err
@@ -275,6 +292,11 @@ func runServe(args []string) error {
 	runCtx, cancelRun := context.WithCancel(sigCtx)
 	defer cancelRun()
 
+	gatewayDone := make(chan struct{})
+	go func() {
+		defer close(gatewayDone)
+		gateway.Run(runCtx)
+	}()
 	rtDone := make(chan error, 1)
 	go func() { rtDone <- rt.Run(runCtx) }()
 
@@ -319,6 +341,7 @@ func runServe(args []string) error {
 			}
 		}
 	}
+	<-gatewayDone
 	return firstErr
 }
 

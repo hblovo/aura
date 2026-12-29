@@ -18,6 +18,8 @@ Run Aura in a workspace to share live conversations, streaming replies, tool app
 
 The native agent supports layered instructions, skills, shared memory, hooks and MCP tools over stdio, HTTP or SSE. See the [extension guide](design/native-extensions.md).
 
+For local development, [`aura develop`](docs/develop.md) lets Codex edit a Git checkout, runs your tests, and asks Claude Code to review each passing patch independently.
+
 ## Quick start
 
 From the repository root with Go 1.27.4 or later, run
@@ -29,6 +31,8 @@ go run ./cmd/aura serve
 Open the **Open PWA** link printed in the terminal. Keep the link private because it contains the workspace access token. On a fresh setup, send a message to try the built-in demo without an API key.
 
 For a live model, set `AURA_API_KEY` before starting Aura. Use `AURA_BASE_URL` and `AURA_MODEL` to select an OpenAI-compatible endpoint and model.
+
+The [Aura + Magpie bundle](docs/magpie.md) includes a local model gateway. Open **模型星系 → 模型来源 → 连接 Magpie** on the host computer to import its models without changing the active model.
 
 ## 项目与使用说明
 

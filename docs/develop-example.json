@@ -1,0 +1,34 @@
+{
+  "base": "ea466e86daf96b23058d1628fbe987b59ff6d208",
+  "task": "修复 Aura 的 Codex app-server 轮次结束判定。当前 pkg/harness/codex.go 将远端主动中断、缺失状态以及未知状态都当作成功。仅 completed 可成功，interrupted 应能通过 errors.Is(err, context.Canceled) 识别，failed 仍传递服务端错误并保留错误事件，其余异常需返回普通错误。保留本地超时取消的语义。只改 pkg/harness/codex.go 和 codex_test.go，用现有 stdio 子进程驱动针对公开 RunTurn 补表驱动回归。请直接实现，勿提交、勿修改其他文件。 补充验收条件：同一 Codex 会话连续执行两轮时，上一轮迟到或重复的 turn/completed 通知不能结束或污染下一轮，必须用本轮 turn/start 返回的 turn.id 核对结束事件。要考虑 turn/start 响应与紧接的通知由同一读循环读到、调用方尚未拿到 ID 的情况，不可丢失正确终态。保持真实协议，更新子进程帧中的 ID，增加连续两轮收到迟到终态仍只采纳本轮结论的公开回归测试。",
+  "test": "go test -race -count=1 ./pkg/harness",
+  "rounds": [
+    {
+      "source": "patch",
+      "develop_ms": 32,
+      "test_ms": 4166,
+      "review_ms": 16883,
+      "patch_sha256": "c10e41aad2ce4f16403497bfb1bc5c3e94d18bdc636a9e6a633f02c913e0da97",
+      "test_exit": 0,
+      "review": {
+        "verdict": "changes_requested",
+        "findings": [
+          "pkg/harness/codex.go:730-760（turn/completed 处理）及 pkg/harness/codex_test.go 的 TestCodexTurnCompletion：实现仍未解析或用 params.turn.id 核对结束事件，也没有处理 turn/start 响应后、调用方尚未记录 turn.id 时紧随到达的终态。可复现条件：同一会话连续调用两次 RunTurn，第一轮的迟到或重复 turn/completed 在第二轮开始后到达；当前 handleNotification 会把它写入本轮 turnState.done，使第二轮被旧终态提前结束，旧 failed 还会污染本轮结果。若仅在调用方拿到 ID 后简单丢弃不匹配通知，又会丢失紧跟 start 响应到达的本轮正确终态。修复建议：在通知读取/会话状态层按本轮 turn.id 匹配终态，忽略迟到或重复的其他轮次事件，并缓存在 ID 建立前到达的合法终态，待 start 响应确认后交付；测试子进程的完成帧应携带对应 turn.id，并增加同一公开 RunTurn 会话连续两轮、注入上一轮迟到及重复终态的回归，断言只采纳本轮结论。"
+        ]
+      }
+    },
+    {
+      "source": "codex",
+      "develop_ms": 550174,
+      "test_ms": 3112,
+      "review_ms": 86117,
+      "patch_sha256": "d59591f69017505ddd7cb431ab80457e52607c66d13ef4ce7604016aac10c7e0",
+      "test_exit": 0,
+      "review": {
+        "verdict": "approve",
+        "findings": []
+      }
+    }
+  ],
+  "approved": true
+}
