@@ -48,7 +48,7 @@ spec:
         - secretRef:
             name: aura-model
             optional: true
-        image: ghcr.io/hblovo/aura@sha256:862323c49c7db49379f301967af8acbc53d443fc7392ee9b680495ab28d51165
+        image: ghcr.io/hblovo/aura@sha256:8c034091b3bbf703030670f5bfad861f26a04094d839b9ceacc068065ac84da6
         livenessProbe:
           httpGet:
             path: /api/v1/health
