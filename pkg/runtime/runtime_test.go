@@ -248,10 +248,16 @@ func TestRuntimeConcurrentListAndFirstSubmit(t *testing.T) {
 }
 
 type fakeExternalHarness struct {
+	engine   harness.ID
 	threadID string
 }
 
-func (f *fakeExternalHarness) GetHarnessID() harness.ID  { return harness.IDCodex }
+func (f *fakeExternalHarness) GetHarnessID() harness.ID {
+	if f.engine != "" {
+		return f.engine
+	}
+	return harness.IDCodex
+}
 func (f *fakeExternalHarness) GetNativeThreadID() string { return f.threadID }
 func (f *fakeExternalHarness) Steer(_ context.Context, _ string) error {
 	return harness.ErrSteerUnsupported
@@ -271,7 +277,7 @@ func (f *fakeExternalHarness) RunTurn(ctx context.Context, prompt string, cb har
 			ID:        msgID,
 			Kind:      defs.ItemKindMessage,
 			CreatedAt: time.Now().UnixMilli(),
-			Message:   &defs.Message{Role: defs.RoleAssistant, Text: "external reply for " + prompt},
+			Message:   &defs.Message{Role: defs.RoleAssistant, Text: "external reply for " + cb.Handoff + prompt},
 		})
 	}
 	return nil
@@ -635,7 +641,7 @@ func TestConversationExecutionSwitch(t *testing.T) {
 			}
 			opt := NewRuntimeOpt(&riskyModel{}, ws, store)
 			opt.HarnessFactories[engine] = func(_, resume string) (harness.ExternalSession, error) {
-				return &fakeExternalHarness{threadID: resume}, nil
+				return &fakeExternalHarness{engine: engine, threadID: resume}, nil
 			}
 			start := func() (Runtime, func()) {
 				rt, err := NewRuntime(opt)

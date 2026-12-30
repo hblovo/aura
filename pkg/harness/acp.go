@@ -30,6 +30,8 @@ type acpSessionImpl struct {
 	cancelTurn       context.CancelFunc
 	process          *acpProcess
 	supportsImages   bool
+	model            string
+	contextFile      string
 	effortConfigID   string
 	supportedEfforts []string
 	defaultEffort    string
@@ -107,11 +109,14 @@ func (s *acpSessionImpl) RunTurn(ctx context.Context, prompt string, callbacks T
 			return err
 		}
 		setupCtx, endSetup := context.WithTimeout(ctx, 30*time.Second)
-		err = s.openSession(setupCtx)
+		err = s.openSession(setupCtx, callbacks)
 		endSetup()
 		if err != nil {
 			return err
 		}
+	}
+	if callbacks.OnModel != nil && s.model != "" {
+		callbacks.OnModel(s.model)
 	}
 	turn := acpTurn{sessionID: s.GetNativeThreadID(), callbacks: callbacks, tools: make(map[string]acpTool)}
 	if s.effortConfigID != "" {
@@ -137,8 +142,35 @@ func (s *acpSessionImpl) RunTurn(ctx context.Context, prompt string, callbacks T
 	for _, image := range callbacks.Images {
 		content = append(content, map[string]string{"type": "image", "mimeType": image.MediaType, "data": image.Data})
 	}
+	if s.contextFile != "" {
+		// 用户正文不进命令行。每次独占创建，完成、中断和错误都清理本轮资料。
+		file, err := os.OpenFile(s.contextFile, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err != nil {
+			return err
+		}
+		defer os.Remove(s.contextFile)
+		defer os.Remove(s.contextFile + ".sent")
+		output := map[string]string{
+			"hookEventName":     "UserPromptSubmit",
+			"additionalContext": strings.TrimSpace(callbacks.Instructions + "\n\n" + callbacks.Handoff),
+		}
+		writeErr := json.NewEncoder(file).Encode(map[string]any{"hookSpecificOutput": output})
+		if err := errors.Join(writeErr, file.Close()); err != nil {
+			return err
+		}
+	}
 	params := map[string]any{"sessionId": turn.sessionID, "prompt": content}
-	if err = s.process.request(ctx, "session/prompt", params, &result, &turn); err != nil {
+	err = s.process.request(ctx, "session/prompt", params, &result, &turn)
+	if s.contextFile != "" {
+		if _, readErr := os.Stat(s.contextFile + ".sent"); readErr == nil {
+			if callbacks.Handoff != "" && callbacks.OnHandoff != nil {
+				callbacks.OnHandoff()
+			}
+		} else if err == nil {
+			return errors.New("Claude Code 未读取本轮上下文，请检查 UserPromptSubmit Hook 是否启用；请核对本轮结果，未自动重发")
+		}
+	}
+	if err != nil {
 		return err
 	}
 	if err = turn.flushMessage(ctx); err != nil {
@@ -154,7 +186,7 @@ func (s *acpSessionImpl) RunTurn(ctx context.Context, prompt string, callbacks T
 	}
 }
 
-func (s *acpSessionImpl) openSession(ctx context.Context) error {
+func (s *acpSessionImpl) openSession(ctx context.Context, callbacks TurnCallbacks) error {
 	var init struct {
 		Version int `json:"protocolVersion"`
 		Caps    struct {
@@ -174,6 +206,21 @@ func (s *acpSessionImpl) openSession(ctx context.Context) error {
 	s.supportsImages = init.Caps.Prompt.Image
 	params = map[string]any{"cwd": s.opt.WorkspaceDir, "mcpServers": []any{}}
 	options := make(map[string]any)
+	settings := map[string]any{}
+	if callbacks.Instructions != "" || callbacks.Handoff != "" {
+		if s.opt.HarnessID != IDClaudeCode {
+			return errors.New("此 ACP 引擎不支持独立上下文交接")
+		}
+		// Claude 恢复会话时沿用原系统提示。只给本次 SDK 会话附加逐轮上下文，不写用户配置。
+		dir, err := os.MkdirTemp("", "aura-context-")
+		if err != nil {
+			return err
+		}
+		s.contextFile = filepath.Join(dir, "input.json")
+		path := "'" + strings.ReplaceAll(s.contextFile, "'", `'\''`) + "'"
+		hook := map[string]string{"type": "command", "command": "/bin/cat " + path + " && /bin/mv " + path + " " + path + ".sent"}
+		settings["hooks"] = map[string]any{"UserPromptSubmit": []any{map[string]any{"hooks": []any{hook}}}}
+	}
 	if target := s.opt.ModelTarget; target != nil {
 		provider, err := s.opt.ModelHub.GetProviderForModel(*target)
 		if err != nil {
@@ -192,8 +239,10 @@ func (s *acpSessionImpl) openSession(ctx context.Context) error {
 		for _, name := range []string{"ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_FABLE_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "CLAUDE_CODE_SUBAGENT_MODEL"} {
 			env[name] = target.Model
 		}
-		settings := map[string]any{"model": target.Model, "env": env, "apiKeyHelper": ""}
+		settings["model"], settings["env"], settings["apiKeyHelper"] = target.Model, env, ""
 		options["model"], options["env"] = target.Model, env
+	}
+	if len(settings) > 0 {
 		options["settings"], options["settingsDelivery"] = settings, "initialize"
 	}
 	if s.opt.DisableTools {
@@ -208,7 +257,10 @@ func (s *acpSessionImpl) openSession(ctx context.Context) error {
 		params["_meta"] = map[string]any{"claudeCode": map[string]any{"options": options}}
 	}
 	var opened struct {
-		ID      string            `json:"sessionId"`
+		ID     string `json:"sessionId"`
+		Models struct {
+			Current string `json:"currentModelId"`
+		} `json:"models"`
 		Configs []json.RawMessage `json:"configOptions"`
 	}
 	method := "session/new"
@@ -232,6 +284,10 @@ func (s *acpSessionImpl) openSession(ctx context.Context) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.model = opened.Models.Current
+	if s.opt.ModelTarget != nil {
+		s.model = s.opt.ModelTarget.Model
+	}
 	s.effortConfigID = ""
 	s.supportedEfforts = nil
 	for _, raw := range opened.Configs {
@@ -242,7 +298,13 @@ func (s *acpSessionImpl) openSession(ctx context.Context) error {
 			CurrentValue string
 			Options      []struct{ Value string }
 		}
-		if json.Unmarshal(raw, &config) != nil || config.Type != "select" || config.Category != "thought_level" {
+		if json.Unmarshal(raw, &config) != nil {
+			continue
+		}
+		if (config.Category == "model" || config.ID == "model") && s.model == "" {
+			s.model = config.CurrentValue
+		}
+		if config.Type != "select" || config.Category != "thought_level" {
 			continue
 		}
 		s.effortConfigID = config.ID
@@ -253,7 +315,6 @@ func (s *acpSessionImpl) openSession(ctx context.Context) error {
 			}
 			s.supportedEfforts = append(s.supportedEfforts, option.Value)
 		}
-		break
 	}
 	return nil
 }
@@ -289,6 +350,10 @@ func (s *acpSessionImpl) stopProcess() {
 		p.stdout.Close()
 		<-p.exited
 		s.process = nil
+	}
+	if s.contextFile != "" {
+		_ = os.Remove(filepath.Dir(s.contextFile))
+		s.contextFile = ""
 	}
 }
 

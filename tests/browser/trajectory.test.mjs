@@ -44,7 +44,7 @@ async function seedHistory(dir) {
   item('turn_three', 'tool_call', { name: 'pending_tool', call_id: 'pending', arguments: {} });
   await stream('sess_test', items);
   await stream('sess_test_turns', [
-    { turn_id: 'turn_one', status: 'completed', started_at: baseTime, first_token_at: baseTime + 250, updated_at: baseTime + 5500 },
+    { turn_id: 'turn_one', harness_id: 'codex', provider_name: 'Magpie', model: 'codex/gpt-6.3-astra', status: 'completed', started_at: baseTime, first_token_at: baseTime + 250, updated_at: baseTime + 5500 },
     { turn_id: 'turn_two', status: 'failed', started_at: baseTime + 5400, updated_at: baseTime + 5900, error: '读取失败' },
     { turn_id: 'turn_three', status: 'running', started_at: baseTime + 5900, updated_at: baseTime + 5900 },
   ]);
@@ -87,6 +87,27 @@ test('在真实 Runtime 中按轮回看、重连并恢复阅读位置', async (t
     ? await webkit.launch()
     : await chromium.launch({ executablePath: process.env.AURA_CHROMIUM_PATH });
   t.after(() => browser.close());
+  await t.test('历史回复显示当轮引擎和模型，切换和刷新不改写来源', async t => {
+    const page = await browser.newPage({viewport:{width:390,height:844},hasTouch:true});
+    t.after(()=>page.close());
+    page.setDefaultTimeout(4500);
+    const branch = await (await page.request.post(url+'/api/v1/conversations/conv_test/branches',{data:{through_turn_id:'turn_one'}})).json();
+    t.after(()=>fetch(url+'/api/v1/conversations/'+branch.id,{method:'DELETE'}));
+    await page.goto(url);
+    await page.waitForFunction(id => sessionStorage.getItem('aura.selected')===id,branch.id);
+    const msg = page.locator('#chat-turn-turn_one .msg.assistant').last();
+    await msg.waitFor();
+    const label = () => msg.evaluate(el => getComputedStyle(el,'::before').content);
+    assert.match(await label(),/Codex · 选用 codex\/gpt-6.3-astra · Magpie/);
+    await page.locator('#promptInput').fill('新一轮使用内置引擎');
+    await page.locator('#sendBtn').tap();
+    const latest = page.locator('#timeline .msg.assistant').filter({hasText:'Aura Demo'}).last();
+    await latest.waitFor();
+    await page.reload();
+    await latest.waitFor();
+    assert.match(await label(),/Codex · 选用 codex\/gpt-6.3-astra · Magpie/);
+    assert.match(await latest.evaluate(el=>getComputedStyle(el,'::before').content),/Aura/);
+  });
   for (const width of [390,1280]) await t.test(width + 'px 压缩后重启续聊，回退恢复提问与附件并可重新发送', async t => {
     const page = await browser.newPage({viewport:{width,height:850}});
     t.after(() => page.close());

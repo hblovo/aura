@@ -103,6 +103,12 @@ const (
 
 // TurnRecord 记录轮次的启动、首字与终态，供重启恢复与运行记录展示。
 type TurnRecord struct {
+	// ThreadSynced 表示本会话的原生线程已收到截至该轮的有效上下文，分支不继承。
+	ThreadSynced    bool       `json:"thread_synced,omitempty"`
+	HarnessID       string     `json:"harness_id,omitempty"`
+	Model           string     `json:"model,omitempty"`
+	ProviderID      string     `json:"provider_id,omitempty"`
+	ProviderName    string     `json:"provider_name,omitempty"`
 	Compaction      bool       `json:"compaction,omitempty"`
 	TurnID          TurnID     `json:"turn_id"`
 	InputID         string     `json:"input_id,omitempty"`

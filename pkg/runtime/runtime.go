@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 	"sync"
@@ -137,7 +138,9 @@ type ConversationMeta struct {
 	HarnessID        harness.ID            `json:"harness_id,omitempty"`
 	ModelTarget      *modelhub.RouteTarget `json:"model_target,omitempty"`
 	NativeThreadID   string                `json:"native_thread_id,omitempty"`
-	CreatedAt        int64                 `json:"created_at"`
+	// 暂存非活动引擎的线程，切回时取走。分支不继承任何线程。
+	DormantThreads map[harness.ID]string `json:"dormant_threads,omitempty"`
+	CreatedAt      int64                 `json:"created_at"`
 }
 
 type runtimeConversation struct {
@@ -300,7 +303,18 @@ func (r *runtimeImpl) SetConversationExecution(ctx context.Context, id defs.Conv
 	if state.Status != session.StatusIdle {
 		return errors.New("请等待当前任务结束后切换配置")
 	}
-	next.HarnessID, next.NativeThreadID, next.ModelTarget = engine, "", nil
+	if engine != next.HarnessID {
+		next.DormantThreads = maps.Clone(next.DormantThreads)
+		if next.NativeThreadID != "" {
+			if next.DormantThreads == nil {
+				next.DormantThreads = make(map[harness.ID]string)
+			}
+			next.DormantThreads[next.HarnessID] = next.NativeThreadID
+		}
+		next.NativeThreadID = next.DormantThreads[engine]
+		delete(next.DormantThreads, engine)
+	}
+	next.HarnessID, next.ModelTarget = engine, nil
 	if target != nil {
 		pinned := *target
 		next.ModelTarget = &pinned
@@ -345,7 +359,7 @@ func (r *runtimeImpl) UpdateConversation(ctx context.Context, id defs.Conversati
 	if pinned != nil {
 		next.Pinned = *pinned
 	}
-	if next == rec.meta {
+	if next.Title == rec.meta.Title && next.Pinned == rec.meta.Pinned {
 		return nil
 	}
 	return r.saveConversationMeta(ctx, rec, next)
@@ -424,6 +438,7 @@ func (r *runtimeImpl) GetConversation(ctx context.Context, id defs.ConversationI
 }
 
 func (meta ConversationMeta) copyForClient() ConversationMeta {
+	meta.DormantThreads = nil
 	if meta.ModelTarget != nil {
 		target := *meta.ModelTarget
 		meta.ModelTarget = &target

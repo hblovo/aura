@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -31,6 +32,7 @@ func TestACPAdapterProcess(t *testing.T) {
 	chunk := func(text string) {
 		notify(map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": text}})
 	}
+	var hook string
 	var promptID json.RawMessage
 	var input string
 	effort := "default"
@@ -39,6 +41,25 @@ func TestACPAdapterProcess(t *testing.T) {
 		var msg rpcEnvelope
 		if json.Unmarshal(lines.Bytes(), &msg) != nil {
 			os.Exit(3)
+		}
+		if (msg.Method == "session/new" || msg.Method == "session/load") && os.Getenv("AURA_TEST_HOOK") != "" {
+			var p struct {
+				Meta struct {
+					ClaudeCode struct {
+						Options struct {
+							Settings struct {
+								Hooks struct {
+									UserPromptSubmit []struct{ Hooks []struct{ Command string } }
+								}
+							}
+						}
+					}
+				} `json:"_meta"`
+			}
+			if json.Unmarshal(msg.Params, &p) != nil {
+				os.Exit(14)
+			}
+			hook = p.Meta.ClaudeCode.Options.Settings.Hooks.UserPromptSubmit[0].Hooks[0].Command
 		}
 		switch msg.Method {
 		case "initialize":
@@ -69,6 +90,28 @@ func TestACPAdapterProcess(t *testing.T) {
 			}
 			promptID = msg.ID
 			input = params.Prompt[0].Text
+			if hook != "" {
+				if input != "original" || len(params.Prompt) != 1 || strings.Contains(hook, "history") {
+					os.Exit(15)
+				}
+				parts := strings.Split(hook, "'")
+				if len(parts) < 3 {
+					os.Exit(16)
+				}
+				path := parts[1]
+				data, err := os.ReadFile(path)
+				var output struct {
+					HookSpecificOutput struct{ AdditionalContext string }
+				}
+				if err != nil || json.Unmarshal(data, &output) != nil || output.HookSpecificOutput.AdditionalContext != "rules\n\nhistory" {
+					os.Exit(17)
+				}
+				if os.Getenv("AURA_TEST_HOOK") == "read" && os.Rename(path, path+".sent") != nil {
+					os.Exit(18)
+				}
+				reply(msg.ID, map[string]string{"stopReason": "end_turn"})
+				continue
+			}
 			if input == "image-test" {
 				if len(params.Prompt) != 2 || params.Prompt[1].Type != "image" || params.Prompt[1].Data != "YWJj" || params.Prompt[1].MimeType != "image/png" {
 					os.Exit(13)
@@ -233,6 +276,40 @@ func TestACPImageInput(t *testing.T) {
 			err = s.RunTurn(ctx, "image-test", TurnCallbacks{Images: []defs.InputImage{{MediaType: "image/png", Data: "YWJj"}}})
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("image prompt: %v", err)
+			}
+		})
+	}
+}
+
+func TestClaudeHandoff(t *testing.T) {
+	t.Setenv("AURA_TEST_ACP", "1")
+	for _, tc := range []struct{ name, resume, hook string }{
+		{"new", "", "read"}, {"restored", "native-session", "read"}, {"hook disabled", "native-session", "skip"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("AURA_TEST_HOOK", tc.hook)
+			opt := NewClaudeACPSessionOpt(t.TempDir(), tc.resume)
+			opt.Command = os.Args[0]
+			opt.Args = []string{"-test.run=^TestACPAdapterProcess$"}
+			s, err := NewACPSession(opt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+			defer cancel()
+			for i := 0; i < 2; i++ {
+				accepted := false
+				err = s.RunTurn(ctx, "original", TurnCallbacks{Instructions: "rules", Handoff: "history", OnHandoff: func() { accepted = true }})
+				if tc.hook == "skip" {
+					if err == nil || !strings.Contains(err.Error(), "UserPromptSubmit") || accepted {
+						t.Fatalf("unread handoff: %t %v", accepted, err)
+					}
+					return
+				}
+				if err != nil || !accepted {
+					t.Fatalf("delivery=%t, err=%v", accepted, err)
+				}
 			}
 		})
 	}

@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -18,6 +19,9 @@ type forkTestHarness struct{ fakeExternalHarness }
 func (f *forkTestHarness) RunTurn(ctx context.Context, prompt string, cb harness.TurnCallbacks) error {
 	if f.threadID == "" {
 		f.threadID = defs.NewID("thread")
+	}
+	if prompt == "fail-before-delivery" {
+		return errors.New("delivery failed")
 	}
 	return f.fakeExternalHarness.RunTurn(ctx, prompt, cb)
 }
@@ -36,8 +40,10 @@ func TestForkConversationExternalContext(t *testing.T) {
 				t.Fatal(err)
 			}
 			opt := NewRuntimeOpt(echoModel{}, ws, store)
-			opt.HarnessFactories[engine] = func(_, resume string) (harness.ExternalSession, error) {
-				return &forkTestHarness{fakeExternalHarness{threadID: resume}}, nil
+			for _, id := range []harness.ID{harness.IDCodex, harness.IDClaudeCode} {
+				opt.HarnessFactories[id] = func(_, resume string) (harness.ExternalSession, error) {
+					return &forkTestHarness{fakeExternalHarness{engine: id, threadID: resume}}, nil
+				}
 			}
 			start := func() (Runtime, func()) {
 				rt, err := NewRuntime(opt)
@@ -66,7 +72,11 @@ func TestForkConversationExternalContext(t *testing.T) {
 						if e.Type != session.EventTurnFinished {
 							continue
 						}
-						if e.Turn.Status != defs.TurnStatusCompleted {
+						want := defs.TurnStatusCompleted
+						if text == "fail-before-delivery" {
+							want = defs.TurnStatusFailed
+						}
+						if e.Turn.Status != want {
 							t.Fatal(e.Turn)
 						}
 						snap, err := rt.GetSnapshot(ctx, id)
@@ -111,6 +121,34 @@ func TestForkConversationExternalContext(t *testing.T) {
 				t.Fatal(err)
 			}
 			thread := list[0].NativeThreadID
+			other := harness.IDClaudeCode
+			if engine == other {
+				other = harness.IDCodex
+			}
+			switchTo := func(id defs.ConversationID, target harness.ID, want string) {
+				t.Helper()
+				if err := rt.SetConversationExecution(ctx, id, target, nil); err != nil {
+					t.Fatal(err)
+				}
+				got, err := rt.GetConversation(ctx, id)
+				if err != nil || got.HarnessID != target || got.NativeThreadID != want {
+					t.Fatalf("switch to %s, expected thread %q, got %+v, %v", target, want, got, err)
+				}
+			}
+			switchTo(parent.ID, other, "")
+			send(parent.ID, "away-marker")
+			away, err := rt.GetConversation(ctx, parent.ID)
+			if err != nil || away.NativeThreadID == "" || away.NativeThreadID == thread {
+				t.Fatalf("other thread: %+v %v", away, err)
+			}
+			stop()
+			rt, stop = start()
+			switchTo(parent.ID, engine, thread)
+			resumed := send(parent.ID, "back")
+			last := resumed.Turns[len(resumed.Turns)-1]
+			if last.HarnessID != string(engine) || !strings.Contains(resumed.Items[len(resumed.Items)-1].Message.Text, "away-marker") {
+				t.Fatal("missing handoff after restart")
+			}
 			branch, err := rt.ForkConversation(ctx, parent.ID, first.Turns[0].TurnID)
 			if err != nil {
 				t.Fatal(err)
@@ -118,9 +156,15 @@ func TestForkConversationExternalContext(t *testing.T) {
 			if branch.BranchedFrom != parent.ID || branch.NativeThreadID != "" || branch.HarnessID != engine {
 				t.Fatal(branch)
 			}
+			switchTo(branch.ID, other, "")
+			switchTo(branch.ID, engine, "")
+			switchTo(parent.ID, other, away.NativeThreadID)
 			if err := rt.DeleteConversation(ctx, parent.ID); err != nil {
 				t.Fatal(err)
 			}
+			stop()
+			rt, stop = start()
+			send(branch.ID, "fail-before-delivery")
 			stop()
 			rt, stop = start()
 			next := send(branch.ID, "first branch input")

@@ -48,12 +48,30 @@ func TestHelperCodexAppServer(t *testing.T) {
 			}
 			_ = json.Unmarshal(env.Params, &p)
 			writeJSON(map[string]any{"jsonrpc": "2.0", "id": env.ID, "result": map[string]any{"thread": map[string]string{"id": p.ThreadID}}})
+		case "thread/inject_items":
+			var p struct {
+				ThreadID string
+				Items    []struct {
+					Role    string
+					Content []struct{ Type, Text string }
+				}
+			}
+			if json.Unmarshal(env.Params, &p) != nil || p.ThreadID == "" || len(p.Items) != 1 || p.Items[0].Role != "developer" || len(p.Items[0].Content) != 1 || p.Items[0].Content[0].Text != "rules\n\nhistory" {
+				os.Exit(14)
+			}
+			writeJSON(map[string]any{"id": env.ID, "result": map[string]string{}})
 		case "turn/start":
 			turnNumber++
 			turnID = fmt.Sprintf("turn_%d", turnNumber)
 			writeJSON(map[string]any{"jsonrpc": "2.0", "id": env.ID, "result": map[string]any{"turn": map[string]string{"id": turnID}}})
 
 			switch mode {
+			case "handoff":
+				var p struct{ Input []struct{ Type, Text string } }
+				if json.Unmarshal(env.Params, &p) != nil || len(p.Input) != 1 || p.Input[0].Type != "text" || p.Input[0].Text != "original" {
+					os.Exit(15)
+				}
+				writeJSON(map[string]any{"method": "turn/completed", "params": map[string]any{"turn": map[string]string{"id": turnID, "status": "completed"}}})
 			case "sequence":
 				if turnNumber == 1 {
 					writeJSON(map[string]any{"method": "turn/completed", "params": map[string]any{"turn": map[string]string{"id": turnID, "status": "completed"}}})
@@ -371,6 +389,25 @@ func TestCodexConsecutiveTurnCompletion(t *testing.T) {
 			}})
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("second turn: want %v, got %v", tc.want, err)
+			}
+		})
+	}
+}
+
+func TestCodexHandoff(t *testing.T) {
+	for _, resume := range []string{"", "thr_previous"} {
+		t.Run("thread_"+resume, func(t *testing.T) {
+			s, err := NewCodexSession(helperCodexOpt(t, "handoff", resume))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+			defer cancel()
+			accepted := false
+			err = s.RunTurn(ctx, "original", TurnCallbacks{Instructions: "rules", Handoff: "history", OnHandoff: func() { accepted = true }})
+			if err != nil || !accepted {
+				t.Fatalf("delivery=%t, err=%v", accepted, err)
 			}
 		})
 	}

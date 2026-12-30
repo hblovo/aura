@@ -85,6 +85,11 @@ func (r *runtimeImpl) forkConversation(ctx context.Context, id defs.Conversation
 	meta.ID = defs.ConversationID(defs.NewID("conv"))
 	meta.RootSessionID = defs.SessionID(defs.NewID("sess"))
 	meta.NativeThreadID = ""
+	meta.DormantThreads = nil
+	// 新线程创建后首次交接可能失败，重试时不能沿用源线程的接收记录。
+	for i := range turns {
+		turns[i].ThreadSynced = false
+	}
 	meta.Pinned = false
 	meta.BranchedFrom = id
 	meta.BranchTurn = through

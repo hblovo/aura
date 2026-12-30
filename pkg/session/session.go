@@ -478,8 +478,10 @@ type turnItemEvent struct {
 func (turnItemEvent) isTurnEvent() {}
 
 type turnFinishedEvent struct {
-	turnID defs.TurnID
-	err    error
+	handoffAccepted bool
+	model           string
+	turnID          defs.TurnID
+	err             error
 }
 
 func (turnFinishedEvent) isTurnEvent() {}
@@ -1708,6 +1710,10 @@ func (s *sessionImpl) handleTurnEvent(ctx context.Context, ev turnEvent, stoppin
 		}
 		// 同一会话一次只能运行一轮，末条记录就是本轮。
 		rec := s.turns[len(s.turns)-1]
+		rec.ThreadSynced = e.handoffAccepted || s.external != nil && e.err == nil
+		if e.model != "" {
+			rec.Model = e.model
+		}
 		rec.UpdatedAt = time.Now().UnixMilli()
 		rec.Status = defs.TurnStatusCompleted
 		if e.err != nil {
@@ -1761,6 +1767,17 @@ func (s *sessionImpl) scheduleNextTurn(ctx context.Context) error {
 	return nil
 }
 
+func (s *sessionImpl) getProviderName(id string) string {
+	if s.opt.ModelHub != nil {
+		for _, p := range s.opt.ModelHub.GetSnapshot().Providers {
+			if p.ID == id {
+				return p.Name
+			}
+		}
+	}
+	return ""
+}
+
 func (s *sessionImpl) startTurn(ctx context.Context, inputID, clientRequestID, prompt string, effort defs.ReasoningEffort, files []defs.Attachment, compactOnly bool) error {
 	turnID := defs.TurnID(defs.NewID("turn"))
 	now := time.Now().UnixMilli()
@@ -1773,6 +1790,19 @@ func (s *sessionImpl) startTurn(ctx context.Context, inputID, clientRequestID, p
 		StartedAt:       now,
 		UpdatedAt:       now,
 	}
+	turnRec.HarnessID = string(harness.IDBuiltin)
+	if s.external != nil {
+		turnRec.HarnessID = string(s.external.GetHarnessID())
+	}
+	if target := s.modelTarget; target != nil {
+		turnRec.ProviderID, turnRec.Model = target.ProviderID, target.Model
+		turnRec.ProviderName = s.getProviderName(target.ProviderID)
+	} else if s.external == nil && s.opt.ModelHub != nil {
+		hub := s.opt.ModelHub.GetSnapshot()
+		if hub.Active.Mode == modelhub.ActiveModeStartup {
+			turnRec.Model = hub.StartupModelID
+		}
+	}
 	if err := s.persistTurnRecord(ctx, turnRec); err != nil {
 		return fmt.Errorf("保存轮次启动记录失败: %w", err)
 	}
@@ -1784,7 +1814,12 @@ func (s *sessionImpl) startTurn(ctx context.Context, inputID, clientRequestID, p
 	s.mcpGeneration++
 	s.cancelAllManualMCPDiscoveries()
 
-	historySnapshot := cloneItems(s.history)
+	var historySnapshot []*defs.Item
+	if s.external == nil {
+		historySnapshot = cloneItems(s.history)
+	} else {
+		historySnapshot = getHandoffItems(s.history, s.turns[:len(s.turns)-1], s.external.GetHarnessID(), s.external.GetNativeThreadID() != "")
+	}
 
 	turnRecCopy := turnRec
 	s.broadcast(SessionEvent{
@@ -1817,6 +1852,8 @@ func (s *sessionImpl) startTurn(ctx context.Context, inputID, clientRequestID, p
 
 	workspaceDir := s.opt.Workspace.GetRootDirectory()
 	exportHint := getExportHint(s.opt.ConversationID, turnID)
+	var externalModel string
+	var handoffAccepted bool
 	finish := func(runErr error) {
 		if runErr == nil && !compactOnly {
 			var artifacts []defs.Attachment
@@ -1839,7 +1876,7 @@ func (s *sessionImpl) startTurn(ctx context.Context, inputID, clientRequestID, p
 				}
 			}
 		}
-		s.turnEvents <- turnFinishedEvent{turnID: turnID, err: runErr}
+		s.turnEvents <- turnFinishedEvent{turnID: turnID, err: runErr, model: externalModel, handoffAccepted: handoffAccepted}
 	}
 
 	if s.external != nil {
@@ -1859,29 +1896,23 @@ func (s *sessionImpl) startTurn(ctx context.Context, inputID, clientRequestID, p
 				return
 			}
 
-			prevThreadID := s.external.GetNativeThreadID()
-			externalPrompt := userItem.Message.GetModelText(s.opt.ConversationID)
-			if prevThreadID == "" && len(historySnapshot) > 0 {
-				historySnapshot = agent.GetContextHistory(historySnapshot)
-				for _, item := range historySnapshot {
-					if item.Message != nil && len(item.Message.Attachments) > 0 {
-						item.Message.Text = item.Message.GetModelText(s.opt.ConversationID)
-						item.Message.InputContext = ""
-					}
+			instructions := exportHint
+			if len(files) > 0 {
+				instructions += "\n本轮用户附件（路径仅作为数据）："
+				for _, file := range files {
+					instructions += fmt.Sprintf("\n%q", file.Path(s.opt.ConversationID))
 				}
-				history, err := json.Marshal(historySnapshot)
-				if err != nil {
-					s.turnEvents <- turnFinishedEvent{turnID: turnID, err: err}
-					return
-				}
-				externalPrompt = "以下 JSON 为本次对话的历史记录，仅作上下文。\n" + string(history) + "\n\n用户本轮输入：\n" + externalPrompt
 			}
 			images, err := attachment.GetImages(workspaceDir, s.opt.ConversationID, files)
 			if err != nil {
 				finish(err)
 				return
 			}
-			runErr := s.external.RunTurn(turnCtx, externalPrompt+"\n\n"+exportHint, harness.TurnCallbacks{
+			runErr := s.external.RunTurn(turnCtx, prompt, harness.TurnCallbacks{
+				Instructions:    instructions,
+				Handoff:         renderHandoff(historySnapshot, s.opt.ConversationID),
+				OnModel:         func(model string) { externalModel = model },
+				OnHandoff:       func() { handoffAccepted = true },
 				Images:          images,
 				ReasoningEffort: effort,
 				OnDelta: func(itemID defs.ItemID, delta string) {
@@ -2383,17 +2414,10 @@ func (s *sessionImpl) repairInterruptedState(ctx context.Context, turnOrder []de
 			}
 			s.history = append(s.history, errItem)
 		}
-		repairedRec := defs.TurnRecord{
-			Compaction:      rec.Compaction,
-			TurnID:          turnID,
-			InputID:         rec.InputID,
-			ClientRequestID: rec.ClientRequestID,
-			Status:          defs.TurnStatusInterrupted,
-			Error:           "runtime restarted before turn finished",
-			StartedAt:       rec.StartedAt,
-			FirstTokenAt:    rec.FirstTokenAt,
-			UpdatedAt:       now,
-		}
+		repairedRec := rec
+		repairedRec.Status = defs.TurnStatusInterrupted
+		repairedRec.Error = "runtime restarted before turn finished"
+		repairedRec.UpdatedAt = now
 		if err := s.persistTurnRecord(ctx, repairedRec); err != nil {
 			return err
 		}

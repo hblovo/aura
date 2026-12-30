@@ -3,7 +3,7 @@
 .msg { overflow-wrap: anywhere; margin: 22px 0; }
 .msg.user { white-space: pre-wrap; margin-left: auto; width: fit-content; max-width: 88%; padding: 9px 15px; border-radius: 15px; background: var(--control); color: var(--ink); }
 .msg.error { white-space: pre-wrap; }
-.msg.assistant::before { content: "Aura"; display: block; font-weight: 600; font-size: 13px; color: var(--ink); margin-bottom: 7px; letter-spacing: -.01em; }
+.msg.assistant::before { content: attr(data-author); overflow-wrap: anywhere; display: block; font-weight: 600; font-size: 13px; color: var(--ink); margin-bottom: 7px; letter-spacing: -.01em; }
 .msg-body { color: var(--body); }
 .msg-body:empty { display: none; }
 

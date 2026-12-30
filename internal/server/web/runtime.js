@@ -540,6 +540,14 @@ function ensureThinkingBlock(div, openByDefault, live) {
   return details;
 }
 
+// 使用当轮持久化的身份，历史记录缺少引擎时不推测来源。
+function getReplyAuthor(turn) {
+  const name = ({builtin:"Aura",codex:"Codex","claude-code":"Claude Code",antigravity:"Antigravity"})[turn?.harness_id];
+  // 外部适配器返回的可能是模型别名，网关还可以再次路由。
+  const model = turn?.model && turn.harness_id !== "builtin" ? "选用 " + turn.model : turn?.model;
+  return [name || turn?.harness_id || "助手", model, turn?.provider_name || turn?.provider_id].filter(Boolean).join(" · ");
+}
+
 function getChatTurn(turnID, container = $("timeline"), turnMap = null) {
   if (!turnID) return container;
   if (turnMap && turnMap.has(turnID)) return turnMap.get(turnID);
@@ -558,6 +566,8 @@ function getChatTurn(turnID, container = $("timeline"), turnMap = null) {
 function renderTurnActions(turn, container = $("timeline"), turnMap = null) {
   if (!turn.turn_id || turn.status === "running") return;
   const group = getChatTurn(turn.turn_id, container, turnMap);
+  const author = getReplyAuthor(turn);
+  for (const msg of group.querySelectorAll(":scope > .msg.assistant")) msg.dataset.author = author;
   if (group.querySelector(".turn-actions")) return;
   const actions = document.createElement("div");
   actions.className = "turn-actions";
@@ -649,8 +659,9 @@ function renderTurnActions(turn, container = $("timeline"), turnMap = null) {
   group.append(actions);
 }
 
-function renderDelta(timeline, itemId, delta, deltaKind) {
+function renderDelta(turnID, itemId, delta, deltaKind) {
   if (!itemId || !delta) return;
+  const timeline = getChatTurn(turnID);
   let div = draftElMap.get(itemId);
   if (div && !div.isConnected) {
     draftElMap.delete(itemId);
@@ -660,6 +671,7 @@ function renderDelta(timeline, itemId, delta, deltaKind) {
   if (!div) {
     div = document.createElement("div");
     div.className = "msg assistant";
+    div.dataset.author = getReplyAuthor(trajectory.turns.get(turnID)?.record);
     div.dataset.itemId = itemId;
     div.dataset.draft = "true";
     timeline.appendChild(div);
@@ -710,6 +722,7 @@ function renderItem(item, container = $("timeline"), turnMap = null, bulk = fals
     if (isUser) {
       div.textContent = item.message.text || "";
     } else {
+      div.dataset.author = getReplyAuthor(trajectory.turns.get(item.turn_id)?.record);
       const prevThinking = bulk ? null : div.querySelector(":scope > .thinking");
       const preserveOpen = prevThinking?.dataset.userToggled === "true" && prevThinking.open;
       div.replaceChildren();
@@ -911,11 +924,11 @@ function applySnapshot(snap) {
   let draftHasText = false;
   for (const item of snap.draft_items || []) {
     if (item?.id && item?.message?.reasoning) {
-      renderDelta(getChatTurn(snap.active_turn_id), item.id, item.message.reasoning, "reasoning");
+      renderDelta(snap.active_turn_id, item.id, item.message.reasoning, "reasoning");
       draftHasReasoning = true;
     }
     if (item?.id && item?.message?.text) {
-      renderDelta(getChatTurn(snap.active_turn_id), item.id, item.message.text, "text");
+      renderDelta(snap.active_turn_id, item.id, item.message.text, "text");
       draftHasText = true;
     }
   }
@@ -1060,7 +1073,7 @@ function connectWS(convId) {
     }
     if (data.type === "item_delta") {
       const kind = data.delta_kind || "text";
-      renderDelta(getChatTurn(data.turn_id), data.item_id, data.delta, kind);
+      renderDelta(data.turn_id, data.item_id, data.delta, kind);
       pushTrace(
         "item_delta",
         kind === "reasoning" ? "思考增量" : "文本增量",

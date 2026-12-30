@@ -54,17 +54,18 @@ type activeCodexTurn struct {
 type codexSessionImpl struct {
 	opt CodexSessionOpt
 
-	mu               sync.Mutex
-	started          bool
-	closed           bool
-	cmd              *exec.Cmd
-	stdin            io.WriteCloser
-	stderrTail       *tailBuffer
-	exitCh           chan struct{}
-	exitErr          error
-	nextReqID        atomic.Int64
-	pendingCalls     map[string]chan rpcEnvelope
-	threadModel      string
+	mu           sync.Mutex
+	started      bool
+	closed       bool
+	cmd          *exec.Cmd
+	stdin        io.WriteCloser
+	stderrTail   *tailBuffer
+	exitCh       chan struct{}
+	exitErr      error
+	nextReqID    atomic.Int64
+	pendingCalls map[string]chan rpcEnvelope
+	threadModel  string
+
 	defaultEffort    string
 	supportedEfforts []string
 	effortOverridden bool
@@ -127,6 +128,7 @@ func (c *codexSessionImpl) RunTurn(ctx context.Context, prompt string, callbacks
 		return errors.New("codex turn already active")
 	}
 	threadID := c.nativeThreadID
+	model := c.threadModel
 	c.activeTurn = turnState
 	exitCh := c.exitCh
 	effort := defs.GetModelEffort("codex", c.threadModel, callbacks.ReasoningEffort)
@@ -146,6 +148,19 @@ func (c *codexSessionImpl) RunTurn(ctx context.Context, prompt string, callbacks
 		c.mu.Unlock()
 	}()
 
+	if callbacks.OnModel != nil && model != "" {
+		callbacks.OnModel(model)
+	}
+	// 线程恢复会复用最初的指令。把本轮资料单独追加到模型历史，不进入用户输入或标题。
+	if text := strings.TrimSpace(callbacks.Instructions + "\n\n" + callbacks.Handoff); text != "" {
+		item := map[string]any{"type": "message", "role": "developer", "content": []map[string]string{{"type": "input_text", "text": text}}}
+		if err := c.call(ctx, "thread/inject_items", map[string]any{"threadId": threadID, "items": []any{item}}, nil); err != nil {
+			return fmt.Errorf("Codex 交接未完成，未发送用户输入: %w", err)
+		}
+		if callbacks.Handoff != "" && callbacks.OnHandoff != nil {
+			callbacks.OnHandoff()
+		}
+	}
 	input := []map[string]string{{"type": "text", "text": prompt}}
 	for _, image := range callbacks.Images {
 		input = append(input, map[string]string{"type": "image", "url": image.DataURL()})
@@ -228,12 +243,18 @@ func (c *codexSessionImpl) Steer(ctx context.Context, text string) error {
 }
 
 func (c *codexSessionImpl) Close() error {
+	c.stopProcess(true)
+	return nil
+}
+
+// 握手失败只回收该进程，保留原线程绑定供下一次显式输入恢复。
+func (c *codexSessionImpl) stopProcess(permanent bool) {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
-		return nil
+		return
 	}
-	c.closed = true
+	c.closed = permanent
 	cmd := c.cmd
 	stdin := c.stdin
 	exitCh := c.exitCh
@@ -251,7 +272,6 @@ func (c *codexSessionImpl) Close() error {
 			<-exitCh
 		}
 	}
-	return nil
 }
 
 func (c *codexSessionImpl) ensureStarted(ctx context.Context) error {
@@ -352,11 +372,11 @@ func (c *codexSessionImpl) ensureStarted(ctx context.Context) error {
 		},
 	}
 	if err := c.call(ctx, "initialize", initParams, nil); err != nil {
-		_ = c.Close()
+		c.stopProcess(false)
 		return fmt.Errorf("codex initialize failed: %w", err)
 	}
 	if err := c.notify("initialized", map[string]any{}); err != nil {
-		_ = c.Close()
+		c.stopProcess(false)
 		return fmt.Errorf("codex initialized notify failed: %w", err)
 	}
 
@@ -367,18 +387,19 @@ func (c *codexSessionImpl) ensureStarted(ctx context.Context) error {
 			ID string `json:"id"`
 		} `json:"thread"`
 	}
+	params := map[string]any{"cwd": c.opt.WorkspaceDir}
+	method := "thread/start"
 	if resumeID != "" {
-		err = c.call(ctx, "thread/resume", map[string]any{
-			"threadId": resumeID,
-			"cwd":      c.opt.WorkspaceDir,
-		}, &threadRes)
-	} else {
-		err = c.call(ctx, "thread/start", map[string]any{
-			"cwd": c.opt.WorkspaceDir,
-		}, &threadRes)
+		method = "thread/resume"
+		params["threadId"] = resumeID
 	}
+	if target := c.opt.ModelTarget; target != nil {
+		params["model"] = target.Model
+		params["modelProvider"] = "aura"
+	}
+	err = c.call(ctx, method, params, &threadRes)
 	if err != nil {
-		_ = c.Close()
+		c.stopProcess(false)
 		return fmt.Errorf("codex thread setup failed: %w", err)
 	}
 	var supported []string
@@ -408,7 +429,7 @@ func (c *codexSessionImpl) ensureStarted(ctx context.Context) error {
 		params := map[string]any{"includeHidden": true}
 		for {
 			if err := c.call(ctx, "model/list", params, &catalog); err != nil {
-				_ = c.Close()
+				c.stopProcess(false)
 				return fmt.Errorf("codex model/list: %w", err)
 			}
 			found := false

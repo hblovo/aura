@@ -42,7 +42,14 @@ type Descriptor struct {
 
 // TurnCallbacks 由宿主 Session 提供，接收外部引擎在单轮执行中产生的增量、完整条目与审批请求。
 type TurnCallbacks struct {
-	Images []defs.InputImage
+	// Instructions 是本轮的宿主规则，Handoff 是目标线程尚未接收的历史资料，两者都不能进入用户正文。
+	Instructions string
+	Handoff      string
+	// OnModel 在原生引擎确认会话模型后报告模型标识。
+	OnModel func(string)
+	// OnHandoff 仅在外部线程确认接收历史后触发，模型回复失败时仍须保留交接边界。
+	OnHandoff func()
+	Images    []defs.InputImage
 	// ReasoningEffort 可选，用于按轮次覆盖外部引擎的推理强度。
 	ReasoningEffort defs.ReasoningEffort
 	// OnDelta 推送尚未结束的助手文本增量。
