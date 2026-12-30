@@ -162,6 +162,7 @@ func (s *serverImpl) buildRouter() http.Handler {
 	mux.HandleFunc("POST /api/v1/extensions/plugins/{id}/update", s.withAuth(s.handleUpdatePlugin))
 	mux.HandleFunc("DELETE /api/v1/extensions/plugins/{id}", s.withAuth(s.handleUninstallPlugin))
 	mux.HandleFunc("POST /api/v1/conversations/{id}/mcp/{server}/discover", s.withAuth(s.handleDiscoverMCP))
+	mux.HandleFunc("GET /api/v1/model-choices", s.withAuth(s.handleModelChoices))
 	mux.HandleFunc("GET /api/v1/harnesses", s.withAuth(s.handleListHarnesses))
 	mux.HandleFunc("GET /api/v1/conversations", s.withAuth(s.handleListConversations))
 	mux.HandleFunc("POST /api/v1/conversations", s.withAuth(s.handleCreateConversation))
@@ -235,6 +236,20 @@ func (s *serverImpl) isAuthorized(r *http.Request) bool {
 
 func (s *serverImpl) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *serverImpl) handleModelChoices(w http.ResponseWriter, r *http.Request) {
+	hub := s.opt.ModelHub
+	var snapshot modelhub.HubSnapshot
+	if hub != nil {
+		snapshot = hub.GetSnapshot()
+	}
+	var root string
+	if s.opt.Workspace != nil {
+		root = s.opt.Workspace.GetRootDirectory()
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, harness.ModelCatalog{Workspace: root, Choices: harness.GetModelChoices(harness.ProbeAll(r.Context()), snapshot)})
 }
 
 func (s *serverImpl) handleListHarnesses(w http.ResponseWriter, r *http.Request) {

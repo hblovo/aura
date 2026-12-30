@@ -1565,7 +1565,7 @@ test('移动抽屉：搜索切换会话模型，保留星系、全部来源及�
   await search.fill('不匹配');
   await drawer.getByText('没有匹配的模型').waitFor();
   await search.fill('MOON-model');
-  const option = drawer.getByRole('button',{name:/moon-model/});
+  const option = drawer.getByRole('group',{name:'Aura',exact:true}).getByRole('button',{name:/moon-model/});
   const execution = '**/conversations/' + conv.id + '/execution';
   await page.route(execution, route => route.fulfill({status:409, json:{error:'请等待本轮结束'}}), {times:1});
   await option.tap();
@@ -1609,6 +1609,16 @@ test('移动抽屉：搜索切换会话模型，保留星系、全部来源及�
   await page.setViewportSize({width:1280,height:850});
   await drawer.waitFor({state:'hidden'});
   await trigger.click();
+  await search.fill('moon-model');
+  await option.click();
+  await drawer.waitFor({state:'hidden'});
+  await page.waitForFunction(()=>document.querySelector('#composeModelBtn').textContent.includes('moon-model'));
+  await trigger.click();
+  assert.equal(await option.getAttribute('aria-pressed'),'true');
+  await search.press('Escape');
+  assert.equal(await trigger.evaluate(el=>el===document.activeElement),true);
+  await trigger.click();
+  await drawer.getByRole('button',{name:'执行引擎',exact:true}).click();
   await page.locator('#hubPaneEngines').getByRole('button',{name:'应用到当前对话'}).waitFor();
   await page.locator('#closeModelHub').click();
   await page.locator('#tabRuns').click();

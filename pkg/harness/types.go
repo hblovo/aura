@@ -7,6 +7,7 @@ import (
 	"errors"
 
 	"github.com/hblovo/aura/pkg/defs"
+	"github.com/hblovo/aura/pkg/modelhub"
 )
 
 // ErrSteerUnsupported 表示当前外部引擎不支持在运行轮次中途直接注入补充，调用方应将其转入下一轮队列。
@@ -93,4 +94,20 @@ type rpcEnvelope struct {
 type rpcError struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
+}
+
+// ModelCatalog 是当前工作区提供给 Web 和 Codex 客户端的可选组合。
+type ModelCatalog struct {
+	Workspace string        `json:"workspace"`
+	Choices   []ModelChoice `json:"choices"`
+}
+
+// ModelChoice 用引擎和完整目标定位选项；无目标时沿用引擎默认设置。
+type ModelChoice struct {
+	Engine     ID                    `json:"harness_id"`
+	EngineName string                `json:"engine_name"`
+	Target     *modelhub.RouteTarget `json:"model_target"`
+	Source     string                `json:"source"`
+	Logo       string                `json:"logo"`
+	Protocol   string                `json:"protocol"`
 }

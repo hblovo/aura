@@ -71,23 +71,6 @@
   .git-toolbar { flex-wrap: wrap; }
   #runBack { min-height: 36px; }
   #modelSheet { height: min(76dvh, 640px); }
-  #modelSheet header, #modelSheet footer, .model-search { display: flex; align-items: center; gap: 10px; }
-  #modelSheet header { justify-content: space-between; margin-bottom: 6px; }
-  #modelSheetTitle { font-size: 18px; font-weight: 620; }
-  .model-search { background: var(--control); padding: 0 12px; border-radius: 12px; color: var(--secondary); }
-  .model-search:focus-within { outline: 2px solid var(--accent); }
-  #modelSearch { min-width: 0; flex: 1; height: 44px; font-size: 16px; color: var(--ink); border: 0; background: transparent; outline: 0; }
-  #modelChoices { min-height: 0; overflow-y: auto; margin-block: 12px; }
-  #modelChoices button { display: flex; width: 100%; gap: 12px; padding: 12px; text-align: left; align-items: center; border-radius: 12px; }
-  #modelChoices button > span:last-child { flex: 1; min-width: 0; display: grid; gap: 4px; overflow-wrap: anywhere; }
-  #modelChoices strong { font-weight: 550; font-size: 15px; }
-  #modelChoices small, #modelChoiceStatus { color: var(--secondary); font-size: 13px; }
-  #modelChoices [aria-pressed=true] { color: var(--accent); background: color-mix(in srgb,var(--accent) 10%,var(--panel)); }
-  #modelChoices [aria-pressed=true]::after { content: "✓"; font-size: 17px; }
-  #modelChoiceStatus { padding: 8px; overflow-wrap: anywhere; max-height: 18dvh; overflow-y: auto; }
-  #modelSheet footer { margin-top: auto; padding-top: 10px; border-top: 1px solid var(--border); }
-  #modelSheet footer button { flex: 1; min-height: 44px; background: var(--control); border-radius: 12px; font-size: 14px; }
-
   #modelHubDialog { width: 100%; height: calc(100dvh - env(safe-area-inset-top)); margin: auto 0 0; padding-bottom: env(safe-area-inset-bottom); }
   .hub-header { padding: 4px 10px 10px; gap: 4px; }
   .hub-brand { flex: 1; min-width: 0; flex-wrap: wrap; }
@@ -95,4 +78,39 @@
   .hub-tabs { order: 1; width: 100%; overflow-x: auto; }
   .hub-tab { flex: 1 0 auto; padding: 8px 5px; min-height: 36px; }
   .hub-galaxy-layout { grid-template-columns: minmax(0,1fr); grid-template-rows: min(34dvh, 300px) minmax(0,1fr); }
+}
+
+#modelSheet header, #modelSheet footer, .model-search { display: flex; align-items: center; gap: 10px; }
+#modelSheet header { justify-content: space-between; margin-bottom: 6px; }
+#modelSheetTitle { font-size: 18px; font-weight: 620; }
+.model-search { background: var(--control); padding: 0 12px; border-radius: 12px; color: var(--secondary); }
+.model-search:focus-within { outline: 2px solid var(--accent); }
+#modelSearch { min-width: 0; flex: 1; height: 44px; font-size: 16px; color: var(--ink); border: 0; background: transparent; outline: 0; }
+#modelChoices { min-height: 0; overflow-y: auto; margin-block: 12px; }
+#modelChoices button { display: flex; width: 100%; gap: 12px; padding: 12px; text-align: left; align-items: center; border-radius: 12px; }
+#modelChoices button > span:last-child { flex: 1; min-width: 0; display: grid; gap: 4px; overflow-wrap: anywhere; }
+#modelChoices strong { font-weight: 550; font-size: 15px; }
+#modelChoices small, #modelChoiceStatus { color: var(--secondary); font-size: 13px; }
+#modelChoices [aria-pressed=true] { color: var(--accent); background: color-mix(in srgb,var(--accent) 10%,var(--panel)); }
+#modelChoices [aria-pressed=true]::after { content: "✓"; font-size: 17px; }
+#modelChoiceStatus { padding: 8px; overflow-wrap: anywhere; max-height: 18dvh; overflow-y: auto; }
+#modelSheet footer { margin-top: auto; padding-top: 10px; border-top: 1px solid var(--border); }
+#modelSheet footer button { flex: 1; min-height: 44px; background: var(--control); border-radius: 12px; font-size: 14px; }
+
+#modelChoices h3 { display: flex; align-items: center; gap: 7px; padding: 10px 12px 6px; font-size: 13px; font-weight: 600; color: var(--secondary); }
+#modelChoices section + section { border-top: 1px solid var(--border); margin-top: 8px; }
+#modelChoices button:disabled { opacity: .55; cursor: default; }
+#modelChoices button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+@media (min-width: 761px) {
+  #modelSheet { color: var(--ink); background: var(--panel); border: 1px solid var(--border); border-radius: 20px; margin: auto; width: min(460px,92vw); height: min(620px,82dvh); padding: 16px; box-shadow: 0 20px 72px #0002; overflow: hidden; }
+  #modelSheet[open] { display: flex; flex-direction: column; }
+  #modelSheet::backdrop { background: rgb(12 14 22 / 25%); }
+  #modelSheet .sheet-grip { display: none; }
+  #modelSheet header { margin: 0 4px 14px; }
+  #modelChoices button { padding: 9px 12px; }
+  #modelChoices button:hover, #modelSheet footer button:hover { background: color-mix(in srgb, var(--accent) 8%, var(--panel)); }
+  #modelChoices button > span:last-child { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  #modelChoices small { max-width: 42%; text-align: right; }
+  #modelChoices strong, #modelSearch { font-size: 14px; }
+  #modelSheet footer button { min-height: 36px; font-size: 13px; }
 }

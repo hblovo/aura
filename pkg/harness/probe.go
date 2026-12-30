@@ -6,6 +6,8 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+
+	"github.com/hblovo/aura/pkg/modelhub"
 )
 
 // ProbeAll 探测本机可用的内置与外部执行引擎列表。
@@ -74,4 +76,36 @@ func probeBinary(ctx context.Context, base Descriptor, candidates []string, vers
 	base.Version = firstLine
 	base.StatusReason = "已检测到 CLI，首次运行时连接引擎"
 	return base
+}
+
+// GetModelChoices 仅列举已安装引擎和兼容来源，不触发模型调用或修改全局选择。
+func GetModelChoices(engines []Descriptor, hub modelhub.HubSnapshot) []ModelChoice {
+	var choices []ModelChoice
+	for _, e := range engines {
+		if !e.Available {
+			continue
+		}
+		name, label := e.Name, "本机配置"
+		if e.ID == IDBuiltin {
+			name, label = "Aura", hub.ActiveLabel
+			if hub.Active.Mode == modelhub.ActiveModeStartup && hub.StartupModelID == "" {
+				label = "演示模式"
+			}
+		}
+		choices = append(choices, ModelChoice{Engine: e.ID, EngineName: name, Source: label, Protocol: string(e.ID)})
+		for _, p := range hub.Providers {
+			if !p.Enabled || e.ID == IDCodex && p.Protocol != modelhub.ProtocolOpenAI || e.ID == IDClaudeCode && !p.SupportsClaude {
+				continue
+			}
+			seen := map[string]bool{}
+			for _, model := range append([]string{p.DefaultModel}, p.Models...) {
+				if model == "" || seen[model] {
+					continue
+				}
+				seen[model] = true
+				choices = append(choices, ModelChoice{Engine: e.ID, EngineName: name, Source: p.Name, Logo: p.PresetID, Protocol: string(p.Protocol), Target: &modelhub.RouteTarget{ProviderID: p.ID, Model: model}})
+			}
+		}
+	}
+	return choices
 }

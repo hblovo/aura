@@ -858,12 +858,16 @@
     await loadConversations();
   }
 
-  // 快速切换沿用本会话的引擎和完整配置页的来源规则，不改变全局模型。
+  // 统一选择器按引擎分组，切换仅作用于当前对话。
   const modelSheet = $("modelSheet");
   // iOS 键盘会缩小可见区域，布局视口和 dvh 此时仍可能保持原高。
   function fitModelSheet() {
     const viewport = window.visualViewport;
     if (!modelSheet.open || !viewport) return;
+    if (!narrow.matches) {
+      modelSheet.style.maxHeight = modelSheet.style.bottom = "";
+      return;
+    }
     modelSheet.style.maxHeight = Math.max(0, viewport.height - 8) + "px";
     modelSheet.style.bottom = Math.max(0, innerHeight - viewport.offsetTop - viewport.height) + "px";
   }
@@ -881,17 +885,38 @@
     const trigger = $("composeModelBtn");
     const footer = modelSheet.querySelector("footer");
     search.value = "";
-    status.hidden = true;
+    status.hidden = false;
+    status.textContent = "正在读取可用模型…";
+    let catalog;
     choices.replaceChildren();
     modelSheet.showModal();
     fitModelSheet();
+    if (!narrow.matches) search.focus();
     function renderChoices() {
-      const query = search.value.toLowerCase().trim();
+      if (!catalog) return;
+      const terms = search.value.toLowerCase().trim().split(/\s+/);
       const list = document.createDocumentFragment();
-      function add(logo, name, source, selection) {
-        if (!(name + " " + source).toLowerCase().includes(query)) return;
+      const groups = new Map();
+      for (const entry of catalog) {
+        const { harness_id: next, engine_name: groupName, model_target: selection, source } = entry;
+        const logo = entry.logo || engineLogo[next];
+        const name = selection?.model || (next === "builtin" ? "跟随模型星系" : "引擎默认");
+        const haystack = [name,source,groupName,next,selection?.provider_id].join(" ").toLowerCase();
+        if (!terms.every(term => haystack.includes(term))) continue;
+        if (!groups.has(next)) {
+          const group = document.createElement("section");
+          group.setAttribute("role","group");
+          group.setAttribute("aria-label",groupName);
+          const title = document.createElement("h3");
+          title.innerHTML = window.renderCompanyLogo(engineLogo[next],16);
+          title.append(groupName);
+          group.append(title);
+          groups.set(next,group);
+          list.append(group);
+        }
         const row = document.createElement("button");
-        const selected = selection ? target?.provider_id === selection.provider_id && target.model === selection.model : !target;
+        const selected = engine === next && (selection ? target?.provider_id === selection.provider_id && target.model === selection.model : !target);
+        row.disabled = !!activeTurnId && !selected;
         row.type = "button";
         row.setAttribute("aria-pressed", String(selected));
         row.innerHTML = window.renderCompanyLogo(logo, 22) + "<span><strong></strong><small></small></span>";
@@ -905,7 +930,7 @@
           status.hidden = false;
           status.textContent = "正在切换模型…";
           try {
-            await applyExecution(id, engine, selection, AbortSignal.timeout(15000));
+            await applyExecution(id, next, selection, AbortSignal.timeout(15000));
           } catch (err) {
             const message = extractErr(err);
             if (modelSheet.open) status.textContent = message;
@@ -917,26 +942,27 @@
           }
           modelSheet.close();
         };
-        list.append(row);
-      }
-      if (hubState) {
-        const native = engine === "builtin";
-        add(native ? getActiveLogoId() : engineLogo[engine], native ? "跟随模型星系" : "引擎默认",
-          native ? getActiveModelLabel() : engine, null);
-        for (const p of hubState.providers || []) {
-          if (!isCompatibleSource(engine, p)) continue;
-          for (const model of providerModels(p)) add(p.preset_id, model, p.name, {provider_id:p.id, model});
-        }
+        groups.get(next).append(row);
       }
       choices.replaceChildren(list);
       choices.scrollTop = 0;
-      status.hidden = !!choices.childElementCount;
-      status.textContent = hubState ? "没有匹配的模型" : "暂时无法加载模型，请重新连接后再试。";
+      status.hidden = !!choices.childElementCount && !activeTurnId;
+      status.textContent = activeTurnId ? "当前任务结束后可以切换模型" : "没有匹配的模型";
     }
     search.oninput = renderChoices;
-    if (hubState) renderChoices();
-    else refreshHub().then(() => {
-      if (modelSheet.open && search.oninput === renderChoices) renderChoices();
+    search.onkeydown = event => {
+      if (event.isComposing || event.keyCode === 229 || !["ArrowDown","Enter"].includes(event.key)) return;
+      const rows = choices.querySelectorAll("button:enabled");
+      if (event.key === "ArrowDown") rows[0]?.focus();
+      else if (rows.length === 1) rows[0].click();
+      event.preventDefault();
+    };
+    api("/api/v1/model-choices").then(data => {
+      if (!modelSheet.open || search.oninput !== renderChoices) return;
+      catalog = data.choices;
+      renderChoices();
+    }).catch(err => {
+      if (modelSheet.open && search.oninput === renderChoices) status.textContent = extractErr(err);
     });
   }
 
@@ -1720,7 +1746,7 @@
     const openBtn = $("openSettings");
     if (openBtn) openBtn.onclick = () => openModelHub("", "galaxy");
     const composeBtn = $("composeModelBtn");
-    if (composeBtn) composeBtn.onclick = () => narrow.matches ? openModelSheet() : openModelHub("", "engines");
+    if (composeBtn) composeBtn.onclick = openModelSheet;
     $("closeModelSheet").onclick = () => modelSheet.close();
     for (const button of modelSheet.querySelectorAll("[data-view]")) {
       button.onclick = () => {
