@@ -889,6 +889,8 @@
     status.textContent = "正在读取可用模型…";
     let catalog;
     choices.replaceChildren();
+    // WebKit 点击按钮时可能仍聚焦在输入框，显式记录原生对话框的返回位置。
+    trigger.focus({preventScroll:true});
     modelSheet.showModal();
     fitModelSheet();
     if (!narrow.matches) search.focus();

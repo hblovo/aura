@@ -1617,6 +1617,7 @@ test('移动抽屉：搜索切换会话模型，保留星系、全部来源及�
   await trigger.click();
   assert.equal(await option.getAttribute('aria-pressed'),'true');
   await search.press('Escape');
+  await drawer.waitFor({state:'hidden'});
   assert.equal(await trigger.evaluate(el=>el===document.activeElement),true);
   await trigger.click();
   await drawer.getByRole('button',{name:'执行引擎',exact:true}).click();
