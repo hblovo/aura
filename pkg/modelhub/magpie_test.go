@@ -200,7 +200,8 @@ func TestBundledMagpie(t *testing.T) {
 		action  MagpieAction
 		running bool
 	}{
-		{MagpieInspect, false}, {MagpieConnect, true}, {MagpieConnect, true}, {MagpieStop, false},
+		{MagpieInspect, false}, {MagpiePrepare, true}, {MagpieConnect, true}, {MagpieStop, false},
+		{MagpiePrepare, false}, {MagpieConnect, true}, {MagpiePrepare, true}, {MagpieStop, false},
 	} {
 		s, err := g.Request(t.Context(), tc.action)
 		if err != nil || !s.Bundled || s.Managed != tc.running || s.Online != tc.running || tc.running && s.Version == "" {

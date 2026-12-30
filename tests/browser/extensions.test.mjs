@@ -807,31 +807,87 @@ test('Magpie 一键连接与刷新，保持星系、当前模型和其他来源'
   const tabs = dialog.locator('[data-tab="providers"]');
   await tabs.click();
   const panel = dialog.getByRole('region',{name:'Magpie 网关'});
-  await panel.getByText(/已检测到本机实例/).waitFor();
-  await panel.getByRole('button',{name:'连接 Magpie'}).click();
-  await panel.getByText(/已同步 2 个模型/).waitFor();
+  await panel.getByText('已连接 · 2 个模型').waitFor();
   assert.equal(await panel.getByRole('button',{name:/停止/}).count(),0);
   const after = await getHub();
   assert.deepEqual(after.active,before.active);
   assert.deepEqual(after.presets,before.presets);
   assert.deepEqual(after.providers.find(p=>p.id==='original'),before.providers[0]);
-  const provider = after.providers.find(p=>p.preset_id==='magpie');
-  const options = dialog.locator(`.provider-model-sel[data-pid="`+provider.id+`"] option`);
-  assert.deepEqual(await options.allTextContents(),models);
+  const options = panel.locator('[data-model]');
+  const names = () => options.evaluateAll(rows=>rows.map(row=>row.dataset.model));
+  const refresh = async () => {
+    await panel.getByRole('button',{name:'管理 Magpie'}).click();
+    await panel.getByRole('button',{name:'刷新模型'}).click();
+  };
+  assert.deepEqual(await names(),models);
+  const search = panel.getByRole('searchbox');
+  await search.fill('VENDOR/B');
+  assert.deepEqual(await names(),['vendor/b']);
+  await search.fill('');
   models = ['vendor/b','vendor/c','vendor/d'];
-  await panel.getByRole('button',{name:'同步模型'}).click();
-  await panel.getByText(/已同步 3 个模型/).waitFor();
-  assert.deepEqual(await options.allTextContents(),models);
+  await refresh();
+  await panel.getByText('已连接 · 3 个模型').waitFor();
+  assert.deepEqual(await names(),models);
   assert.equal((await getHub()).providers.length,2);
   models = [];
-  await panel.getByRole('button',{name:'同步模型'}).click();
-  await panel.getByText(/目录为空/).waitFor();
-  assert.equal(await options.count(),3);
+  await refresh();
+  await panel.getByText('暂无可用模型').waitFor();
+  assert.equal(await options.count(),0);
+  assert.equal((await getHub()).providers.find(p=>p.preset_id==='magpie').models.length,3);
   await dialog.locator('[data-tab="galaxy"]').click();
   await dialog.locator('#hubGalaxyViewport').waitFor();
   await tabs.click();
-  await panel.getByRole('button',{name:'同步模型'}).waitFor();
+  await dialog.getByRole('button',{name:/保留来源/}).click();
+  await dialog.getByRole('button',{name:'second',exact:true}).waitFor();
   assert.deepEqual(errors,[]);
+});
+
+test('Magpie 手机搜索和选用仅更新当前对话，保留输入焦点与草稿', async t => {
+  const gateway = http.createServer((req,res) => {
+    res.setHeader('content-type','application/json');
+    if (req.url === '/api/hello') return res.end('{"name":"magpie","version":"fixture"}');
+    if (req.url === '/v1/models') return res.end('{"data":[{"id":"codex/gpt-5-astra"},{"id":"vendor/other"}]}');
+    res.writeHead(404).end();
+  }).listen(0,'127.0.0.1');
+  await once(gateway,'listening');
+  t.after(()=>gateway.close());
+  const {url,browser} = await launchTestHost(t, async put => {
+    await put('magpie/settings.json',JSON.stringify({port:gateway.address().port}));
+  });
+  const api = url+'/api/v1/';
+  for (const title of ['对话甲','对话乙']) {
+    const response = await fetch(api+'conversations',{method:'POST',body:JSON.stringify({title})});
+    assert.ok(response.ok);
+  }
+  const active = async () => (await (await fetch(api+'models/hub')).json()).active;
+  const before = await active();
+  const page = await browser.newPage({viewport:{width:375,height:812},isMobile:true,hasTouch:true});
+  page.setDefaultTimeout(7500);
+  await page.goto(url);
+  const prompt = page.locator('#promptInput');
+  await prompt.fill('继续输入');
+  const title = await page.locator('#crumb').textContent();
+  await page.locator('#composeModelBtn').getByText('演示模式',{exact:true}).waitFor();
+  await page.locator('#openSettings').tap();
+  const dialog = page.locator('#modelHubDialog');
+  await dialog.getByRole('tab',{name:'模型来源'}).tap();
+  await dialog.getByText('已连接 · 2 个模型').waitFor();
+  assert.equal(await dialog.getByLabel('应用范围').inputValue(),'chat');
+  await dialog.getByRole('searchbox').fill('GPT-5 Astra');
+  const model = dialog.getByRole('button',{name:'GPT-5 Astra',exact:true});
+  assert.ok(await model.evaluate(el=>el.getBoundingClientRect().right<=visualViewport.width+1));
+  await model.tap();
+  await dialog.waitFor({state:'hidden'});
+  await page.locator('#composeModelBtn').getByText('GPT-5 Astra',{exact:true}).waitFor();
+  assert.equal(await prompt.inputValue(),'继续输入');
+  assert.ok(await prompt.evaluate(el=>document.activeElement===el));
+  await page.keyboard.type(' ok');
+  assert.equal(await prompt.inputValue(),'继续输入 ok');
+  const {conversations} = await (await fetch(api+'conversations')).json();
+  assert.equal(conversations.length,2);
+  assert.deepEqual(conversations.find(c=>c.title===title).model_target,{provider_id:'magpie-local',model:'codex/gpt-5-astra'});
+  assert.ok(!conversations.find(c=>c.title!==title).model_target);
+  assert.deepEqual(await active(),before);
 });
 
 test('真实本机 Magpie 复用和目录比对', {skip: !process.env.AURA_REAL_MAGPIE_PORT}, async t => {
@@ -855,10 +911,8 @@ test('真实本机 Magpie 复用和目录比对', {skip: !process.env.AURA_REAL_
   await page.locator('#openSettings').click();
   await page.locator('#modelHubDialog [data-tab="providers"]').click();
   const panel=page.getByRole('region',{name:'Magpie 网关'});
-  await panel.getByText('已检测到本机实例').waitFor();
-  await panel.getByRole('button',{name:'连接 Magpie'}).click();
-  await panel.getByText(`已同步 ${expected.length} 个模型`,{exact:false}).waitFor();
-  const actual=await page.locator('#hubPaneProviders .provider-model-sel option').allTextContents();
+  await panel.getByText('已连接 · '+expected.length+' 个模型').waitFor();
+  const actual=await panel.locator('[data-model]').evaluateAll(rows=>rows.map(row=>row.dataset.model));
   assert.deepEqual(actual.sort(),expected);
   const status=await (await fetch(url+'/api/v1/models/magpie')).json();
   assert.equal(status.managed,false);
@@ -879,16 +933,17 @@ test('发行包按需启动与手动停止内置 Magpie', {skip: !process.env.AU
   const page=await browser.newPage({viewport:{width:390,height:844},isMobile:true,hasTouch:true});
   page.setDefaultTimeout(16000);
   await page.goto(url);
-  await page.locator('#openSettings').tap();
-  await page.locator('#modelHubDialog [data-tab="providers"]').tap();
+  await page.getByRole('button',{name:'使用 Magpie',exact:true}).tap();
   const panel=page.getByRole('region',{name:'Magpie 网关'});
-  await panel.getByText('内置网关待启动').waitFor();
-  await panel.getByRole('button',{name:'连接 Magpie'}).tap();
-  await panel.getByText('内置网关运行中').waitFor();
+  await panel.getByText('暂无可用模型').waitFor();
+  await panel.getByRole('button',{name:'管理 Magpie'}).tap();
   assert.ok(await panel.evaluate(el=>el.getBoundingClientRect().right<=visualViewport.width+1));
   assert.equal((await (await fetch(url+'/api/v1/models/magpie')).json()).managed,true);
   await panel.getByRole('button',{name:'停止内置网关'}).tap();
-  await panel.getByText('内置网关待启动').waitFor();
+  await panel.getByText('已停止',{exact:true}).waitFor();
+  await page.reload();
+  await page.getByRole('button',{name:'使用 Magpie',exact:true}).tap();
+  await panel.getByText('已停止',{exact:true}).waitFor();
   await assert.rejects(fetch(`http://127.0.0.1:${port}/api/hello`));
 });
 
@@ -910,17 +965,12 @@ test('发行包从 Aura 发送消息，经真实 Magpie 转发到本地模拟模
   const page=await browser.newPage();
   page.setDefaultTimeout(15000);
   await page.goto(url);
-  await page.locator('#openSettings').click();
-  await page.locator('#modelHubDialog [data-tab="providers"]').click();
-  const panel=page.getByRole('region',{name:'Magpie 网关'});
-  await panel.getByText('内置网关待启动').waitFor();
-  await panel.getByRole('button',{name:'连接 Magpie'}).click();
-  await panel.getByText(/已同步 1 个模型/).waitFor();
-  const card=page.locator('#hubPaneProviders .provider-card').filter({hasText:'aura-example'});
-  await card.getByRole('button',{name:'启用',exact:true}).click();
-  await card.getByRole('button',{name:'使用中',exact:true}).waitFor();
-  await page.locator('#closeModelHub').click();
   await page.locator('#promptInput').fill('verify magpie routing');
+  await page.getByRole('button',{name:'使用 Magpie',exact:true}).click();
+  const panel=page.getByRole('region',{name:'Magpie 网关'});
+  await panel.getByRole('button',{name:'aura-example',exact:true}).click();
+  await page.locator('#modelHubDialog').waitFor({state:'hidden'});
+  assert.equal(await page.locator('#promptInput').inputValue(),'verify magpie routing');
   await page.locator('#promptInput').press('Enter');
   await page.locator('#timeline').getByText(/mock reply #/).last().waitFor();
   const chats=mock.getRequests().filter(r=>r.messages?.some(m=>m.content==='verify magpie routing'));
@@ -928,10 +978,11 @@ test('发行包从 Aura 发送消息，经真实 Magpie 转发到本地模拟模
 });
 
 test('Magpie 订阅授权取消、重试与同步', async t => {
+  let authorized = false;
   const gateway = http.createServer((req,res)=>{
     res.setHeader('content-type','application/json');
     if (req.url === '/api/hello') return res.end('{"name":"magpie","version":"fixture"}');
-    if (req.url === '/v1/models') return res.end('{"data":[{"id":"subscription/reviewer"}]}');
+    if (req.url === '/v1/models') return res.end(authorized ? '{"data":[{"id":"subscription/reviewer"}]}' : '{"data":[]}');
     res.writeHead(404).end();
   }).listen(0,'127.0.0.1');
   await once(gateway,'listening');
@@ -954,27 +1005,33 @@ esac
   await page.goto(url);
   await page.locator('#openSettings').tap();
   await page.locator('#modelHubDialog [data-tab="providers"]').tap();
-  await page.getByText('订阅授权',{exact:true}).tap();
-  await page.getByText(/授权由本机 Magpie/).waitFor();
-  const login = page.getByRole('button',{name:'授权 Claude'});
-  assert.ok(await login.isDisabled());
+  await page.getByText('暂无可用模型').waitFor();
+  const login = page.getByRole('button',{name:'登录 Claude'});
+  assert.equal(await page.getByRole('button',{name:/继续登录/}).count(),0);
   const codexRequest = page.waitForRequest('**/api/v1/models/magpie/login/codex');
-  await page.getByRole('button',{name:'授权 ChatGPT'}).tap();
+  await page.getByRole('button',{name:'登录 ChatGPT'}).tap();
   await codexRequest;
   await page.getByRole('button',{name:'取消授权'}).tap();
   await page.getByText(/已停止等待/).waitFor();
   const response = page.waitForResponse('**/api/v1/models/magpie/login/claude');
-  await page.getByRole('checkbox',{name:/我已了解/}).check();
   await login.tap();
-  await page.getByText(/授权完成/).waitFor();
+  await page.getByText(/账号可能被限制/).waitFor();
+  authorized = true;
+  await page.getByRole('button',{name:/继续登录/}).tap();
+  await page.getByText(/登录成功/).waitFor();
   assert.deepEqual(await (await response).json(),{authorized:true});
-  await page.getByText(/已同步 1 个模型/).waitFor();
+  await page.getByText(/已连接 · 1 个模型/).waitFor();
   assert.ok((await getHub()).providers.some(p=>p.models.includes('subscription/reviewer')));
   assert.equal(await page.getByText('example-private-callback').count(),0);
 });
 
 test('Magpie 独立开发、评审来源和单端恢复默认', async t => {
-  const {url,browser} = await launchTestHost(t, async () => {});
+  const listener = http.createServer((req,res)=>res.writeHead(404).end()).listen(0,'127.0.0.1');
+  await once(listener,'listening');
+  t.after(()=>listener.close());
+  const {url,browser} = await launchTestHost(t, async put => {
+    await put('magpie/settings.json',JSON.stringify({port:listener.address().port}));
+  });
   for (const [id, preset, models] of [['dev','custom',['edit','next']], ['review','magpie',['vendor/check:1']]]) {
     const saved = await fetch(url+'/api/v1/models/providers/'+id, {
       method:'PUT',body:JSON.stringify({preset_id:preset, name:id, base_url:'http://127.0.0.1:3333/v1', models})
@@ -989,7 +1046,7 @@ test('Magpie 独立开发、评审来源和单端恢复默认', async t => {
     await page.goto(url);
     await page.locator('#openSettings').tap();
     await page.locator('#modelHubDialog [data-tab="providers"]').tap();
-    await page.getByText('开发与评审模型',{exact:true}).tap();
+    await page.getByLabel('切换模型来源').selectOption({label:'开发与评审模型'});
   };
   await open();
   const codex = page.getByLabel('Codex 开发',{exact:true});

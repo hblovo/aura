@@ -24,6 +24,7 @@ const localMagpieID = "magpie-local"
 
 // LocalMagpie 只管理本次 Aura 启动的进程，外部实例仅通过 HTTP 访问。
 type LocalMagpie struct {
+	paused          bool
 	authorizing     atomic.Bool
 	hub             ModelHub
 	binary          string
@@ -113,12 +114,25 @@ func (g *LocalMagpie) getProvider(origin string) *ProviderView {
 
 func (g *LocalMagpie) handle(ctx context.Context, action MagpieAction) (MagpieStatus, error) {
 	var s MagpieStatus
+	// 用户手动停止后，重新打开模型列表不应再次启动进程。
+	prepare := action == MagpiePrepare
+	if prepare {
+		if g.paused {
+			action = MagpieInspect
+		} else {
+			action = MagpieConnect
+		}
+	} else if action == MagpieConnect {
+		g.paused = false
+	}
 	if action == MagpieStop {
 		if g.process == nil {
 			return s, errors.New("不能停止外部 Magpie 实例")
 		}
 		g.stop()
+		g.paused = true
 	}
+	s.Paused = g.paused
 	if f, err := os.Stat(g.binary); err == nil && f.Mode().IsRegular() && f.Mode().Perm()&0111 != 0 {
 		s.Bundled = true
 	}
@@ -154,6 +168,9 @@ func (g *LocalMagpie) handle(ctx context.Context, action MagpieAction) (MagpieSt
 			return s, errors.New("内置网关未响应，请停止后重新连接")
 		}
 		if !s.Bundled {
+			if prepare {
+				return s, nil
+			}
 			return s, errors.New("请打开本机 Magpie，或使用包含网关的 Aura 发行包")
 		}
 		version, err = g.start(ctx, origin)

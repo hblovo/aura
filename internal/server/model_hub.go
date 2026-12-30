@@ -199,6 +199,9 @@ func (s *serverImpl) handleMagpie(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodPost:
 		action = modelhub.MagpieConnect
+		if r.URL.Query().Get("auto") == "1" {
+			action = modelhub.MagpiePrepare
+		}
 	case http.MethodDelete:
 		action = modelhub.MagpieStop
 	}

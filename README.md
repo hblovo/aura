@@ -32,7 +32,7 @@ Open the **Open PWA** link printed in the terminal. Keep the link private becaus
 
 For a live model, set `AURA_API_KEY` before starting Aura. Use `AURA_BASE_URL` and `AURA_MODEL` to select an OpenAI-compatible endpoint and model.
 
-The [Aura + Magpie bundle](docs/magpie.md) includes a local model gateway. Open **模型星系 → 模型来源 → 连接 Magpie** on the host computer to import its models without changing the active model.
+The [Aura + Magpie bundle](docs/magpie.md) includes a local model gateway. On the host computer, choose **使用 Magpie** and pick a model. If the list is empty, sign in with an existing subscription.
 
 ## 项目与使用说明
 

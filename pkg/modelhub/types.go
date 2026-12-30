@@ -177,12 +177,14 @@ type MagpieAction int
 const (
 	MagpieInspect MagpieAction = iota
 	MagpieConnect
+	MagpiePrepare
 	MagpieStop
 	magpieRestore
 	magpieRefresh
 )
 
 type MagpieStatus struct {
+	Paused     bool   `json:"paused,omitempty"`
 	Online     bool   `json:"online"`
 	Managed    bool   `json:"managed"`
 	Bundled    bool   `json:"bundled"`

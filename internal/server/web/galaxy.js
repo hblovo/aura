@@ -347,6 +347,25 @@
     return "aura";
   }
 
+  // 只调整显示名，搜索和提交始终保留网关返回的完整 ID。
+  function getModelName(provider, id, slash = -1) {
+    if (provider?.preset_id !== "magpie") return id;
+    if (id.startsWith("codex/gpt-")) {
+      return id.slice(6).replace(/^gpt-(\d[.\d]*)-([a-z])/, (_,version,initial) => "GPT-" + version + " " + initial.toUpperCase());
+    }
+    if (id.startsWith("moonshot-cn/kimi-k")) return id.replace("moonshot-cn/kimi-k","Kimi K").replace(/-pro$/, " Pro");
+    return slash > 0 ? id.slice(slash + 1) : id;
+  }
+
+  function getActiveModelLabel() {
+    if (hubState.active.mode === "startup") return hubState.startup_model_id || "演示模式";
+    if (hubState.active.mode === "provider") {
+      const provider = providerById(hubState.active.provider_id);
+      if (provider?.preset_id === "magpie") return getModelName(provider,hubState.active.model || provider.default_model);
+    }
+    return hubState.active_label || "默认模型";
+  }
+
   function updateComposerModel() {
     if (!hubState) return;
     const button = $("composeModelBtn");
@@ -354,7 +373,7 @@
       const name = ({ builtin: "Aura", codex: "Codex", "claude-code": "Claude Code" })[conversationHarnessID] || conversationHarnessID;
       const p = providerById(conversationModelTarget?.provider_id);
       button.innerHTML = window.renderCompanyLogo(engineLogo[conversationHarnessID],14) + "<span>" + escapeHTML(name) + "</span>";
-      if (conversationModelTarget) button.innerHTML += " · " + window.renderCompanyLogo(p?.preset_id,14) + "<span>" + escapeHTML(conversationModelTarget.model) + "</span>";
+      if (conversationModelTarget) button.innerHTML += " · " + window.renderCompanyLogo(p?.preset_id,14) + "<span>" + escapeHTML(getModelName(p,conversationModelTarget.model)) + "</span>";
       updateEffortModel(p?.protocol || conversationHarnessID, conversationModelTarget?.model || "",
         conversationModelTarget?.model || name + " 默认模型", conversationModelTarget ? null : conversationEffortChoices);
       button.title = "选择执行引擎和模型";
@@ -367,14 +386,14 @@
     const model = startup ? hubState.startup_model_id : primary?.model || source?.default_model;
     updateEffortModel(startup ? "openai" : source?.protocol || "", model || "", model || hubState.active_label || "默认模型");
     button.title = "选择执行引擎和模型";
-    button.innerHTML = `${window.renderCompanyLogo(getActiveLogoId(), 14)}<span>${escapeHTML(hubState.active_label || "默认模型")}</span>`;
+    button.innerHTML = `${window.renderCompanyLogo(getActiveLogoId(), 14)}<span>${escapeHTML(getActiveModelLabel())}</span>`;
   }
 
   function updateToolbarAndComposer() {
     if (!hubState) return;
     const logoId = getActiveLogoId();
-    const label = hubState.active_label || "默认模型";
-    const isDemo = hubState.active?.mode === "startup";
+    const label = getActiveModelLabel();
+    const isDemo = hubState.active?.mode === "startup" && !hubState.startup_model_id;
 
     const topBtn = $("openSettings");
     if (topBtn) {
@@ -392,7 +411,10 @@
       badge.textContent = `已接入 ${hubState.configured_count || 0} 家 · ${hubState.total_models || 0} 个模型`;
     }
     const cta = $("homeGalaxyCta");
-    if (cta) {
+    $("homeMagpie").hidden = !hubState.can_manage_local;
+    if (hubState.can_manage_local) {
+      cta.textContent = "模型星系";
+    } else if (cta) {
       cta.innerHTML = `${window.renderCompanyLogo(logoId, 14)}<span>当前：${escapeHTML(label)} · 打开 Aura 模型星系</span>`;
     }
     if (homeGalaxy) {
@@ -435,14 +457,13 @@
     } else if (!editingProviderID) {
       editingProviderID = selectedPresetID;
     }
-    if (tab !== "providers") subscriptionLogin?.abort();
     activeTab = tab;
     $("modelHubDialog").showModal();
     if (!modalGalaxy) {
       modalGalaxy = new OrbitalGalaxy($("hubGalaxyViewport"), {
         mini: false,
         onSelect: (pid) => {
-          selectCompany(pid);
+          browsePreset(pid);
         },
         onCoreClick: () => {
           switchHubTab("routing");
@@ -461,6 +482,9 @@
   }
 
   function switchHubTab(tab) {
+    clearTimeout(magpieTimer);
+    if (tab !== "providers") subscriptionLogin?.abort();
+    else sourcePage = hubState?.can_manage_local ? "magpie" : "";
     activeTab = tab;
     document.querySelectorAll(".hub-tab").forEach(btn => {
       btn.classList.toggle("is-active", btn.dataset.tab === tab);
@@ -472,6 +496,7 @@
     $("hubPaneProviders").hidden = tab !== "providers";
     $("hubPaneRouting").hidden = tab !== "routing";
     renderHubViews();
+    if (tab === "providers" && sourcePage === "magpie") updateMagpie("prepare");
     if (tab === "galaxy" && modalGalaxy) {
       requestAnimationFrame(() => modalGalaxy.layoutFrame());
     }
@@ -480,7 +505,7 @@
   function selectCompany(presetId, explicitProviderId = "") {
     selectedPresetID = presetId;
     const saved = explicitProviderId ? providerById(explicitProviderId) : providerByPreset(presetId);
-    editingProviderID = saved ? saved.id : presetId;
+    editingProviderID = saved?.id || explicitProviderId || presetId;
     draftModels = [...(saved?.models || [])];
     draftInputLimits = saved?.input_limits || {};
     if (modalGalaxy && hubState) {
@@ -516,7 +541,7 @@
         <span>${escapeHTML(p.name)}</span>
         ${configuredPresets.has(p.id) ? '<span class="chip-dot"></span>' : ""}
       `;
-      btn.onclick = () => selectCompany(p.id);
+      btn.onclick = () => browsePreset(p.id);
       strip.appendChild(btn);
     });
   }
@@ -897,7 +922,7 @@
       if (hubState) {
         const native = engine === "builtin";
         add(native ? getActiveLogoId() : engineLogo[engine], native ? "跟随模型星系" : "引擎默认",
-          native ? hubState.active_label : engine, null);
+          native ? getActiveModelLabel() : engine, null);
         for (const p of hubState.providers || []) {
           if (!isCompatibleSource(engine, p)) continue;
           for (const model of providerModels(p)) add(p.preset_id, model, p.name, {provider_id:p.id, model});
@@ -997,7 +1022,7 @@
         sources.replaceChildren();
         const native = e.id === "builtin";
         const fallback = choice(sources, native ? getActiveLogoId() : engineLogo[e.id],
-          native ? "跟随模型星系" : "引擎默认", native ? hubState.active_label : e.name + " 配置", b => selectSource(null, b));
+          native ? "跟随模型星系" : "引擎默认", native ? getActiveModelLabel() : e.name + " 配置", b => selectSource(null, b));
         let keep = null;
         for (const p of hubState.providers || []) {
           if (!isCompatibleSource(e.id, p)) continue;
@@ -1036,22 +1061,307 @@
     } catch (err) { status.textContent = extractErr(err); }
   }
 
+  // 模型来源页沿用星系配置。只有显式选择模型才会修改默认值或会话。
+  let sourcePage = "";
+  let magpieStatus;
+  let magpieBusy = false;
+  let magpieTimer;
+  let magpieError = "";
   let subscriptionLogin;
-  let subscriptionMessage = "";
   let savingDevelopment = false;
+  let choosingModel = false;
 
-  function paintSubscription() {
-    if (!$("subscriptionInfo")) return;
+  function showSource(page) {
+    if (page === sourcePage) return;
+    subscriptionLogin?.abort();
+    clearTimeout(magpieTimer);
+    sourcePage = page;
+    renderProvidersPane();
+    if (page === "magpie") updateMagpie("prepare");
+    const picker = $("sourcePicker");
+    if (picker.offsetWidth) picker.focus({preventScroll:true});
+    else $("hubPaneProviders").querySelector('.source-nav [aria-pressed=true]').focus({preventScroll:true});
+  }
+
+  function browsePreset(id) {
+    if (id === "magpie" && hubState?.can_manage_local) {
+      switchHubTab("providers");
+      return;
+    }
+    selectCompany(id);
+    if (activeTab !== "galaxy") switchHubTab("galaxy");
+  }
+
+  function editSource(preset, provider) {
+    selectCompany(preset, provider);
+    switchHubTab("galaxy");
+  }
+
+  function renderProvidersPane() {
+    const pane = $("hubPaneProviders");
+    if (!pane || !hubState || activeTab !== "providers") return;
+    const local = hubState.can_manage_local;
+    const providers = hubState.providers || [];
+    const localID = magpieStatus?.provider_id || "magpie-local";
+    const pages = [];
+    if (local) pages.push(["magpie", "magpie", "Magpie"]);
+    for (const p of providers) {
+      if (local && p.id === localID && p.preset_id === "magpie") continue;
+      pages.push(["provider/" + p.id, p.preset_id, p.name]);
+    }
+    pages.push(["startup", "aura", "启动配置"]);
+    if (hubState.can_manage_secrets) pages.push(["add", "", "添加来源"]);
+    if (local) pages.push(["development", "", "开发与评审模型"]);
+    if (!pages.some(([id]) => id === sourcePage)) sourcePage = pages[0][0];
+    const draft = sourcePage === "development" && $("developmentCodex") && readDevelopmentModels();
+    pane.innerHTML = `<div class="source-layout">
+      <nav class="source-nav" aria-label="管理模型来源">${pages.map(([id,logo,name]) =>
+        `<button type="button" data-source="${escapeHTML(id)}" aria-pressed="${id === sourcePage}">
+          ${logo ? window.renderCompanyLogo(logo,20) : id === "add" ? '<span aria-hidden="true">＋</span>' : icon("prompt")}
+          <span>${escapeHTML(name)}</span>
+        </button>`).join("")}</nav>
+      <div id="sourceContent"></div></div>`;
+    const nav = pane.querySelector("nav");
+    for (const button of nav.children) button.onclick = () => showSource(button.dataset.source);
+    const selected = nav.querySelector('[aria-pressed="true"]');
+    nav.scrollTop = Math.max(0,selected.offsetTop - nav.clientHeight + selected.offsetHeight);
+    const body = $("sourceContent");
+    // 手机把来源切换合并进标题，避免两排横向导航。
+    const title = name => `<h3><span>${escapeHTML(name)}</span>
+      <select aria-label="切换模型来源" id="sourcePicker">${pages.map(([id,,text]) =>
+        `<option value="${escapeHTML(id)}" ${id === sourcePage ? "selected" : ""}>${escapeHTML(text)}</option>`).join("")}</select></h3>`;
+    const sourceHeader = (logo, name, subtitle, actions = "") => `<header class="source-heading">
+      <div class="source-mark">${window.renderCompanyLogo(logo, 30)}</div>
+      <div class="source-name">${title(name)}<span id="sourceState">${escapeHTML(subtitle)}</span></div>
+      ${actions}
+    </header>`;
+    body.onchange = event => {
+      if (event.target.id === "sourcePicker") showSource(event.target.value);
+    };
+
+    if (sourcePage === "add") {
+      body.innerHTML = `${title("添加模型来源")}<div class="source-presets"></div>`;
+      for (const preset of hubState.presets || []) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.innerHTML = window.renderCompanyLogo(preset.id, 22) + escapeHTML(preset.name);
+        btn.onclick = () => {
+          if (preset.id !== "custom") return browsePreset(preset.id);
+          selectCompany("custom","custom-" + Date.now().toString(36));
+          switchHubTab("galaxy");
+        };
+        body.lastElementChild.append(btn);
+      }
+      return;
+    }
+    if (sourcePage === "development") {
+      body.innerHTML = `${title("开发与评审模型")}
+        <p>用于下一次本机 <code>aura develop</code> 任务，不影响聊天。</p>
+        <div class="development-models">
+          <div class="hub-field"><label for="developmentCodex">Codex 开发</label><select id="developmentCodex"></select></div>
+          <div class="hub-field"><label for="developmentClaude">Claude Code 评审</label><select id="developmentClaude"></select></div>
+        </div>
+        <div class="source-actions"><button type="button" class="hub-btn primary" id="saveDevelopment">保存协作配置</button><span id="developmentInfo" role="status"></span></div>`;
+      bindDevelopmentModels(draft);
+      return;
+    }
+    if (sourcePage === "startup") {
+      body.innerHTML = sourceHeader("aura","启动配置",hubState.startup_model_id || "演示模式") +
+        `<button type="button" class="hub-btn" id="useStartupBtn">切回启动默认模式</button><p role="status" id="sourceInfo"></p>`;
+      $("useStartupBtn").onclick = () => chooseSourceModel(null);
+      return;
+    }
+    const magpie = sourcePage === "magpie";
+    const p = providerById(magpie ? localID : sourcePage.slice("provider/".length));
+    body.innerHTML = `<section class="source-view" ${magpie ? 'id="magpieGateway" aria-label="Magpie 网关"' : ''}>
+      ${magpie ? sourceHeader("magpie","Magpie","正在查找模型…",`
+        <button type="button" class="source-add" id="addSubscription" aria-expanded="false">添加账号</button>
+        <button type="button" class="source-more" id="manageMagpie" aria-label="管理 Magpie" aria-expanded="false">•••</button>`)
+        : sourceHeader(p.preset_id,p.name,p.enabled ? providerModels(p).size + " 个模型" : "已停用",'<button type="button" class="hub-btn" id="editSource">配置</button>')}
+      ${magpie ? `<div id="magpieSettings" class="source-actions" hidden>
+        <small id="magpieVersion"></small>
+        <button type="button" class="hub-btn" id="connectMagpie">刷新模型</button>
+        <button type="button" class="hub-btn" id="configureMagpie">高级配置</button>
+        <button type="button" class="hub-btn danger" id="stopMagpie" hidden>停止内置网关</button>
+      </div>
+      <div id="subscriptionPanel" hidden>
+        <div id="loginIntro" hidden>
+          <div class="subscription-pair" aria-hidden="true">${window.renderCompanyLogo("aura",32)}${window.renderCompanyLogo("magpie",36)}</div>
+          <h4>使用已有订阅</h4>
+          <p>登录后，Magpie 会在这台电脑上查找可用模型。</p>
+        </div>
+        <div id="loginChoices">
+          <button type="button" id="loginCodex">${window.renderCompanyLogo("openai",22)}登录 ChatGPT</button>
+          <button type="button" id="loginClaude">${window.renderCompanyLogo("anthropic",22)}登录 Claude</button>
+        </div>
+        <div id="claudeConsent" hidden>
+          <p>通过第三方使用 Claude 订阅，账号可能被限制或停用。</p>
+          <div class="source-actions"><button type="button" class="hub-btn" id="declineClaude">返回</button>
+          <button type="button" class="hub-btn primary" id="confirmClaude">我已了解，继续登录</button></div>
+        </div>
+        <div id="loginWaiting" hidden>请在浏览器中完成登录 <button type="button" class="hub-btn" id="cancelLogin">取消授权</button></div>
+      </div>
+      <button type="button" id="retryMagpie" class="hub-btn" hidden>重新连接</button>` : ""}
+      <p role="status" id="sourceInfo"></p>
+      <div id="sourceCatalog" hidden>
+        <div class="source-tools">
+          <label>${icon("search")}<input type="search" aria-label="搜索来源模型" id="sourceSearch" placeholder="搜索模型" autocomplete="off"></label>
+          <select id="sourceScope" aria-label="应用范围"><option value="global">全局默认</option><option value="chat">当前对话</option></select>
+        </div>
+        <div id="sourceModels"></div>
+      </div>
+    </section>`;
+    const scope = $("sourceScope");
+    const chat = activeConvId && executionConversationID === activeConvId && (magpie ? ["builtin","codex","claude-code"].includes(conversationHarnessID) : isCompatibleSource(conversationHarnessID,p));
+    scope.disabled = !chat;
+    scope.value = chat ? "chat" : "global";
+    const filter = () => renderSourceModels(magpie ? providerById(magpieStatus?.provider_id) : p);
+    $("sourceSearch").oninput = scope.onchange = filter;
+    if (!magpie) {
+      $("editSource").onclick = () => editSource(p.preset_id,p.id);
+      if (p.enabled) filter();
+      return;
+    }
+    bindMagpie();
+  }
+
+  function renderSourceModels(provider) {
+    const catalog = $("sourceCatalog");
+    const models = provider ? providerModels(provider) : new Set();
+    const list = $("sourceModels");
+    list.replaceChildren();
+    catalog.hidden = !models.size;
+    if (catalog.hidden) return;
+    const search = $("sourceSearch").value.trim().toLowerCase();
+    const groups = new Map();
+    const magpie = provider.preset_id === "magpie";
+    const brands = {
+      __proto__:null,
+      codex:["openai","ChatGPT · Codex"], claude:["anthropic","Claude"],
+      "moonshot-cn":["kimi","Moonshot Kimi"], moonshot:["kimi","Moonshot Kimi"],
+      gemini:["google","Gemini"]
+    };
+    for (const id of models) {
+      const slash = magpie ? id.indexOf("/") : -1;
+      const group = slash > 0 ? id.slice(0,slash) : "";
+      const name = getModelName(provider,id,slash);
+      const [brand, title] = brands[group] || [group ? "custom" : provider.preset_id,group || "可用模型"];
+      if (!`${id} ${title} ${name}`.toLowerCase().includes(search)) continue;
+      if (!groups.has(group)) groups.set(group,{brand,title,rows:[]});
+      groups.get(group).rows.push({id,name});
+    }
+    const selected = $("sourceScope").value === "chat" ? conversationModelTarget : hubState.active;
+    for (const {brand,title,rows} of groups.values()) {
+      const heading = document.createElement("h4");
+      heading.innerHTML = window.renderCompanyLogo(brand,18) + escapeHTML(title) + "<small>" + rows.length + "</small>";
+      list.append(heading);
+      for (const {id,name} of rows) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.dataset.model = id;
+        button.title = id;
+        const chosen = selected?.provider_id === provider.id && (selected.model || provider.default_model) === id;
+        button.setAttribute("aria-pressed", String(chosen));
+        const limit = provider.input_limits?.[id];
+        const context = limit >= 1000000 ? +(limit/1000000).toFixed(1) + "M" : Math.round(limit/1000) + "K";
+        button.innerHTML = `<span>${escapeHTML(name)}</span>${limit ? `<small aria-hidden="true">${context}</small>` : ""}`;
+        button.onclick = () => chooseSourceModel({provider_id:provider.id,model:id});
+        list.append(button);
+      }
+    }
+    if (!groups.size) list.textContent = "没有匹配的模型";
+    list.scrollTop = 0;
+  }
+
+  async function chooseSourceModel(target) {
+    if (choosingModel || subscriptionLogin) return;
+    const dialog = $("modelHubDialog");
+    const body = $("sourceContent");
+    const info = $("sourceInfo");
+    const chat = target && $("sourceScope").value === "chat";
+    if (chat && (!activeConvId || activeConvId !== executionConversationID)) return dialog.close();
+    choosingModel = true;
+    body.inert = true;
+    info.textContent = "正在切换…";
+    try {
+      if (chat) {
+        await applyExecution(activeConvId,conversationHarnessID,target,AbortSignal.timeout(15000));
+      } else {
+        hubState = await api("/api/v1/models/active", {method:"PUT", signal:AbortSignal.timeout(15000),
+          body:JSON.stringify(target ? {mode:"provider",...target} : {mode:"startup"})});
+        updateToolbarAndComposer();
+      }
+      if (body.isConnected && dialog.open) {
+        dialog.close();
+        $("promptInput").focus({preventScroll:true});
+      }
+    } catch (err) {
+      if (info.isConnected) info.textContent = extractErr(err);
+    } finally {
+      choosingModel = false;
+      body.inert = false;
+    }
+  }
+
+  function bindMagpie() {
+    const settings = $("magpieSettings");
+    const login = $("subscriptionPanel");
+    $("manageMagpie").onclick = () => {
+      settings.hidden = !settings.hidden;
+      $("manageMagpie").setAttribute("aria-expanded",String(!settings.hidden));
+    };
+    $("addSubscription").onclick = () => {
+      login.hidden = !login.hidden;
+      $("addSubscription").setAttribute("aria-expanded",String(!login.hidden));
+      $("claudeConsent").hidden = true;
+      $("loginChoices").hidden = false;
+    };
+    $("loginCodex").onclick = () => loginSubscription("codex");
+    $("loginClaude").onclick = () => {
+      $("loginIntro").hidden = true;
+      $("loginChoices").hidden = true;
+      $("claudeConsent").hidden = false;
+      $("confirmClaude").focus();
+    };
+    $("declineClaude").onclick = () => {
+      $("claudeConsent").hidden = true;
+      $("loginChoices").hidden = false;
+      $("loginIntro").hidden = !$("sourceCatalog").hidden;
+      $("loginClaude").focus();
+    };
+    $("confirmClaude").onclick = () => loginSubscription("claude");
+    $("cancelLogin").onclick = () => subscriptionLogin?.abort();
+    $("configureMagpie").onclick = () => editSource("magpie",magpieStatus?.provider_id);
+    $("connectMagpie").onclick = $("retryMagpie").onclick = () => updateMagpie("POST");
+    $("stopMagpie").onclick = () => updateMagpie("DELETE");
+    paintMagpie();
+  }
+
+  function paintMagpie() {
+    if (!$("magpieGateway")) return;
+    const state = magpieStatus;
     const pending = !!subscriptionLogin;
-    const available = !!magpieStatus?.bundled;
-    $("subscriptionInfo").textContent = pending
-      ? "请在本机浏览器完成授权。关闭面板或切换标签会取消等待。"
-      : subscriptionMessage || (available ? "授权由本机 Magpie 处理，完成后自动同步模型。" :
-        "授权由本机 Magpie 处理。请使用完整发行包，或在 Magpie 中登录后同步模型。");
-    $("loginCodex").disabled = pending || !available || magpieBusy;
-    $("loginClaude").disabled = $("loginCodex").disabled || !$("claudeRisk").checked;
-    $("claudeRisk").disabled = pending;
-    $("cancelLogin").hidden = !pending;
+    const provider = state?.online && !state.empty && !magpieError && providerById(state.provider_id);
+    const label = $("sourceState");
+    label.classList.toggle("online",!!state?.online && !magpieError);
+    label.textContent = magpieBusy ? "正在查找模型…" : magpieError ? "连接未完成" :
+      provider ? "已连接 · " + provider.models.length + " 个模型" :
+      state?.online ? "暂无可用模型" : state?.paused ? "已停止" : "未连接";
+    $("magpieVersion").textContent = state?.version ? "Magpie " + state.version : "本机 Magpie";
+    $("stopMagpie").hidden = !state?.managed;
+    $("retryMagpie").hidden = !!state?.online && !magpieError || magpieBusy || pending;
+    $("connectMagpie").disabled = $("stopMagpie").disabled = pending || magpieBusy;
+    $("addSubscription").hidden = !provider || !state.bundled || pending || magpieBusy;
+    $("loginIntro").hidden = !!provider || pending || !$("claudeConsent").hidden;
+    $("loginWaiting").hidden = !pending;
+    $("loginChoices").hidden = pending || !$("claudeConsent").hidden;
+    const offerLogin = state?.bundled && !state.paused && !magpieError && !magpieBusy;
+    $("subscriptionPanel").hidden = !pending && !(offerLogin && (!provider || $("addSubscription").getAttribute("aria-expanded") === "true"));
+    $("loginClaude").disabled = $("loginCodex").disabled = magpieBusy;
+    $("sourceCatalog").inert = pending || magpieBusy;
+    renderSourceModels(provider);
+    $("sourceInfo").textContent = magpieError || (!provider && !pending && !magpieBusy && !state?.paused && !state?.bundled ?
+      "在本机 Magpie 中启用模型后刷新，或使用包含 Magpie 的 Aura 发行包。" : "");
   }
 
   async function loginSubscription(provider) {
@@ -1059,25 +1369,74 @@
     const controller = new AbortController();
     subscriptionLogin = controller;
     clearTimeout(magpieTimer);
+    $("claudeConsent").hidden = true;
     paintMagpie();
-    $("cancelLogin").focus({preventScroll:true});
-    let authorized = false;
+    $("cancelLogin").focus();
+    let message = "";
     try {
       await api("/api/v1/models/magpie/login/" + provider, {
-        method:"POST", signal:controller.signal,
-        body:JSON.stringify({accept_risk:provider === "claude" && $("claudeRisk").checked})
+        method:"POST", signal:controller.signal,body:JSON.stringify({accept_risk:provider === "claude"})
       });
-      authorized = true;
-      subscriptionMessage = "授权完成。若未看到模型，请在 Magpie 中启用相应来源后同步。";
     } catch (err) {
-      subscriptionMessage = controller.signal.aborted ? "已停止等待。若已完成登录，可手动同步模型。" : extractErr(err);
+      message = controller.signal.aborted ? "已停止等待，可重新登录。" : extractErr(err);
     } finally {
       subscriptionLogin = null;
-      if ($("claudeRisk")) $("claudeRisk").checked = false;
+    }
+    if (!isMagpieOpen()) return;
+    if (message) {
       paintMagpie();
-      await updateMagpie(authorized ? "POST" : "GET");
-      if (activeTab === "providers" && $("modelHubDialog").open && $("subscriptionPanel")?.open) {
-        $("subscriptionInfo").focus({preventScroll:true});
+      magpieTimer = setTimeout(()=>updateMagpie("GET"),10000);
+      $("sourceInfo").textContent = message;
+      $("loginCodex").focus();
+      return;
+    }
+    $("addSubscription").setAttribute("aria-expanded","false");
+    await updateMagpie("POST");
+    if (isMagpieOpen() && !magpieError) {
+      $("sourceInfo").textContent = magpieStatus?.empty ? "登录成功。请在 Magpie 中启用模型后刷新。" : "登录成功，请选择模型。";
+    }
+  }
+
+  function isMagpieOpen() {
+    return activeTab === "providers" && sourcePage === "magpie" && $("modelHubDialog").open && !!$("magpieGateway");
+  }
+
+  async function updateMagpie(method) {
+    if (!isMagpieOpen() || subscriptionLogin || magpieBusy) return;
+    clearTimeout(magpieTimer);
+    const inspect = method === "GET";
+    let repaint = true;
+    magpieBusy = true;
+    if (!inspect) {
+      $("magpieSettings").hidden = true;
+      $("manageMagpie").setAttribute("aria-expanded","false");
+      paintMagpie();
+    }
+    try {
+      const state = await api("/api/v1/models/magpie" + (method === "prepare" ? "?auto=1" : ""),
+        {method:method === "prepare" ? "POST" : method,signal:AbortSignal.timeout(24000)});
+      const changed = state.provider_id && state.updated_at !== providerById(state.provider_id)?.updated_at;
+      // 状态探测不返回目录是否为空，不用旧目录覆盖最近一次同步的结果。
+      const unchanged = state.online === magpieStatus?.online && state.managed === magpieStatus?.managed &&
+        state.paused === magpieStatus?.paused && state.provider_id === magpieStatus?.provider_id;
+      if (inspect && !changed && (unchanged || (magpieError && state.online))) {
+        repaint = false;
+        return;
+      }
+      if (changed) {
+        hubState = await api("/api/v1/models/hub");
+        updateToolbarAndComposer();
+        if (sourcePage === "development") renderProvidersPane();
+      }
+      magpieError = "";
+      magpieStatus = state;
+    } catch (err) {
+      magpieError = extractErr(err);
+    } finally {
+      magpieBusy = false;
+      if (isMagpieOpen()) {
+        if (repaint || $("sourceCatalog").inert) paintMagpie();
+        magpieTimer = setTimeout(()=>updateMagpie("GET"),10000);
       }
     }
   }
@@ -1115,8 +1474,8 @@
       status.textContent = "正在保存…";
       try {
         const saved = await api("/api/v1/models/development",{method:"PUT",body});
-        if (!$("developmentInfo")) return;
         hubState.development = saved;
+        if (!$("developmentInfo")) return;
         $("developmentInfo").textContent = "已保存，下次运行 aura develop 时生效。";
       } catch (err) {
         if ($("developmentInfo")) $("developmentInfo").textContent = extractErr(err);
@@ -1130,256 +1489,6 @@
   function readDevelopmentModels() {
     const read = select => select.value ? JSON.parse(select.value) : {provider_id:"",model:""};
     return {codex:read($("developmentCodex")),claude:read($("developmentClaude"))};
-  }
-
-  let magpieBusy = false;
-  let magpieStatus;
-  let magpieMessage = "";
-  let magpieTimer;
-
-  function paintMagpie() {
-    const panel = $("magpieGateway");
-    if (!panel) return;
-    const state = magpieStatus;
-    const connect = $("connectMagpie");
-    const stop = $("stopMagpie");
-    const label = $("magpieState");
-    label.classList.toggle("ok", !!state?.online);
-    label.textContent = !state ? "未连接" : state.online
-      ? (state.managed ? "内置网关运行中" : state.provider_id ? "复用本机实例" : "已检测到本机实例")
-      : state.bundled ? "内置网关待启动" : "未检测到网关";
-    $("magpieInfo").textContent = magpieMessage || (state?.provider_id
-      ? `已同步 ${state.model_count} 个模型` + (state.online ? " · 在下方选择并启用" : " · 当前离线")
-      : "优先复用本机网关，连接后保留当前模型");
-    $("magpieVersion").textContent = state?.version ? "v" + state.version : "";
-    stop.hidden = !state?.managed;
-    paintSubscription();
-    connect.disabled = stop.disabled = magpieBusy || !!subscriptionLogin;
-    connect.textContent = state?.online && (state.provider_id || state.empty) ? "同步模型" : "连接 Magpie";
-  }
-
-  async function updateMagpie(method = "GET") {
-    if (subscriptionLogin || magpieBusy || !$("magpieGateway") || activeTab !== "providers" || !$("modelHubDialog").open) return;
-    clearTimeout(magpieTimer);
-    magpieBusy = true;
-    const focus = method !== "GET" && $("magpieGateway").contains(document.activeElement);
-    if (method !== "GET") magpieMessage = method === "POST" ? "正在连接并同步模型…" : "正在停止内置网关…";
-    paintMagpie();
-    try {
-      const state = await api("/api/v1/models/magpie", {method});
-      if (method !== "GET" || state.online !== magpieStatus?.online) magpieMessage = "";
-      magpieStatus = state;
-      if (state.empty) magpieMessage = "目录为空，请在 Magpie 中启用模型后重新同步。已保存的模型不变。";
-      const changed = state.provider_id && state.updated_at !== providerById(state.provider_id)?.updated_at;
-      if (!state.empty && (method === "POST" || changed)) {
-        magpieMessage = "";
-        hubState = await api("/api/v1/models/hub");
-        updateToolbarAndComposer();
-        if (activeTab === "providers" && $("modelHubDialog").open) renderHubViews();
-      }
-    } catch (err) {
-      if (method === "GET") magpieStatus = null;
-      magpieMessage = extractErr(err);
-    } finally {
-      magpieBusy = false;
-      paintMagpie();
-      if (activeTab === "providers" && $("modelHubDialog").open && $("magpieGateway")) {
-        if (focus && (document.activeElement === document.body || document.activeElement === $("modelHubDialog"))) {
-          $("connectMagpie").focus({preventScroll:true});
-        }
-        magpieTimer = setTimeout(updateMagpie, 10000);
-      }
-    }
-  }
-
-
-  function renderProvidersPane() {
-    const pane = $("hubPaneProviders");
-    if (!pane || !hubState) return;
-    const providers = hubState.providers || [];
-    const routes = hubState.routes || [];
-    const keepDraft = activeTab === "providers" && $("developmentPanel")?.open;
-    const draft = keepDraft && readDevelopmentModels();
-    const keepLogin = activeTab === "providers" && $("subscriptionPanel")?.open;
-    const step1Done = providers.length > 0;
-    const step2Done = routes.length > 0;
-    const isStartupActive = hubState.active?.mode === "startup";
-
-    pane.innerHTML = `
-      <div class="hub-scroll-pane">
-        ${hubState.can_manage_local ? `<section class="magpie-gateway" id="magpieGateway" aria-label="Magpie 网关">
-          ${window.renderCompanyLogo("magpie", 28)}
-          <div class="qs-body">
-            <div class="magpie-heading"><strong>Magpie</strong><small id="magpieVersion"></small><span class="status-chip" id="magpieState"></span></div>
-            <p id="magpieInfo" role="status"></p>
-          </div>
-          <div class="magpie-actions">
-            <button type="button" class="hub-btn" id="stopMagpie" hidden>停止内置网关</button>
-            <button type="button" class="hub-btn primary" id="connectMagpie">连接 Magpie</button>
-          </div>
-          <details class="local-model-settings" id="subscriptionPanel">
-            <summary>订阅授权</summary>
-            <p id="subscriptionInfo" role="status" tabindex="-1"></p>
-            <div class="magpie-actions">
-              <button type="button" class="hub-btn" id="loginCodex">授权 ChatGPT</button>
-              <button type="button" class="hub-btn" id="loginClaude">授权 Claude</button>
-              <button type="button" class="hub-btn" id="cancelLogin" hidden>取消授权</button>
-            </div>
-            <label><input type="checkbox" id="claudeRisk"> 我已了解通过第三方使用 Claude 订阅可能导致账号被限制或停用。</label>
-            <p>浏览器未打开或需要粘贴回调时，请先取消，再在本机终端运行 <code>aura subscription login codex</code> 或 <code>aura subscription login claude</code>。</p>
-          </details>
-          <details class="local-model-settings" id="developmentPanel">
-            <summary>开发与评审模型</summary>
-            <p>仅用于本机 aura develop。Codex 需要 Responses 接口，Claude Code 需要 Messages 接口。当前对话保持不变。</p>
-            <div class="development-models">
-              <div class="hub-field"><label for="developmentCodex">Codex 开发</label><select id="developmentCodex"></select></div>
-              <div class="hub-field"><label for="developmentClaude">Claude Code 评审</label><select id="developmentClaude"></select></div>
-            </div>
-            <div class="magpie-actions"><button type="button" class="hub-btn" id="saveDevelopment">保存协作配置</button><span id="developmentInfo" role="status"></span></div>
-          </details>
-        </section>` : ""}
-        <div class="quickstart-card">
-          <div class="quickstart-head">
-            <span>快速上手 · 已完成 ${(step1Done ? 1 : 0) + (step2Done ? 1 : 0)}/2</span>
-            <span style="font-size:12px;color:var(--secondary);font-weight:400;">Aura 原生多协议直连（OpenAI / Anthropic / Gemini）</span>
-          </div>
-          <div class="qs-step">
-            <span class="qs-badge ${step1Done ? "done" : ""}">${step1Done ? "✓" : "1"}</span>
-            <div class="qs-body">
-              <strong>添加模型来源</strong>
-              <p>${step1Done ? `已接入 ${providers.length} 家供应商，共 ${hubState.total_models} 个模型可用` : "在星系视图或下方点击任意 AI 公司，填入密钥即可秒级接入"}</p>
-            </div>
-            <button type="button" class="hub-btn" id="qsGotoGalaxy">从星系接入</button>
-          </div>
-          <div class="qs-step">
-            <span class="qs-badge ${step2Done ? "done" : ""}">${step2Done ? "✓" : "2"}</span>
-            <div class="qs-body">
-              <strong>设置容灾路由（可选）</strong>
-              <p>路由组把每个请求发给合适的模型，一个模型限流或出错时自动交给下一个</p>
-            </div>
-            <div style="display:flex;gap:6px;flex-wrap:wrap;">
-              ${providers.length >= 1 && hubState.can_manage_secrets ? `<button type="button" class="hub-btn accent" id="qsAutoBudgetBtn">添加「便宜优先」</button>` : ""}
-              <button type="button" class="hub-btn" id="qsOpenRoutingBtn">打开路由组</button>
-            </div>
-          </div>
-        </div>
-
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-          <strong style="font-size:14px;">已接入的模型来源（${providers.length}）</strong>
-          <div style="display:flex;gap:8px;">
-            <button type="button" class="hub-btn ${isStartupActive ? "primary" : ""}" id="useStartupBtn">
-              ${isStartupActive ? "✓ 当前：启动默认模式" : "切回启动默认模式"}
-            </button>
-            ${hubState.can_manage_secrets ? `<button type="button" class="hub-btn" id="addCustomProviderBtn">+ 自定义接口 / 本机网关</button>` : ""}
-          </div>
-        </div>
-
-        <div class="provider-grid" id="configuredProviderGrid">
-          ${providers.length === 0 ? `<div class="hub-feedback" style="grid-column:1/-1;">还没有保存任何模型来源。点击上方「从星系接入」或在下方选择一个公司图标开始。</div>` : ""}
-          ${providers.map(p => {
-            const isAct = hubState.active?.mode === "provider" && hubState.active.provider_id === p.id;
-            const currentModel = isAct ? (hubState.active.model || p.default_model) : p.default_model;
-            return `
-              <div class="provider-card ${isAct ? "is-active" : ""}" data-pid="${escapeHTML(p.id)}">
-                <div class="provider-card-top">
-                  ${window.renderCompanyLogo(p.preset_id, 24)}
-                  <div class="provider-card-meta">
-                    <strong>${escapeHTML(p.name)}</strong>
-                    <small>${escapeHTML(p.base_url)}</small>
-                  </div>
-                  <span class="status-chip ${p.last_status === "ok" ? "ok" : ""}">
-                    ${p.last_latency_ms ? p.last_latency_ms + "ms" : escapeHTML(p.protocol)}
-                  </span>
-                </div>
-                <div style="display:flex;gap:6px;align-items:center;">
-                  <select class="provider-model-sel" data-pid="${escapeHTML(p.id)}" style="flex:1;padding:6px 8px;border-radius:8px;border:1px solid var(--border);background:var(--input);font-size:12px;">
-                    ${(p.models || [p.default_model]).filter(Boolean).map(m => `<option value="${escapeHTML(m)}" ${m === currentModel ? "selected" : ""}>${escapeHTML(m)}</option>`).join("")}
-                  </select>
-                  <button type="button" class="hub-btn ${isAct ? "primary" : ""}" data-activate-pid="${escapeHTML(p.id)}">${isAct ? "使用中" : "启用"}</button>
-                  <button type="button" class="hub-btn" data-edit-preset="${escapeHTML(p.preset_id)}" data-edit-pid="${escapeHTML(p.id)}">配置</button>
-                </div>
-              </div>
-            `;
-          }).join("")}
-        </div>
-
-        <strong style="font-size:14px;margin-top:4px;">全部支持公司（点击直达配置）</strong>
-        <div class="hub-endpoint-chips">
-          ${(hubState.presets || []).map(p => `
-            <button type="button" class="orbit-chip" style="--chip-color:${p.brand_color}" data-quick-preset="${escapeHTML(p.id)}">
-              ${window.renderCompanyLogo(p.id, 15)}
-              <span>${escapeHTML(p.name)}</span>
-            </button>
-          `).join("")}
-        </div>
-      </div>
-    `;
-
-    if ($("magpieGateway")) {
-      $("subscriptionPanel").open = !!keepLogin;
-      $("developmentPanel").open = !!keepDraft;
-      bindDevelopmentModels(draft);
-      $("loginCodex").onclick = () => loginSubscription("codex");
-      $("loginClaude").onclick = () => loginSubscription("claude");
-      $("claudeRisk").onchange = paintSubscription;
-      $("cancelLogin").onclick = () => subscriptionLogin?.abort();
-      $("subscriptionPanel").ontoggle = event => {
-        if (!event.target.open && event.target.isConnected) subscriptionLogin?.abort();
-      };
-      $("connectMagpie").onclick = () => updateMagpie("POST");
-      $("stopMagpie").onclick = () => updateMagpie("DELETE");
-      paintMagpie();
-      updateMagpie();
-    }
-    const gotoGalaxy = $("qsGotoGalaxy");
-    if (gotoGalaxy) gotoGalaxy.onclick = () => switchHubTab("galaxy");
-    const openRouting = $("qsOpenRoutingBtn");
-    if (openRouting) openRouting.onclick = () => switchHubTab("routing");
-    const autoBudget = $("qsAutoBudgetBtn");
-    if (autoBudget) autoBudget.onclick = () => createSmartBudgetRoute();
-    const useStartup = $("useStartupBtn");
-    if (useStartup) {
-      useStartup.onclick = async () => {
-        hubState = await api("/api/v1/models/active", { method: "PUT", body: JSON.stringify({ mode: "startup" }) });
-        renderHubViews();
-      };
-    }
-    const addCustom = $("addCustomProviderBtn");
-    if (addCustom) {
-      addCustom.onclick = () => {
-        selectedPresetID = "custom";
-        editingProviderID = "custom-" + Date.now().toString(36).slice(-4);
-        draftModels = [];
-        draftInputLimits = {};
-        switchHubTab("galaxy");
-      };
-    }
-
-    pane.querySelectorAll("[data-activate-pid]").forEach(btn => {
-      btn.onclick = async () => {
-        const pid = btn.dataset.activatePid;
-        const sel = pane.querySelector(`.provider-model-sel[data-pid="${CSS.escape(pid)}"]`);
-        hubState = await api("/api/v1/models/active", {
-          method: "PUT",
-          body: JSON.stringify({ mode: "provider", provider_id: pid, model: sel?.value || "" })
-        });
-        renderHubViews();
-      };
-    });
-
-    pane.querySelectorAll("[data-edit-pid]").forEach(btn => {
-      btn.onclick = () => {
-        selectCompany(btn.dataset.editPreset, btn.dataset.editPid);
-        switchHubTab("galaxy");
-      };
-    });
-
-    pane.querySelectorAll("[data-quick-preset]").forEach(btn => {
-      btn.onclick = () => {
-        selectCompany(btn.dataset.quickPreset);
-        switchHubTab("galaxy");
-      };
-    });
   }
 
   // ==================== Tab 3: 自动容灾路由组 ====================
@@ -1602,7 +1711,7 @@
     if (homeMount) {
       homeGalaxy = new OrbitalGalaxy(homeMount, {
         mini: true,
-        onSelect: (pid) => openModelHub(pid, "galaxy"),
+        onSelect: pid => pid === "magpie" && hubState?.can_manage_local ? openModelHub("", "providers") : openModelHub(pid, "galaxy"),
         onCoreClick: () => openModelHub("", "galaxy")
       });
     }
@@ -1619,6 +1728,8 @@
         openModelHub("", button.dataset.view);
       };
     }
+    $("homeMagpie").innerHTML = window.renderCompanyLogo("magpie",18) + "使用 Magpie";
+    $("homeMagpie").onclick = () => openModelHub("", "providers");
     const homeCta = $("homeGalaxyCta");
     if (homeCta) homeCta.onclick = () => openModelHub("", "galaxy");
     const closeBtn = $("closeModelHub");
@@ -1633,9 +1744,7 @@
     if (dlg) {
       dlg.addEventListener("close", () => {
         subscriptionLogin?.abort();
-        subscriptionMessage = "";
-        if ($("developmentPanel")) $("developmentPanel").open = false;
-        if ($("subscriptionPanel")) $("subscriptionPanel").open = false;
+        clearTimeout(magpieTimer);
         const keyInput = $("inspAPIKey");
         if (keyInput) keyInput.value = "";
       });
@@ -1646,6 +1755,7 @@
 
   window.auraUpdateComposerModel = updateComposerModel;
   window.auraRefreshModelHub = refreshHub;
+  window.auraOpenModelHub = (tab = "galaxy") => openModelHub("", tab);
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", initModelHubUI);
   } else {
