@@ -31,6 +31,11 @@ func main() {
 	}
 
 	switch os.Args[1] {
+	case "app-server", "codex":
+		if err := runCodexClient(os.Args[1:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 	case "subscription":
 		if len(os.Args) != 4 || os.Args[2] != "login" || (os.Args[3] != "codex" && os.Args[3] != "claude") {
 			fmt.Fprintln(os.Stderr, "usage: aura subscription login codex|claude")
@@ -85,6 +90,8 @@ func main() {
 
 func printUsage() {
 	fmt.Println("Aura — One Agent. Any Device. Anywhere.")
+	fmt.Println("  aura app-server                     Serve Codex over stdio using AURA_URL")
+	fmt.Println("  aura codex app                     Launch Codex Desktop against a running Aura on macOS")
 	fmt.Println("  aura subscription login codex|claude   Authorize a local Magpie subscription")
 	fmt.Println(`  aura develop [--test "go test -count=1 ./..."] "<task>"   Codex edits, Aura tests, Claude Code reviews`)
 	fmt.Println("  aura serve [--addr 127.0.0.1:8790] [--token <secret> | --no-local-auth]   Start runtime server with embedded mobile PWA")

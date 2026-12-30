@@ -20,6 +20,8 @@ The native agent supports layered instructions, skills, shared memory, hooks and
 
 For local development, [`aura develop`](docs/develop.md) lets Codex edit a Git checkout, runs your tests, and asks Claude Code to review each passing patch independently.
 
+[Connect Codex to Aura](docs/codex-app-server.md) to continue the same conversations from a local Codex client.
+
 ## Quick start
 
 From the repository root with Go 1.27.4 or later, run

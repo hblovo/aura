@@ -158,6 +158,8 @@ type Subscription struct {
 
 // SubmitInput 是提交给 Session 的一条用户输入。
 type SubmitInput struct {
+	// 未指定时按常规排队。显式空值要求立即启动，非空值绑定指定轮次。
+	ExpectedTurnID  *defs.TurnID
 	ClientRequestID string
 	Text            string
 	Mode            InputMode
@@ -195,7 +197,7 @@ type Session interface {
 	// SteerPendingInput 按版本条件将普通队列纯文本消息原子转入指定运行轮的补充队列。
 	SteerPendingInput(ctx context.Context, inputID string, expectedRevision uint64, targetTurnID defs.TurnID) error
 	// Interrupt 请求中断当前正在运行的 Turn；空闲时返回 nil。
-	Interrupt(ctx context.Context) error
+	Interrupt(ctx context.Context, expectedTurnID defs.TurnID) error
 	// ResolveApproval 响应一条挂起的高危工具调用审批请求。
 	ResolveApproval(ctx context.Context, approvalID string, approved bool) error
 	// GetStatus 返回轻量运行状态，避免列表查询复制整段历史。
@@ -224,6 +226,7 @@ type submitReply struct {
 }
 
 type submitRequest struct {
+	expectedTurnID  *defs.TurnID
 	clientRequestID string
 	files           []defs.Attachment
 	text            string
@@ -318,7 +321,8 @@ type compactRequest struct{ reply chan error }
 func (compactRequest) isSessionRequest() {}
 
 type interruptRequest struct {
-	reply chan error
+	expectedTurnID defs.TurnID
+	reply          chan error
 }
 
 func (interruptRequest) isSessionRequest() {}
@@ -780,6 +784,7 @@ func (s *sessionImpl) Submit(ctx context.Context, input SubmitInput) (SubmitResu
 	}
 	reply := make(chan submitReply, 1)
 	if err := s.sendRequest(ctx, submitRequest{
+		expectedTurnID:  input.ExpectedTurnID,
 		clientRequestID: reqID,
 		files:           slices.Clone(input.Files),
 		text:            input.Text,
@@ -848,9 +853,9 @@ func (s *sessionImpl) changePendingInput(ctx context.Context, req pendingInputRe
 	return result
 }
 
-func (s *sessionImpl) Interrupt(ctx context.Context) error {
+func (s *sessionImpl) Interrupt(ctx context.Context, expectedTurnID defs.TurnID) error {
 	reply := make(chan error, 1)
-	if err := s.sendRequest(ctx, interruptRequest{reply: reply}); err != nil {
+	if err := s.sendRequest(ctx, interruptRequest{expectedTurnID: expectedTurnID, reply: reply}); err != nil {
 		return err
 	}
 	return s.waitForCommand(ctx, reply)
@@ -977,6 +982,12 @@ func (s *sessionImpl) handleRequest(ctx context.Context, req sessionRequest, sto
 				return
 			}
 		}
+		if want := r.expectedTurnID; want != nil {
+			if *want != s.activeTurnID || (*want == "" && len(s.queuedInputs) > 0) || (r.mode == InputModeSteer && (*want == "" || s.activeTurnCompacting)) {
+				r.reply <- submitReply{err: errors.New("轮次状态已变化，请刷新后重试")}
+				return
+			}
+		}
 		if s.activeTurnID == "" {
 			if len(s.queuedInputs) == 0 || r.mode == InputModeInterrupt {
 				err := s.startTurn(ctx, "", r.clientRequestID, r.text, r.effort, r.files, false)
@@ -1017,6 +1028,10 @@ func (s *sessionImpl) handleRequest(ctx context.Context, req sessionRequest, sto
 					}
 				}
 				r.reply <- submitReply{}
+				return
+			}
+			if r.expectedTurnID != nil {
+				r.reply <- submitReply{err: err}
 				return
 			}
 		}
@@ -1097,6 +1112,10 @@ func (s *sessionImpl) handleRequest(ctx context.Context, req sessionRequest, sto
 			r.reply <- s.startTurn(ctx, "", "", "", "", nil, true)
 		}
 	case interruptRequest:
+		if r.expectedTurnID != "" && s.activeTurnID != r.expectedTurnID {
+			r.reply <- errors.New("目标轮次已结束")
+			return
+		}
 		if s.cancelActiveTurn != nil {
 			s.cancelActiveTurn()
 		}

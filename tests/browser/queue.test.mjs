@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createInterface } from 'node:readline';
 import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
@@ -175,7 +176,7 @@ async function launchQueueHost(t, openAIUrl) {
   await startHost();
   browser = process.env.AURA_BROWSER === 'webkit' ? await webkit.launch()
     : await chromium.launch({ executablePath: process.env.AURA_CHROMIUM_PATH });
-  return { url, dir, browser, restart };
+  return { url, dir, browser, restart, bin };
 }
 
 test('一期：双端队列编辑、撤回、草稿与附件独立保留及刷新同步', async t => {
@@ -1635,4 +1636,82 @@ test('移动抽屉：搜索切换会话模型，保留星系、全部来源及�
   await prompt.press('A');
   assert.equal(await prompt.inputValue(),'保留输入A');
   assert.deepEqual(errors, []);
+});
+
+test('Codex App Server 与 Web 共享引擎目录、流式消息、历史和中断', {timeout: 35000}, async t => {
+  const mock = await startControlledOpenAI(t);
+  const { url, dir, browser, bin } = await launchQueueHost(t, mock.url);
+  const provider = {preset_id:'kimi',name:'本地测试',protocol:'openai',base_url:mock.url,api_key:'fixture-key',
+    default_model:'test/a',models:['test/a','test/b'],enabled:true};
+  const put = await fetch(url+'/api/v1/models/providers/fixture',{method:'PUT',body:JSON.stringify(provider)});
+  assert.equal(put.status,200);
+  const app = spawn(bin,['app-server','--listen','stdio://'], {cwd:dir,env:{...process.env,AURA_URL:url,AURA_TOKEN_FILE:'',HOME:dir}});
+  const lines = createInterface({input:app.stdout})[Symbol.asyncIterator]();
+  t.after(() => {app.stdin.end();app.kill();});
+  const events = [];
+  let seq = 0;
+  async function until(match) {
+    for (;;) {
+      const {value,done} = await lines.next();
+      assert.equal(done,false,'app-server 意外退出');
+      const frame = JSON.parse(value);
+      if (frame.method) events.push(frame);
+      if (match(frame)) return frame;
+    }
+  }
+  async function request(method,params={},fail=false) {
+    const id = ++seq;
+    app.stdin.write(JSON.stringify({id,method,params})+'\n');
+    const reply = await until(frame => frame.id===id);
+    if (fail) {assert.ok(reply.error?.message);return;}
+    assert.equal(reply.error,undefined,JSON.stringify(reply.error));
+    return reply.result;
+  }
+  const init = await request('initialize');
+  assert.match(init.userAgent,/aura/);
+  const {data} = await request('model/list');
+  assert.ok(data.some(m=>m.id==='builtin/fixture/test/b'));
+  assert.equal(new Set(data.map(m=>m.id)).size,data.length);
+  assert.ok(!JSON.stringify(data).includes('fixture-key'));
+  await request('thread/start',{model:'bad'},true);
+  const {thread} = await request('thread/start',{model:'builtin/fixture/test/b'});
+  const threadId = thread.id;
+  const page = await browser.newPage({viewport:{width:1080,height:840}});
+  await page.goto(url);
+  await page.waitForFunction(()=>window.auraGetSessionContext()?.queueSynced);
+  await page.locator('#composeModelBtn').click();
+  const picker = page.locator('#modelSheet');
+  await picker.locator('button[aria-pressed=true]').filter({hasText:'test/b'}).waitFor();
+  assert.equal(await picker.locator('#modelChoices button').count(),data.length);
+  await page.locator('#closeModelSheet').click();
+  const input = [{type:'text',text:'Desktop 的原文'}];
+  const {turn} = await request('turn/start',{threadId,input});
+  await until(f=>f.method==='turn/completed' && f.params.turn.id===turn.id);
+  assert.ok(events.some(e=>e.method==='item/agentMessage/delta' && e.params.delta.includes('reply-#1')));
+  assert.ok(events.some(e=>e.method==='item/completed' && e.params.item.text==='reply-#1' && e.params.completedAtMs>0));
+  await page.locator('#timeline').getByText('reply-#1',{exact:true}).waitFor();
+  assert.equal(mock.getRequests()[0].model,'test/b');
+  await request('thread/unsubscribe',{threadId});
+  await page.locator('#promptInput').fill('Web 的原文');
+  await page.locator('#sendBtn').click();
+  await page.locator('#timeline').getByText('reply-#2',{exact:true}).waitFor();
+  const resumed = await request('thread/resume',{threadId});
+  assert.equal(resumed.thread.turns.length,2);
+  assert.equal(resumed.thread.turns[1].items[0].content[0].text,'Web 的原文');
+  const held = mock.hold(3);
+  const running = await request('turn/start',{threadId,input,model:'builtin/fixture/test/a'});
+  await held;
+  await request('turn/interrupt',{threadId,turnId:turn.id},true);
+  await request('turn/interrupt',{threadId,turnId:running.turn.id});
+  const end = await until(f=>f.method==='turn/completed' && f.params.turn.id===running.turn.id);
+  mock.release(3);
+  assert.equal(end.params.turn.status,'interrupted');
+  assert.equal(mock.getRequests()[2].model,'test/a');
+  const fork = await request('thread/fork',{threadId});
+  assert.notEqual(fork.thread.id,threadId);
+  assert.equal(fork.thread.turns.length,3);
+  const list = await request('thread/list');
+  assert.equal(list.data.length,2);
+  app.stdin.end();
+  assert.equal((await once(app,'exit'))[0],0);
 });

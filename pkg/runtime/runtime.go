@@ -37,11 +37,14 @@ type ConversationSummary struct {
 
 // SubmitInputRequest 描述一次向对话提交的消息与原始上传附件。
 type SubmitInputRequest struct {
-	ClientRequestID string
-	Text            string
-	Mode            session.InputMode
-	Effort          defs.ReasoningEffort
-	Files           []attachment.Upload
+	ExpectedTurnID      *defs.TurnID
+	ExpectedHarnessID   harness.ID
+	ExpectedModelTarget *modelhub.RouteTarget
+	ClientRequestID     string
+	Text                string
+	Mode                session.InputMode
+	Effort              defs.ReasoningEffort
+	Files               []attachment.Upload
 }
 
 // Runtime 持有所有活动对话，对外提供统一的创建、恢复、查询、输入、审批与实时订阅入口。
@@ -91,7 +94,7 @@ type Runtime interface {
 	// SteerPendingInput 按版本条件将普通队列纯文本消息转入指定运行轮。
 	SteerPendingInput(ctx context.Context, id defs.ConversationID, inputID string, expectedRevision uint64, targetTurnID defs.TurnID) error
 	// Interrupt 中断指定对话当前正在运行的 Turn。
-	Interrupt(ctx context.Context, id defs.ConversationID) error
+	Interrupt(ctx context.Context, id defs.ConversationID, expectedTurnID defs.TurnID) error
 	// ResolveApproval 响应指定对话的一条高危工具审批请求。
 	ResolveApproval(ctx context.Context, id defs.ConversationID, approvalID string, approved bool) error
 	// Subscribe 订阅指定对话的实时事件流；turnLimit > 0 时首帧快照只包含最近 turnLimit 个完整轮次。
@@ -540,6 +543,12 @@ func (r *runtimeImpl) SubmitInput(ctx context.Context, id defs.ConversationID, r
 			return session.SubmitResult{Duplicate: true}, nil
 		}
 	}
+	if req.ExpectedHarnessID != "" {
+		selected, want := rec.meta.ModelTarget, req.ExpectedModelTarget
+		if req.ExpectedHarnessID != rec.meta.HarnessID || (selected != want && (selected == nil || want == nil || *selected != *want)) {
+			return session.SubmitResult{}, errors.New("执行配置已被其他客户端修改")
+		}
+	}
 	attachments, err := attachment.Save(r.opt.Workspace.GetRootDirectory(), id, req.Files)
 	if err != nil {
 		return session.SubmitResult{}, err
@@ -572,6 +581,7 @@ func (r *runtimeImpl) SubmitInput(ctx context.Context, id defs.ConversationID, r
 		ctx = context.WithoutCancel(ctx)
 	}
 	result, err = rec.session.Submit(ctx, session.SubmitInput{
+		ExpectedTurnID:  req.ExpectedTurnID,
 		ClientRequestID: reqID,
 		Text:            text,
 		Mode:            req.Mode,
@@ -634,12 +644,12 @@ func (r *runtimeImpl) SteerPendingInput(ctx context.Context, id defs.Conversatio
 	return rec.session.SteerPendingInput(ctx, inputID, expectedRevision, targetTurnID)
 }
 
-func (r *runtimeImpl) Interrupt(ctx context.Context, id defs.ConversationID) error {
+func (r *runtimeImpl) Interrupt(ctx context.Context, id defs.ConversationID, expectedTurnID defs.TurnID) error {
 	rec, err := r.getConversation(ctx, id)
 	if err != nil {
 		return err
 	}
-	return rec.session.Interrupt(ctx)
+	return rec.session.Interrupt(ctx, expectedTurnID)
 }
 
 func (r *runtimeImpl) ResolveApproval(ctx context.Context, id defs.ConversationID, approvalID string, approved bool) error {

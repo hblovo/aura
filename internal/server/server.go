@@ -360,10 +360,13 @@ func (s *serverImpl) handleGetMessageReceipt(w http.ResponseWriter, r *http.Requ
 func (s *serverImpl) handleSubmitMessage(w http.ResponseWriter, r *http.Request) {
 	id := defs.ConversationID(r.PathValue("id"))
 	var body struct {
-		ClientRequestID string               `json:"client_request_id"`
-		Text            string               `json:"text"`
-		Mode            session.InputMode    `json:"mode"`
-		ReasoningEffort defs.ReasoningEffort `json:"reasoning_effort"`
+		ExpectedTurnID      *defs.TurnID          `json:"expected_turn_id"`
+		ExpectedHarnessID   harness.ID            `json:"expected_harness_id"`
+		ExpectedModelTarget *modelhub.RouteTarget `json:"expected_model_target"`
+		ClientRequestID     string                `json:"client_request_id"`
+		Text                string                `json:"text"`
+		Mode                session.InputMode     `json:"mode"`
+		ReasoningEffort     defs.ReasoningEffort  `json:"reasoning_effort"`
 	}
 	var files []attachment.Upload
 	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
@@ -408,6 +411,7 @@ func (s *serverImpl) handleSubmitMessage(w http.ResponseWriter, r *http.Request)
 		body.ClientRequestID = r.Header.Get("Idempotency-Key")
 	}
 	res, err := s.opt.Runtime.SubmitInput(r.Context(), id, runtime.SubmitInputRequest{
+		ExpectedTurnID: body.ExpectedTurnID, ExpectedHarnessID: body.ExpectedHarnessID, ExpectedModelTarget: body.ExpectedModelTarget,
 		ClientRequestID: body.ClientRequestID,
 		Text:            body.Text,
 		Mode:            body.Mode,
@@ -523,7 +527,7 @@ func (s *serverImpl) handleAttachment(w http.ResponseWriter, r *http.Request) {
 
 func (s *serverImpl) handleInterrupt(w http.ResponseWriter, r *http.Request) {
 	id := defs.ConversationID(r.PathValue("id"))
-	if err := s.opt.Runtime.Interrupt(r.Context(), id); err != nil {
+	if err := s.opt.Runtime.Interrupt(r.Context(), id, defs.TurnID(r.URL.Query().Get("turn_id"))); err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
 		return
 	}
